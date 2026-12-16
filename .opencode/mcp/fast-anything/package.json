@@ -1,0 +1,8 @@
+{
+  "name": "fast-anything-local",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "@el4cteo/fast-anything": "^3.0.0"
+  }
+}

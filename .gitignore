@@ -1,0 +1,9 @@
+# Project-local downloaded binaries and dependencies (restore per RUST_AGENT_RESOURCES.md)
+.opencode/bin/
+.opencode/mcp/fast-anything/node_modules/
+
+# Local-only artifacts
+*.log
+.env
+.env.*
+node_modules/
