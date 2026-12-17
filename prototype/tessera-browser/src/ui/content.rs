@@ -7,10 +7,10 @@ use super::widgets::{
 use super::{SaveState, SettingsSection, TesseraApp};
 use crate::core::settings::{Density, MemorySaverMode};
 use crate::core::{parse_tessera_url, InternalPage, PendingKind, PendingRequest, ENGINE_URL};
-use crate::engine::{EngineBackend, TARGET_SERVO_VERSION};
+use crate::engine::TARGET_SERVO_VERSION;
 use crate::platform::APP_VERSION;
 use crate::theme::{self, alpha, Palette};
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Pos2, Rect, ScrollArea, Sense,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
@@ -289,7 +289,17 @@ impl TesseraApp {
     // ----------------------------------------------------------------------
 
     pub(super) fn content_ui(&mut self, ui: &mut Ui) {
-        let page = parse_tessera_url(self.session.active_url()).unwrap_or(InternalPage::NewTab);
+        // Commands earlier in this frame (omnibox submit, tab switch, back or
+        // forward) may have changed the active tab or URL; reconcile before
+        // painting so the web content matches the shell right away.
+        self.reconcile_engine();
+        let active_url = self.session.active_url().to_owned();
+        let Some(page) = parse_tessera_url(&active_url) else {
+            // Any non-`tessera://` URL is a web page rendered by Servo.
+            let content_rect = ui.max_rect();
+            self.engine.paint_active_content(ui, content_rect);
+            return;
+        };
         let full = ui.max_rect();
         ui.scope_builder(
             UiBuilder::new()
@@ -306,19 +316,19 @@ impl TesseraApp {
                         ui,
                         "Bookmarks",
                         "Saved pages will appear here once the library store is implemented.",
-                        "Nothing has been bookmarked in this shell, and no bookmark data is stored on disk.",
+                        "Nothing has been bookmarked yet, and no bookmark data is stored on disk.",
                     ),
                     InternalPage::History => self.placeholder_page(
                         ui,
                         "History",
                         "Visited pages will appear here once history storage is implemented.",
-                        "This shell records no browsing history, in memory or on disk.",
+                        "Tessera does not keep a history library yet; only per-tab back/forward state lives in memory.",
                     ),
                     InternalPage::Downloads => self.placeholder_page(
                         ui,
                         "Downloads",
-                        "Downloads will be handled by the Servo engine stage.",
-                        "Nothing has been downloaded and no download manager is attached yet.",
+                        "Downloads are not implemented yet.",
+                        "Nothing has been downloaded, and links that request a file download are not saved yet.",
                     ),
                 }
             },
@@ -512,7 +522,7 @@ impl TesseraApp {
     }
 
     fn newtab_footer(&mut self, ui: &mut Ui, p: &Palette, _ctx: &egui::Context, width: f32) {
-        let text = "Servo not attached — web pages open as local previews";
+        let text = "Servo 0.9.0 attached — early preview, some sites may not render";
         let link = "Engine details";
         let tg = ui
             .painter()
@@ -770,7 +780,7 @@ impl TesseraApp {
                     ui,
                     p,
                     "Performance",
-                    "Memory is a first-class design goal. These preferences record the policy the engine stage will follow.",
+                    "Memory is a first-class design goal. These preferences record the policy for future tab management.",
                 );
                 group(ui, p, |ui| {
                     paragraph(
@@ -783,7 +793,7 @@ impl TesseraApp {
                     ui.add_space(3.0);
                     paragraph(
                         ui,
-                        "How eagerly Tessera will rest background tabs once Servo is attached.",
+                        "How eagerly Tessera will rest background tabs once memory saver is implemented.",
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),
@@ -820,7 +830,7 @@ impl TesseraApp {
                 note(
                     ui,
                     p,
-                    "Saved now. Tab sleeping is not active in this shell; no tab is suspended.",
+                    "Saved now. Automatic tab sleeping is not implemented yet; no tab is suspended.",
                 );
                 ui.add_space(16.0);
                 group(ui, p, |ui| {
@@ -847,7 +857,7 @@ impl TesseraApp {
                 note(
                     ui,
                     p,
-                    "Memory saver has no visible effect until Servo is attached. The setting is stored for the engine stage.",
+                    "Memory saver preferences are stored, but they do not suspend or unload tabs yet.",
                 );
             }
             SettingsSection::Privacy => {
@@ -855,12 +865,12 @@ impl TesseraApp {
                     ui,
                     p,
                     "Privacy & security",
-                    "Private by default. This shell has no network engine, so these switches record policy without blocking anything yet.",
+                    "Private by default. Content blocking is not wired to the embedded engine yet, so these switches record policy only.",
                 );
                 note(
                     ui,
                     p,
-                    "Nothing is fetched in this shell, so blocking cannot be exercised yet. Choices are saved and will drive the engine stage.",
+                    "Web pages now load through Servo. Ad, tracker and fingerprint blocking are not implemented, so requests are not filtered yet.",
                 );
                 ui.add_space(16.0);
                 group(ui, p, |ui| {
@@ -912,7 +922,7 @@ impl TesseraApp {
                     ui.add_space(4.0);
                     paragraph(
                         ui,
-                        "Settings live in a single JSON file in your Windows profile. This shell keeps no browsing history, telemetry or account.",
+                        "Settings live in a single JSON file in your Windows profile. Tessera sends no telemetry and creates no account; web pages are fetched by Servo's network stack.",
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),
@@ -996,12 +1006,12 @@ impl TesseraApp {
                     ui,
                     p,
                     "Engine",
-                    "Servo is Tessera's rendering engine. This Phase 2 shell defines the engine boundary but does not attach Servo yet.",
+                    "Servo is Tessera's rendering engine. This build embeds Servo 0.9.0 for web content.",
                 );
                 group(ui, p, |ui| {
                     paragraph(
                         ui,
-                        "Servo not attached",
+                        "Servo 0.9.0 attached",
                         theme::medium(15.0),
                         p.text_primary,
                         ui.available_width(),
@@ -1009,7 +1019,7 @@ impl TesseraApp {
                     ui.add_space(8.0);
                     paragraph(
                         ui,
-                        "The address bar, tabs, Spaces and internal pages are real. Web addresses are captured and shown on a clearly labelled engine-pending page: nothing is fetched, rendered, or handed to Chromium, WebView2, Blink, Gecko or WebKit.",
+                        "Internal pages are drawn with egui. Web addresses load in an embedded Servo WebView, rendered offscreen and composited into the content area. No Chromium, WebView2, Blink, Gecko or WebKit is used.",
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),
@@ -1019,16 +1029,15 @@ impl TesseraApp {
                     ui.add_space(8.0);
                     status_row(ui, p, "Active backend", backend);
                     status_row(ui, p, "Target release", TARGET_SERVO_VERSION);
-                    status_row(ui, p, "Engine boundary", "Defined");
                     status_row(ui, p, "Web rendering", rendering);
-                    status_row(ui, p, "Network access", "None");
+                    status_row(ui, p, "Network access", "Web pages only");
                     status_row(ui, p, "Engine substitution", "None");
                 });
                 ui.add_space(16.0);
                 group(ui, p, |ui| {
                     paragraph(
                         ui,
-                        "Next step",
+                        "Current limits",
                         theme::medium(13.0),
                         p.text_primary,
                         ui.available_width(),
@@ -1036,7 +1045,7 @@ impl TesseraApp {
                     ui.add_space(6.0);
                     paragraph(
                         ui,
-                        "Stage 1 of the roadmap is a Servo embedding spike: pin a reviewed Servo revision, implement EngineBackend in a dedicated tessera-engine crate, render offscreen and composite frames into this content area, then route keyboard and pointer input into the engine view.",
+                        "Early embedding: only the input method embedder control is handled (native selects, menus, dialogs and file pickers are not). Screen-reader access to page content, memory saver, content blocking, extensions and downloads are not implemented, and some sites may not render fully.",
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),
@@ -1095,12 +1104,12 @@ impl TesseraApp {
                     hairline(ui, p);
                     ui.add_space(8.0);
                     status_row(ui, p, "Version", APP_VERSION);
-                    status_row(ui, p, "Channel", "Shell preview — Phase 2");
+                    status_row(ui, p, "Channel", "Shell preview — Phase 2 + Servo 0.9.0");
                     status_row(ui, p, "Platform", &platform_line);
-                    status_row(ui, p, "Interface", "egui 0.38.1 + eframe (glow)");
+                    status_row(ui, p, "Interface", "egui 0.38.1 + egui_glow (winit)");
                     status_row(ui, p, "Typography", "Geist — SIL OFL 1.1");
                     status_row(ui, p, "Icons", "Lucide — ISC licence");
-                    status_row(ui, p, "Rendering engine", "Servo not attached");
+                    status_row(ui, p, "Rendering engine", "Servo 0.9.0 (attached)");
                     status_row(ui, p, "Settings file", &path);
                     ui.add_space(10.0);
                     paragraph(
@@ -1114,8 +1123,9 @@ impl TesseraApp {
                 ui.add_space(16.0);
                 group(ui, p, |ui| {
                     status_row(ui, p, "Rendering engine", "Servo (ADR-0001)");
-                    status_row(ui, p, "Web engine attached", "No");
-                    status_row(ui, p, "Network / telemetry", "None");
+                    status_row(ui, p, "Web engine attached", "Yes — Servo 0.9.0");
+                    status_row(ui, p, "Network access", "Web pages via Servo");
+                    status_row(ui, p, "Telemetry", "None");
                     ui.add_space(8.0);
                     paragraph(
                         ui,
@@ -1162,7 +1172,7 @@ impl TesseraApp {
                             ui.add_space(8.0);
                             paragraph_centered(
                                 ui,
-                                "Servo is not attached yet",
+                                "Servo 0.9.0 is attached",
                                 theme::semibold(28.0),
                                 p.text_primary,
                                 col_w,
@@ -1170,7 +1180,7 @@ impl TesseraApp {
                             ui.add_space(10.0);
                             paragraph_centered(
                                 ui,
-                                "The engine boundary exists; the renderer is the next stage. This shell is honest about what it cannot do.",
+                                "Web pages render in an embedded Servo WebView, composited into the content area below the egui chrome.",
                                 theme::font(13.5),
                                 p.text_secondary,
                                 col_w,
@@ -1178,11 +1188,11 @@ impl TesseraApp {
                             ui.add_space(28.0);
 
                             group(ui, &p, |ui| {
-                                status_row(ui, &p, "Engine", "Servo (planned)");
+                                status_row(ui, &p, "Engine", "Servo 0.9.0 (attached)");
                                 status_row(ui, &p, "Target release", TARGET_SERVO_VERSION);
-                                status_row(ui, &p, "Engine boundary", "EngineBackend trait — defined");
-                                status_row(ui, &p, "Web rendering", "Not attached");
-                                status_row(ui, &p, "Network access", "None");
+                                status_row(ui, &p, "Web rendering", "Available");
+                                status_row(ui, &p, "Compositing", "Offscreen GL per tab");
+                                status_row(ui, &p, "Network access", "Web pages via Servo");
                                 status_row(ui, &p, "Engine substitution", "None");
                             });
                             ui.add_space(16.0);
@@ -1190,43 +1200,61 @@ impl TesseraApp {
                             group(ui, &p, |ui| {
                                 paragraph(
                                     ui,
-                                    "What works in this shell",
+                                    "What works",
                                     theme::medium(13.0),
                                     p.text_primary,
                                     ui.available_width(),
                                 );
                                 ui.add_space(8.0);
                                 bullet(ui, &p, "Custom window chrome, tabs and Spaces");
-                                bullet(ui, &p, "Omnibox parsing for addresses and searches");
+                                bullet(ui, &p, "Omnibox addresses and searches load real web pages");
+                                bullet(
+                                    ui,
+                                    &p,
+                                    "Servo renders pages offscreen and composites them in the content area",
+                                );
+                                bullet(
+                                    ui,
+                                    &p,
+                                    "Pointer, wheel, keyboard and IME input routed to the active page",
+                                );
                                 bullet(
                                     ui,
                                     &p,
                                     "Internal pages: new tab, settings, engine status",
                                 );
                                 bullet(ui, &p, "Settings saved to your Windows profile");
-                                bullet(
-                                    ui,
-                                    &p,
-                                    "A clearly labelled engine-pending page for every web address",
-                                );
                             });
                             ui.add_space(16.0);
 
                             group(ui, &p, |ui| {
                                 paragraph(
                                     ui,
-                                    "What comes next",
+                                    "Current limits",
                                     theme::medium(13.0),
                                     p.text_primary,
                                     ui.available_width(),
                                 );
                                 ui.add_space(6.0);
-                                paragraph(
+                                bullet(
                                     ui,
-                                    "Stage 1: a Servo embedding spike. Pin a reviewed Servo revision, implement EngineBackend in a dedicated tessera-engine crate, render offscreen and composite frames into the content area, then route keyboard and pointer input into the engine view. Until that lands, web pages cannot load here.",
-                                    theme::font(12.5),
-                                    p.text_secondary,
-                                    ui.available_width(),
+                                    &p,
+                                    "Only the input method embedder control is handled; native selects, menus, dialogs and file pickers are not implemented.",
+                                );
+                                bullet(
+                                    ui,
+                                    &p,
+                                    "Page content is not exposed to screen readers (AccessKit version mismatch between egui and Servo).",
+                                );
+                                bullet(
+                                    ui,
+                                    &p,
+                                    "Memory saver, content blocking, extensions and downloads are not wired yet.",
+                                );
+                                bullet(
+                                    ui,
+                                    &p,
+                                    "Early Servo builds do not render every site completely; some sites may time out or show blank content.",
                                 );
                             });
                             ui.add_space(28.0);
@@ -1244,7 +1272,7 @@ impl TesseraApp {
                             ui.add_space(16.0);
                             paragraph_centered(
                                 ui,
-                                "No web engine is bundled in this prototype, and no other engine is used in Servo's place.",
+                                "Servo 0.9.0 is linked as an unmodified dependency. No other browser engine is used in its place.",
                                 theme::font(11.5),
                                 p.text_disabled,
                                 col_w,
@@ -1268,6 +1296,7 @@ impl TesseraApp {
 
     fn pending_page(&mut self, ui: &mut Ui, request: &PendingRequest) {
         let p = self.palette.clone();
+        let ctx = ui.ctx().clone();
         let full_w = ui.available_width();
         let col_w = (full_w - 64.0)
             .clamp(320.0, 620.0)
@@ -1288,7 +1317,7 @@ impl TesseraApp {
                             ui.set_width(col_w);
                             paragraph_centered(
                                 ui,
-                                "Engine pending",
+                                "Legacy internal page",
                                 theme::medium(12.0),
                                 p.text_secondary,
                                 col_w,
@@ -1296,7 +1325,7 @@ impl TesseraApp {
                             ui.add_space(8.0);
                             paragraph_centered(
                                 ui,
-                                "This page needs Servo",
+                                "This page is no longer used",
                                 theme::semibold(28.0),
                                 p.text_primary,
                                 col_w,
@@ -1304,7 +1333,7 @@ impl TesseraApp {
                             ui.add_space(10.0);
                             paragraph_centered(
                                 ui,
-                                "The shell captured your request. Nothing was fetched or rendered, and no other engine was substituted.",
+                                "Servo is attached now: web addresses and searches load directly. This page only appears when an old tessera://engine-pending link is opened.",
                                 theme::font(13.5),
                                 p.text_secondary,
                                 col_w,
@@ -1313,8 +1342,8 @@ impl TesseraApp {
 
                             group(ui, &p, |ui| {
                                 let kind_label = match request.kind {
-                                    PendingKind::Url => "Requested address",
-                                    PendingKind::Search => "Search query",
+                                    PendingKind::Url => "Captured address",
+                                    PendingKind::Search => "Captured search query",
                                 };
                                 ui.label(
                                     egui::RichText::new(kind_label)
@@ -1335,7 +1364,7 @@ impl TesseraApp {
                                         ui.add_space(10.0);
                                         paragraph(
                                             ui,
-                                            "When the engine is attached, Servo will request this address and paint the result here.",
+                                            "The shell-only prototype kept this address here instead of requesting it. Use Open with Servo to load it now.",
                                             theme::font(12.5),
                                             p.text_secondary,
                                             value_w,
@@ -1352,7 +1381,7 @@ impl TesseraApp {
                                         ui.add_space(10.0);
                                         paragraph(
                                             ui,
-                                            "Planned search URL, not requested:",
+                                            "Planned search URL:",
                                             theme::font(11.5),
                                             p.text_secondary,
                                             value_w,
@@ -1366,8 +1395,8 @@ impl TesseraApp {
                                 ui.add_space(14.0);
                                 hairline(ui, &p);
                                 ui.add_space(8.0);
-                                status_row(ui, &p, "Engine status", "Servo not attached");
-                                status_row(ui, &p, "Network request", "Not sent");
+                                status_row(ui, &p, "Engine status", "Servo 0.9.0 attached");
+                                status_row(ui, &p, "Request sent by this page", "No");
                                 status_row(ui, &p, "Substitute engine", "None");
                             });
                             ui.add_space(18.0);
@@ -1375,7 +1404,7 @@ impl TesseraApp {
                             note(
                                 ui,
                                 &p,
-                                "Tessera's Phase 2 prototype is the browser shell only. Servo is not attached and no other engine is used in its place, so this request stays on this page and is not sent anywhere.",
+                                "This page is a leftover from the shell-only prototype. Current builds hand web addresses straight to Servo; the text above is not a network request.",
                             );
                             ui.add_space(28.0);
 
@@ -1383,9 +1412,9 @@ impl TesseraApp {
                                 ui,
                                 &p,
                                 &[
-                                    ("Back to new tab", ButtonKind::Primary, "newtab"),
-                                    ("Edit address", ButtonKind::Secondary, "edit"),
-                                    ("Engine details", ButtonKind::Ghost, "engine"),
+                                    ("Open with Servo", ButtonKind::Primary, "open"),
+                                    ("Back to new tab", ButtonKind::Secondary, "newtab"),
+                                    ("Edit address", ButtonKind::Ghost, "edit"),
                                 ],
                             ) {
                                 action = Some(choice);
@@ -1397,9 +1426,12 @@ impl TesseraApp {
             });
 
         match action {
+            Some("open") => {
+                let input = request.value.clone();
+                self.navigate_input(&ctx, &input);
+            }
             Some("newtab") => self.go_home(),
             Some("edit") => self.focus_omnibox = true,
-            Some("engine") => self.open_internal_page(ENGINE_URL),
             _ => {}
         }
     }
@@ -1462,7 +1494,7 @@ impl TesseraApp {
                                 ui.add_space(8.0);
                                 paragraph(
                                     ui,
-                                    "Not stored in this shell. The library store arrives with the engine stage, so this page is an honest placeholder rather than a dead button.",
+                                    "Not implemented yet. This page is an honest placeholder rather than a dead button.",
                                     theme::font(12.0),
                                     p.text_secondary,
                                     ui.available_width(),

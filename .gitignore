@@ -10,3 +10,4 @@ target/
 .env
 .env.*
 node_modules/
+docs/prototype/bin/*.exe

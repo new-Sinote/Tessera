@@ -7,7 +7,7 @@
 //! interpolated colour) so the Lucide texture cache stays bounded.
 
 use crate::theme::{self, alpha, mix, Palette};
-use eframe::egui::{
+use egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, Response, Sense,
     Stroke, StrokeKind, Ui, Vec2,
 };

@@ -6,7 +6,7 @@ use super::widgets::{self, paint_icon, Icon};
 use super::{SettingsSection, TesseraApp};
 use crate::core::{BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, SETTINGS_URL};
 use crate::theme::{self, alpha, mix};
-use eframe::egui::{
+use egui::{
     self, Align2, CornerRadius, CursorIcon, Layout, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 
@@ -104,6 +104,7 @@ impl TesseraApp {
             spaces.len()
         );
         let mut action: Option<SidebarAction> = None;
+        let engine_label = format!("Servo {} attached", crate::engine::TARGET_SERVO_VERSION);
 
         let content = rect.shrink2(Vec2::new(10.0, 14.0));
         ui.scope_builder(
@@ -226,7 +227,7 @@ impl TesseraApp {
                 ui.painter().text(
                     Pos2::new(engine_rect.left() + 10.0, engine_rect.center().y),
                     Align2::LEFT_CENTER,
-                    "Servo not attached",
+                    &engine_label,
                     theme::font(12.5),
                     mix(p.text_secondary, p.text_primary, engine_hover),
                 );

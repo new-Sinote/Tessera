@@ -11,11 +11,17 @@ use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{
     parse_omnibox, shell_url_for_target, NavigationTarget, Session, NEWTAB_URL, SETTINGS_URL,
 };
-use crate::engine::{EngineBackend, ServoNotAttached};
+use crate::engine::Engine;
 use crate::platform::{self, PlatformInfo};
 use crate::theme::{self, Metrics, Palette};
-use eframe::egui::{self, Context, CornerRadius, Key, Modifiers, Sense, Stroke, Ui};
+use egui::{self, Context, CornerRadius, Key, Modifiers, Sense, Stroke, Ui};
 use std::time::Duration;
+
+/// Stable egui id of the omnibox text field (shared with the toolbar and with
+/// focus-aware omnibox synchronisation).
+pub(super) fn omnibox_id() -> egui::Id {
+    egui::Id::unique("tessera_omnibox")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -62,7 +68,7 @@ pub struct Toast {
 pub struct TesseraApp {
     pub(super) session: Session,
     pub(super) settings: Settings,
-    pub(super) engine: ServoNotAttached,
+    pub(super) engine: Engine,
     pub(super) platform: PlatformInfo,
     pub(super) store: Option<SettingsStore>,
     pub(super) settings_path_display: String,
@@ -83,11 +89,13 @@ pub struct TesseraApp {
     pub(super) save_state: SaveState,
     pub(super) save_error: Option<String>,
     pub(super) maximized: bool,
+    /// Set by the custom title bar close button; the winit loop exits after
+    /// the current frame paints.
+    close_requested: bool,
 }
 
 impl TesseraApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let ctx = &cc.egui_ctx;
+    pub fn new(ctx: &Context, engine: Engine) -> Self {
         theme::install_fonts(ctx);
 
         let platform = PlatformInfo::detect();
@@ -114,7 +122,7 @@ impl TesseraApp {
         let mut app = Self {
             session: Session::starter(),
             settings,
-            engine: ServoNotAttached,
+            engine,
             platform,
             store,
             settings_path_display,
@@ -133,6 +141,7 @@ impl TesseraApp {
             save_state: SaveState::Idle,
             save_error: None,
             maximized: false,
+            close_requested: false,
         };
         app.refresh_omnibox_from_tab();
 
@@ -140,6 +149,60 @@ impl TesseraApp {
             app.show_toast(ctx, notice, ToastKind::Warning);
         }
         app
+    }
+
+    /// Borrow the embedded engine (used by the winit event loop).
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+
+    /// Spin Servo and apply delegate events before the UI pass.
+    pub(crate) fn spin_engine(&mut self) {
+        self.engine.spin();
+    }
+
+    /// True once if the custom close button asked to exit.
+    pub(crate) fn take_close_requested(&mut self) -> bool {
+        std::mem::take(&mut self.close_requested)
+    }
+
+    /// Called when a press inside the page content handed keyboard focus to
+    /// the web page: unsent omnibox edits are discarded like a real browser.
+    pub(crate) fn on_page_click(&mut self) {
+        self.focus_omnibox = false;
+        self.omnibox_select_all = false;
+        self.refresh_omnibox_from_tab();
+    }
+
+    /// Reconcile Servo views with the shell's tabs and active tab.
+    fn reconcile_engine(&mut self) {
+        let valid_tabs: Vec<u64> = self
+            .session
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+            .collect();
+        let active = self
+            .session
+            .active_tab()
+            .map(|tab| (tab.id, tab.url.as_str()));
+        self.engine.reconcile(&valid_tabs, active);
+    }
+
+    /// Apply the active webview's committed URL and title to the shell tab.
+    /// Returns true when shell state changed.
+    fn sync_engine_to_session(&mut self) -> bool {
+        if Engine::is_internal(self.session.active_url()) {
+            return false;
+        }
+        let Some(state) = self.engine.sync_active_view() else {
+            return false;
+        };
+        let Some(url) = state.url.as_deref() else {
+            return false;
+        };
+        self.session
+            .sync_active_tab_from_engine(url, state.title.as_deref(), state.pending)
     }
 
     fn now(&self, ctx: &Context) -> f64 {
@@ -169,15 +232,20 @@ impl TesseraApp {
         }
     }
 
-    pub(super) fn sync_omnibox(&mut self) {
+    pub(super) fn sync_omnibox(&mut self, ctx: &Context) {
         let Some(tab) = self.session.active_tab() else {
             return;
         };
-        if self.omnibox_synced_tab != Some(tab.id) || self.omnibox_synced_url != tab.url {
-            self.omnibox = tab.url.clone();
-            self.omnibox_synced_tab = Some(tab.id);
-            self.omnibox_synced_url = tab.url.clone();
+        if self.omnibox_synced_tab == Some(tab.id) && self.omnibox_synced_url == tab.url {
+            return;
         }
+        // Never overwrite what the user is currently typing in the omnibox.
+        if ctx.memory(|memory| memory.has_focus(omnibox_id())) {
+            return;
+        }
+        self.omnibox = tab.url.clone();
+        self.omnibox_synced_tab = Some(tab.id);
+        self.omnibox_synced_url = tab.url.clone();
     }
 
     /// Applies settings changes to the palette/style and persists them.
@@ -243,24 +311,19 @@ impl TesseraApp {
             self.refresh_omnibox_from_tab();
             return;
         };
-        // Ask the engine seam about web targets first: the placeholder backend
-        // reports every request as not attached, and the shell navigates to a
-        // clearly labelled engine-pending page instead of fetching anything.
-        match &target {
-            NavigationTarget::Web { url } => {
-                let _ = self.engine.request_web_navigation(url);
-            }
-            NavigationTarget::Search { query, .. } => {
-                let _ = self
-                    .engine
-                    .request_web_navigation(&format!("search:{query}"));
-            }
-            NavigationTarget::Internal(_) => {}
-        }
         let url = shell_url_for_target(&target);
+        let is_web = matches!(
+            target,
+            NavigationTarget::Web { .. } | NavigationTarget::Search { .. }
+        );
         self.session.navigate_active(url);
+        self.omnibox_select_all = false;
+        if is_web {
+            // Submitting a web address returns keyboard ownership to the page.
+            self.engine.on_address_submitted();
+        }
         self.refresh_omnibox_from_tab();
-        let _ = ctx;
+        ctx.request_repaint();
     }
 
     pub(super) fn open_internal_page(&mut self, url: &str) {
@@ -293,17 +356,12 @@ impl TesseraApp {
 
     pub(super) fn reload_active(&mut self, ctx: &Context) {
         self.session.reload_active();
-        if self
-            .session
-            .active_url()
-            .starts_with("tessera://engine-pending")
-        {
-            self.show_toast(
-                ctx,
-                "Nothing to reload yet - Servo is not attached.",
-                ToastKind::Info,
-            );
+        if let Some(tab_id) = self.session.active_tab().map(|tab| tab.id) {
+            if !Engine::is_internal(self.session.active_url()) {
+                self.engine.reload_tab(tab_id);
+            }
         }
+        ctx.request_repaint();
     }
 
     pub(super) fn select_space(&mut self, index: usize) {
@@ -327,20 +385,34 @@ impl TesseraApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
-        let (new_tab, close_tab, focus_omni, toggle_sidebar, open_settings, prev_tab, next_tab) =
-            ctx.input_mut(|input| {
-                let prev = input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
-                let next = input.consume_key(Modifiers::CTRL, Key::Tab);
-                (
-                    input.consume_key(Modifiers::CTRL, Key::T),
-                    input.consume_key(Modifiers::CTRL, Key::W),
-                    input.consume_key(Modifiers::CTRL, Key::L),
-                    input.consume_key(Modifiers::CTRL, Key::B),
-                    input.consume_key(Modifiers::CTRL, Key::Comma),
-                    prev,
-                    next,
-                )
-            });
+        let (
+            new_tab,
+            close_tab,
+            focus_omni,
+            toggle_sidebar,
+            open_settings,
+            prev_tab,
+            next_tab,
+            reload,
+            back,
+            forward,
+        ) = ctx.input_mut(|input| {
+            let prev = input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
+            let next = input.consume_key(Modifiers::CTRL, Key::Tab);
+            (
+                input.consume_key(Modifiers::CTRL, Key::T),
+                input.consume_key(Modifiers::CTRL, Key::W),
+                input.consume_key(Modifiers::CTRL, Key::L),
+                input.consume_key(Modifiers::CTRL, Key::B),
+                input.consume_key(Modifiers::CTRL, Key::Comma),
+                prev,
+                next,
+                input.consume_key(Modifiers::CTRL, Key::R)
+                    || input.consume_key(Modifiers::NONE, Key::F5),
+                input.consume_key(Modifiers::ALT, Key::ArrowLeft),
+                input.consume_key(Modifiers::ALT, Key::ArrowRight),
+            )
+        });
 
         if new_tab {
             self.new_tab(ctx, true);
@@ -364,6 +436,15 @@ impl TesseraApp {
         if next_tab {
             self.session.cycle_tab(true);
             self.refresh_omnibox_from_tab();
+        }
+        if reload {
+            self.reload_active(ctx);
+        }
+        if back {
+            self.go_back();
+        }
+        if forward {
+            self.go_forward();
         }
     }
 
@@ -405,13 +486,15 @@ impl TesseraApp {
                 });
         });
     }
-}
 
-impl eframe::App for TesseraApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    pub(crate) fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.reconcile_engine();
+        if self.sync_engine_to_session() {
+            ctx.request_repaint();
+        }
         self.handle_shortcuts(&ctx);
-        self.sync_omnibox();
+        self.sync_omnibox(&ctx);
 
         let palette = self.palette.clone();
         let metrics = self.metrics;
@@ -438,10 +521,38 @@ impl eframe::App for TesseraApp {
             .frame(egui::Frame::NONE.fill(palette.bg))
             .show(ui, |ui| self.toolbar_ui(ui));
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(palette.bg))
-            .show(ui, |ui| self.content_ui(ui));
+        // Draw the content area in the root-layer remaining rect instead of a
+        // CentralPanel: a CentralPanel consumes the root Ui's available rect,
+        // which makes egui report every pointer position in the area as "over
+        // egui" and swallow page clicks/wheel events. Leaving the root rect
+        // unallocated keeps the content area free for Servo input.
+        let content_rect = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(content_rect, CornerRadius::ZERO, palette.bg);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(content_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_clip_rect(content_rect);
+                self.content_ui(ui);
+            },
+        );
 
         self.paint_toast(&ctx);
+
+        // Reconcile once more so UI commands from this frame (tab switches,
+        // navigations, Space changes) take effect before IME/cursor sync.
+        self.reconcile_engine();
+        if self.sync_engine_to_session() {
+            ctx.request_repaint();
+        }
+        self.sync_omnibox(&ctx);
+        let window_title = self
+            .session
+            .active_tab()
+            .map(|tab| format!("{} - Tessera", tab.title))
+            .unwrap_or_else(|| "Tessera".to_owned());
+        self.engine.set_window_title(&window_title);
     }
 }

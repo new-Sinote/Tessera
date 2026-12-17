@@ -7,7 +7,7 @@
 use super::widgets::{self, Icon};
 use super::TesseraApp;
 use crate::theme::{self, alpha};
-use eframe::egui::{
+use egui::{
     self, Align, CornerRadius, Layout, Pos2, Rect, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 
@@ -44,7 +44,7 @@ impl TesseraApp {
         let nav = [
             (Icon::Back, "Back", can_back, 0u8),
             (Icon::Forward, "Forward", can_forward, 1),
-            (Icon::Reload, "Reload (shell)", true, 2),
+            (Icon::Reload, "Reload (Ctrl+R)", true, 2),
         ];
         let nav_gap = 2.0;
         for (icon, tooltip, enabled, index) in nav {
@@ -81,7 +81,7 @@ impl TesseraApp {
         let mut escaped = false;
         let mut omni_focused = false;
         let mut focus_requested = self.focus_omnibox;
-        let omni_id = egui::Id::unique("tessera_omnibox");
+        let omni_id = super::omnibox_id();
         let already_focused = ui.ctx().memory(|memory| memory.has_focus(omni_id));
 
         // A fresh mouse press inside an already-focused field drops the

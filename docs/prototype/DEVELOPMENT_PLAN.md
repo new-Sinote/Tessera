@@ -1,8 +1,10 @@
 # Tessera Phase 2 - Development Plan
 
 **Date:** 2026-12-17
-**Status:** Executed (final Pure Black release build verified; see [Development Report](DEVELOPMENT_REPORT.md) for results, evidence and gaps)
+**Status:** Executed. The Pure Black shell was built and verified as planned below; the original "Servo not attached" staging was then superseded the same day by real Servo 0.9.0 integration into the shell (see section 10 and [Development Report](DEVELOPMENT_REPORT.md) for final results, evidence and gaps).
 **Inputs reviewed:** [PHASE_2_PROTOTYPE.md](../PHASE_2_PROTOTYPE.md), [knowledge-base README](../knowledge-base/README.md), all 16 core KB docs, the research files, and [ADR-0001](../knowledge-base/decisions/ADR-0001-SERVO-AS-RENDERING-ENGINE.md).
+
+> **Status note (2026-12-17, later):** Sections 1-9 record the plan and history as executed for the shell-only Phase 2 prototype. Following completion of the Stage 1b Servo embedding study and the user's explicit instruction to integrate Servo into the Tessera shell, the crate now embeds Servo 0.9.0 (winit + egui_glow + Servo offscreen compositing) and renders real web pages. Read "not attached" statements below as historical baseline; section 10 records the executed integration and verification. A further explicit user request adds CEF and WebView2 comparison backends/benchmarks after the Servo integration; Servo stays available and is not silently replaced.
 
 ## 1. What the knowledge base establishes for this build
 
@@ -158,3 +160,23 @@ The `ui` module borrows `core` state and mutates app state through command metho
 | Custom-painted controls lack keyboard focus/screen-reader labels | Recorded as known gaps; plan focusable widget wrappers/labels and Narrator testing for the accessibility pass (not claimed in Phase 2) |
 | Screenshot tooling captures wrong window | Enumerate top-level windows by PID and class, capture with `GetWindowRect` + `System.Drawing`, inspect PNG; do not trust `Process.MainWindowHandle` for this undecorated winit window |
 | Time/token budget | Keep scope to the shell; do not expand into Servo embedding; document remaining polish and gaps honestly |
+
+## 10. Servo 0.9.0 integration addendum (executed 2026-12-17)
+
+**Trigger:** Stage 1b study (`spikes/servo-stage1b`, ADR-0002 "conditional go") completed, and the user instructed: build the Servo-based Windows browser in `prototype/tessera-browser` with the verified Servo 0.9.0 capability integrated into the Tessera shell. Later the same user requested adding CEF and WebView2 comparison backends after this integration; Servo remains in the crate.
+
+**Plan executed:**
+
+1. Review Stage 1b's verified architecture and evidence (winit 0.30.13 + `egui_glow::EguiGlow` 0.38.1, `WindowRenderingContext` sharing the window/GL context, per-tab `OffscreenRenderingContext`, compositing via egui `PaintCallback` → `blit_rect` → `render_to_parent`).
+2. Replace `eframe` in `prototype/tessera-browser` with raw `winit` + `egui_glow` (features `winit`, `clipboard`) and add `servo = "=0.9.0"`, `euclid 0.22`, `url 2.5`, `rustls 0.23` (`aws_lc_rs`, `std`). Keep egui, egui_extras, egui-lucide, serde, directories, time, and bundled Geist assets.
+3. Rework `src/main.rs` into a winit event loop with `EguiGlow`, `WindowRenderingContext`, event routing to egui and engine, IME, cursor, window close/maximize/minimize, clean shutdown flag and strict drop order (runtime → engine → egui → GL context → window).
+4. Add `src/engine/{delegate,focus,geometry,input,repaint}.rs` and rebuild `src/engine/mod.rs` around Servo's `Servo`, `WebViewBuilder`, `WebViewDelegate` and per-tab offscreen views. Internal `tessera://` pages remain egui views; web/search navigation creates/uses Servo views. Reconcile engine state before painting so UI commands apply same-frame.
+5. Route page pointer/wheel/keyboard/IME/cursor input, focus ownership between chrome and page, and sync real URL/title/navigations back into `Session` (canonical URL comparison to avoid duplicate history; stale-sync guard for shell-submitted URLs).
+6. Update every UI honesty string to reflect attached Servo 0.9.0 and the verified limits; keep palette, typography, layout and Pure Black design unchanged. Keep content area out of `CentralPanel` so egui does not consume pointer events over page content.
+7. Run gate from `prototype/tessera-browser`: `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo test --offline` (53 passed), `cargo build --offline --release` (21m 10s).
+8. Scripted release-build Windows verification (21 checks: startup, local page load/paste, page click, omnibox isolation, page focus/typing, wheel, reload, Alt+Left/Right, Ctrl+T, real example.com, Ctrl+Shift+Tab, tessera://engine, tessera://settings, paste navigation, sidebar toggle, maximize/restore/close via custom buttons, clean exit code 0, no leftover process) - 21 pass / 0 fail; capture 14 screenshots.
+9. Update `DEVELOPMENT_REPORT.md`, this addendum, KB `MISTAKES.md`, screenshots, delivered exe copy and hashes; commit and push. Because the 119.6 MB release exe exceeds GitHub's 100 MB limit, the local `docs/prototype/bin/tessera-browser.exe` copy is git-ignored and rebuilt from committed source.
+
+**Verified result:** Servo 0.9.0 renders real pages in the Tessera shell (`http://127.0.0.1:8765/test-page-stage1b.html` and `https://example.com` rendered; click, typing, wheel, tab navigation, internal pages, window controls, clean exit all passed). Release executable 119,641,088 bytes, SHA-256 `663EC0F3666D858E606AB811A84EF8B81CD5306972EAAC76FB1D1B4E985DF219`. Gaps are recorded in the Development Report (AccessKit mismatch, only InputMethod embedder control handled, untested real IME/high-DPI, policy-only settings, early Servo renderer limits).
+
+**Next (new user request):** add CEF and WebView2 backends to Tessera as additional engine options, verify they load/behave in the same shell, measure idle and load RAM and CPU for Servo, CEF and WebView2, compare performance against compatibility, choose the winner on that evidence, and document all three honestly.

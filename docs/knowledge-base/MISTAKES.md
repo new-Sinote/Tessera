@@ -153,3 +153,27 @@ Entries record what happened, how it was caught, and the correction.
       (`results-run1.json`/`trace-run1.log` and `results.json`/`trace.log`)
       and the anomaly is documented in `spikes/servo-stage1b/REPORT.md`.
       Lesson: repeat idle measurements and inspect frame timestamps.
+
+## 2026-12-17 - Servo 0.9.0 integration into Tessera
+
+19. **`Rc<EngineDelegate>` would not coerce at `WebViewBuilder::delegate`.** The generic parameter fixed the concrete type, so passing the `Rc<EngineDelegate>` failed to coerce to `Rc<dyn WebViewDelegate>`. Fixed by binding `let delegate: Rc<dyn servo::WebViewDelegate> = Rc::clone(&self.delegate);` before the call.
+
+20. **egui `CursorIcon` vs winit `CursorIcon`.** Servo's embedder API and winit 0.30 use different cursor enums; passing one directly failed to compile. Added `translate_egui_cursor` mapping in `engine/mod.rs` and always restore the chrome cursor after leaving a hovered page.
+
+21. **Missing `RenderingContext` trait import.** Calling `make_current`/`glow_gl_api`/`prepare_for_rendering`/`present` in `main.rs` failed until `servo::RenderingContext` was imported.
+
+22. **Page click did not apply until the next frame / pointer events over the page were swallowed by egui.** Two issues: (a) the UI painted web content before reconciling engine state, so the first frame after an omnibox submit could show stale content; fixed by calling `reconcile_engine()` before the active-URL check in `content_ui`. (b) The content area used `egui::CentralPanel`, whose frame allocation made egui hit-test the whole content rect and report pointer presses as consumed (`consumed=true` in the log), so clicks and wheel events never reached Servo. Fixed by drawing the content background in the root `ui.available_rect_before_wrap()` and using a scoped `UiBuilder` with an explicit clip rect, keeping the root rect unallocated and page clicks `consumed=false`.
+
+23. **End-of-frame URL sync overwrote a just-submitted shell URL.** Servo reports the previous URL/title until the new navigation commits; syncing blindly could replace the omnibox/tab URL the user just submitted. Added pending/expected/last-seen tracking in `Engine::sync_active_view` and canonical URL comparison in `Session::sync_active_tab_from_engine` so redirects/navigations are recorded once and stale syncs are ignored.
+
+24. **Omnibox `Ctrl+V` paste failed without egui's clipboard feature.** `egui_glow` needs the `clipboard` feature (pulls `arboard`) for clipboard integration; without it paste did not reach the omnibox. Enabled `clipboard` on `egui_glow`.
+
+25. **Temporary debug `eprintln!` instrumentation left in the engine.** A `dbg mouse` / `dbg key` trace was added to diagnose the swallowed-click bug and had to be removed before the final gate. Lesson: keep diagnostic logging behind a local patch and grep for `dbg`/`eprintln` before committing.
+
+26. **`App::Running(Box<Runtime>)` and copied Stage 1b module dead code.** Clippy `large_enum_variant` required boxing the runtime; copied focus/geometry helpers that were test-only triggered `dead_code`, fixed with `#[cfg(test)]` gating or removal rather than allowing warnings.
+
+27. **Windows `keybd_event` Alt+Arrow needs the extended-key flag.** Harness sent arrow keys with the non-extended scan code; the app received them as Numpad4/Numpad6, so Alt+Left/Right appeared not to navigate. Fixed the automation to use `KEYEVENTF_EXTENDEDKEY` (flags `0x0001`/`0x0003`), not the app.
+
+28. **Mouse clicks flaky in the full automation run due to cursor-move events without `WaitForInputIdle`-style pauses.** Earlier one-click probe worked while the long run failed when the cursor was moved directly to the target in one hop. The automation now nudges the cursor nearby, pauses, then moves to the target before pressing; the app-side swallowed-click fix (entry 22) was still the real bug for egui consumption.
+
+29. **Stage 1b docs/exe/screenshots must be refreshed, not assumed.** The pre-Servo `docs/prototype` report described "Servo not attached" and old screenshots; after integration the report, plan addendum, screenshots, delivered exe and SHA-256 were all updated from the verified release run.

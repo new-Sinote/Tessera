@@ -427,10 +427,7 @@ impl Session {
             "Research",
             SpaceColor::Teal,
             "Servo notes, engine status and reading.",
-            &[
-                NEWTAB_URL.to_owned(),
-                pending_url(PendingKind::Url, "https://servo.org/"),
-            ],
+            &[NEWTAB_URL.to_owned(), "https://servo.org/".to_owned()],
         );
         session.push_seed_space(
             "Personal",
@@ -602,15 +599,71 @@ impl Session {
     pub fn active_url(&self) -> &str {
         self.active_tab().map_or(NEWTAB_URL, |tab| tab.url.as_str())
     }
+
+    /// Applies the URL and title committed by the attached web engine to the
+    /// active tab. A URL that only differs in canonical form (for example a
+    /// trailing slash) updates the existing history entry in place; a
+    /// genuinely different URL is recorded as a navigation (link click or
+    /// redirect). Nothing is applied while a load is pending.
+    pub fn sync_active_tab_from_engine(
+        &mut self,
+        url: &str,
+        title: Option<&str>,
+        pending: bool,
+    ) -> bool {
+        if pending {
+            return false;
+        }
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if same_url(&tab.url, url) {
+            if tab.url != url {
+                let previous = tab.url.clone();
+                tab.url = url.to_owned();
+                for entry in &mut tab.history {
+                    if *entry == previous {
+                        *entry = url.to_owned();
+                    }
+                }
+                changed = true;
+            }
+        } else {
+            let keep = tab.history_index.saturating_add(1).min(tab.history.len());
+            tab.history.truncate(keep);
+            tab.history.push(url.to_owned());
+            tab.history_index = tab.history.len().saturating_sub(1);
+            tab.url = url.to_owned();
+            tab.title = title_for_url(url);
+            changed = true;
+        }
+        if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+            if tab.title != title {
+                tab.title = title.to_owned();
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
-/// Maps a parsed omnibox target to the URL stored by the shell. Web and search
-/// targets become `tessera://engine-pending` pages because no engine is attached.
+/// Compare two URL strings by parsed value, falling back to exact text, so
+/// `https://servo.org` and `https://servo.org/` compare equal.
+fn same_url(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => a == b,
+    }
+}
+
+/// Maps a parsed omnibox target to the URL stored by the shell. Web and
+/// search targets become real addresses requested from the attached engine.
 pub fn shell_url_for_target(target: &NavigationTarget) -> String {
     match target {
         NavigationTarget::Internal(page) => page.url(),
-        NavigationTarget::Web { url } => pending_url(PendingKind::Url, url),
-        NavigationTarget::Search { query, .. } => pending_url(PendingKind::Search, query),
+        NavigationTarget::Web { url } => url.clone(),
+        NavigationTarget::Search { planned_url, .. } => planned_url.clone(),
     }
 }
 
@@ -640,7 +693,8 @@ mod tests {
         assert_eq!(session.spaces[2].tabs.len(), 1);
         assert_eq!(session.total_tabs(), 6);
         assert_eq!(session.active_url(), NEWTAB_URL);
-        assert_eq!(session.spaces[1].tabs[1].title, "Pending - servo.org");
+        assert_eq!(session.spaces[1].tabs[1].title, "servo.org");
+        assert_eq!(session.spaces[1].tabs[1].url, "https://servo.org/");
     }
 
     #[test]
@@ -764,23 +818,52 @@ mod tests {
     }
 
     #[test]
-    fn shell_target_maps_web_and_search_to_pending_pages() {
+    fn shell_target_maps_web_and_search_to_real_urls() {
         let target = parse_omnibox("servo.org", TEMPLATE).expect("target");
-        let url = shell_url_for_target(&target);
-        assert!(url.starts_with("tessera://engine-pending?"));
+        assert_eq!(shell_url_for_target(&target), "https://servo.org");
         let search = parse_omnibox("rust browser", TEMPLATE).expect("target");
-        let search_url = shell_url_for_target(&search);
-        match parse_tessera_url(&search_url) {
-            Some(InternalPage::EnginePending(request)) => {
-                assert_eq!(request.kind, PendingKind::Search);
-                assert_eq!(request.value, "rust browser");
-                assert_eq!(
-                    planned_url_for_request(&request, &Settings::default()).as_deref(),
-                    Some("https://duckduckgo.com/?q=rust%20browser")
-                );
-            }
-            other => panic!("unexpected page: {other:?}"),
-        }
+        assert_eq!(
+            shell_url_for_target(&search),
+            "https://duckduckgo.com/?q=rust%20browser"
+        );
+        let internal = parse_omnibox("tessera://settings", TEMPLATE).expect("target");
+        assert_eq!(shell_url_for_target(&internal), SETTINGS_URL);
+    }
+
+    #[test]
+    fn engine_sync_updates_canonical_url_and_records_page_navigations() {
+        let mut session = Session::starter();
+        session.navigate_active("https://servo.org".to_owned());
+        assert!(session.sync_active_tab_from_engine("https://servo.org/", Some("Servo"), false));
+        let tab = session.active_tab().expect("active tab");
+        assert_eq!(tab.url, "https://servo.org/");
+        assert_eq!(tab.title, "Servo");
+        assert_eq!(
+            tab.history
+                .iter()
+                .filter(|entry| entry.contains("servo.org"))
+                .count(),
+            1,
+            "canonical URL must not duplicate the history entry"
+        );
+
+        assert!(!session.sync_active_tab_from_engine(
+            "https://example.com/",
+            Some("Example"),
+            true
+        ));
+        assert_eq!(session.active_url(), "https://servo.org/");
+
+        assert!(session.sync_active_tab_from_engine(
+            "https://example.com/",
+            Some("Example Domain"),
+            false
+        ));
+        let tab = session.active_tab().expect("active tab");
+        assert_eq!(tab.url, "https://example.com/");
+        assert_eq!(tab.title, "Example Domain");
+        assert!(tab.can_go_back());
+        assert_eq!(tab.history.len(), 3);
     }
 
     #[test]

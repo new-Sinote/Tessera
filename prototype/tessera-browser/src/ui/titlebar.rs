@@ -8,7 +8,7 @@ use super::widgets::{self, brand_glyph, paint_icon, Icon};
 use super::TesseraApp;
 use crate::core::{parse_tessera_url, InternalPage, PendingKind};
 use crate::theme::{self, alpha, mix};
-use eframe::egui::{
+use egui::{
     CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
 };
 use egui_lucide::Lucide;
@@ -276,7 +276,7 @@ impl TesseraApp {
             let overflow_pos = Pos2::new((plus_center_x + 24.0).min(tabs_right - 4.0), cy);
             ui.painter().text(
                 overflow_pos,
-                eframe::egui::Align2::LEFT_CENTER,
+                egui::Align2::LEFT_CENTER,
                 format!("+{hidden}"),
                 theme::font(11.0),
                 p.text_secondary,
@@ -341,7 +341,7 @@ impl TesseraApp {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true))
                     }
                     WindowAction::Maximize => self.toggle_maximized(&ctx),
-                    WindowAction::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    WindowAction::Close => self.close_requested = true,
                 }
             }
         }

@@ -10,7 +10,7 @@
 //! egui's default fonts remain as glyph fallbacks.
 
 use crate::core::settings::Density;
-use eframe::egui::{
+use egui::{
     self, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals,
 };
 use std::sync::Arc;
