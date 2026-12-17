@@ -1,0 +1,7 @@
+# Local tool downloads, build output and build logs for the Stage 1 spike (not committed).
+.tools/
+target/
+/build-release.log
+/cargo-check.log
+/cargo-test.log
+/clippy.log

@@ -1,0 +1,115 @@
+﻿{
+    "started_at":  "2026-12-17T06:03:42.0124614+04:00",
+    "exe":  "C:\\New folder\\spikes\\servo-stage1\\target\\release\\servo-stage1-spike.exe",
+    "exe_bytes":  117075968,
+    "page":  "C:\\New folder\\spikes\\servo-stage1\\test-page.html",
+    "os":  "Microsoft Windows 11 Pro",
+    "steps":  [
+                  {
+                      "name":  "window brought to foreground",
+                      "passed":  true,
+                      "expected":  "foreground window is the spike window",
+                      "actual":  "foreground=True",
+                      "screenshot":  null
+                  },
+                  {
+                      "name":  "local page loaded and painted",
+                      "passed":  true,
+                      "expected":  "stage1 clicks=0 typed=- scroll=0 size=\u003cw\u003ex\u003ch\u003e",
+                      "actual":  "stage1 clicks=0 typed=- scroll=0 size=1000x700",
+                      "screenshot":  null
+                  },
+                  {
+                      "name":  "initial memory sample",
+                      "passed":  true,
+                      "expected":  "process tree readable",
+                      "actual":  "working_set=191.98 MB private=285.49 MB processes=1",
+                      "screenshot":  null
+                  },
+                  {
+                      "name":  "mouse click on button",
+                      "passed":  true,
+                      "expected":  "clicks=1",
+                      "actual":  "stage1 clicks=1 typed=- scroll=0 size=1000x700",
+                      "screenshot":  "C:\\New folder\\spikes\\servo-stage1\\scripts\\..\\evidence\\02-after-click.png"
+                  },
+                  {
+                      "name":  "keyboard typing in text input",
+                      "passed":  true,
+                      "expected":  "typed=tessera",
+                      "actual":  "stage1 clicks=1 typed=tessera scroll=0 size=1000x700",
+                      "screenshot":  "C:\\New folder\\spikes\\servo-stage1\\scripts\\..\\evidence\\03-after-typing.png"
+                  },
+                  {
+                      "name":  "mouse wheel scrolling",
+                      "passed":  true,
+                      "expected":  "scroll \u003e 0",
+                      "actual":  "stage1 clicks=1 typed=tessera scroll=456 size=1000x700",
+                      "screenshot":  "C:\\New folder\\spikes\\servo-stage1\\scripts\\..\\evidence\\04-after-scroll.png"
+                  },
+                  {
+                      "name":  "window resize updates viewport",
+                      "passed":  true,
+                      "expected":  "size=820x570 (initial size=1000x700)",
+                      "actual":  "stage1 clicks=1 typed=tessera scroll=456 size=820x570",
+                      "screenshot":  "C:\\New folder\\spikes\\servo-stage1\\scripts\\..\\evidence\\05-after-resize.png"
+                  },
+                  {
+                      "name":  "final memory sample",
+                      "passed":  true,
+                      "expected":  "process tree readable",
+                      "actual":  "working_set=194.95 MB private=280.85 MB processes=1",
+                      "screenshot":  null
+                  }
+              ],
+    "memory":  [
+                   {
+                       "phase":  "loaded_idle",
+                       "captured_at":  "2026-12-17T06:03:43.7884780+04:00",
+                       "stats":  {
+                                     "root_pid":  15112,
+                                     "processes":  [
+                                                       {
+                                                           "pid":  15112,
+                                                           "parent_pid":  14644,
+                                                           "name":  "servo-stage1-spike.exe",
+                                                           "working_set_mb":  191.98,
+                                                           "private_mb":  285.49,
+                                                           "command_line":  "\"C:\\New folder\\spikes\\servo-stage1\\target\\release\\servo-stage1-spike.exe\" \"C:\\New folder\\spikes\\servo-stage1\\test-page.html\""
+                                                       }
+                                                   ],
+                                     "totals_mb":  {
+                                                       "working_set":  191.98,
+                                                       "private":  285.49
+                                                   }
+                                 }
+                   },
+                   {
+                       "phase":  "after_interactions",
+                       "captured_at":  "2026-12-17T06:03:48.7293198+04:00",
+                       "stats":  {
+                                     "root_pid":  15112,
+                                     "processes":  [
+                                                       {
+                                                           "pid":  15112,
+                                                           "parent_pid":  14644,
+                                                           "name":  "servo-stage1-spike.exe",
+                                                           "working_set_mb":  194.95,
+                                                           "private_mb":  280.85,
+                                                           "command_line":  "\"C:\\New folder\\spikes\\servo-stage1\\target\\release\\servo-stage1-spike.exe\" \"C:\\New folder\\spikes\\servo-stage1\\test-page.html\""
+                                                       }
+                                                   ],
+                                     "totals_mb":  {
+                                                       "working_set":  194.95,
+                                                       "private":  280.85
+                                                   }
+                                 }
+                   }
+               ],
+    "exit":  {
+                 "clean":  true,
+                 "code":  0
+             },
+    "finished_at":  "2026-12-17T06:03:48.8662731+04:00",
+    "all_passed":  true
+}
