@@ -2,6 +2,9 @@
 .opencode/bin/
 .opencode/mcp/fast-anything/node_modules/
 
+# Rust build artifacts (rebuild with `cargo build --release`; see docs/prototype/DEVELOPMENT_REPORT.md)
+target/
+
 # Local-only artifacts
 *.log
 .env

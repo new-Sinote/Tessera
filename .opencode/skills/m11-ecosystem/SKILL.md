@@ -6,7 +6,7 @@ user-invocable: false
 
 ## Current Dependencies (Auto-Injected)
 
-!`grep -A 100 '^\[dependencies\]' Cargo.toml 2>/dev/null | head -30 || echo "No Cargo.toml found"`
+Read `Cargo.toml` and inspect `[dependencies]` (or run `cargo metadata --no-deps --format-version 1`) before recommending a crate or integration.
 
 ---
 

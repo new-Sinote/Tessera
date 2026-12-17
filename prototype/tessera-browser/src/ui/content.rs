@@ -1,0 +1,1494 @@
+//! Content pages for the Pure Black shell: a quiet new-tab page, settings,
+//! engine status, the honest engine-pending page and library placeholders.
+
+use super::widgets::{
+    self, brand_glyph, button, button_width, group, paragraph, paragraph_centered, ButtonKind, Icon,
+};
+use super::{SaveState, SettingsSection, TesseraApp};
+use crate::core::settings::{Density, MemorySaverMode};
+use crate::core::{parse_tessera_url, InternalPage, PendingKind, PendingRequest, ENGINE_URL};
+use crate::engine::{EngineBackend, TARGET_SERVO_VERSION};
+use crate::platform::APP_VERSION;
+use crate::theme::{self, alpha, Palette};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Layout, Pos2, Rect, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+};
+
+// --------------------------------------------------------------------------
+// Small shared helpers
+// --------------------------------------------------------------------------
+
+fn hairline(ui: &mut Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(0), p.border);
+}
+
+fn inset_mono(ui: &mut Ui, p: &Palette, text: &str) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+    let shown = widgets::ellipsize(
+        ui.painter(),
+        text,
+        theme::mono(12.0),
+        (rect.width() - 24.0).max(40.0),
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        shown,
+        theme::mono(12.0),
+        p.text_secondary,
+    );
+}
+
+fn status_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+    ui.painter().text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font(12.5),
+        p.text_secondary,
+    );
+    let vg = ui
+        .painter()
+        .layout_no_wrap(value.to_owned(), theme::medium(12.5), p.text_primary);
+    let value_w = vg.size().x;
+    ui.painter().galley(
+        Pos2::new(rect.right() - value_w, rect.center().y - vg.size().y / 2.0),
+        vg,
+        p.text_primary,
+    );
+    response
+}
+
+fn bullet(ui: &mut Ui, p: &Palette, text: &str) {
+    let width = ui.available_width();
+    let text_w = (width - 16.0).max(100.0);
+    let galley = ui
+        .painter()
+        .layout(text.to_owned(), theme::font(12.5), p.text_secondary, text_w);
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, galley.size().y.max(18.0)), Sense::hover());
+    ui.painter().circle_filled(
+        Pos2::new(rect.left() + 4.0, rect.top() + 8.0),
+        1.8,
+        p.text_disabled,
+    );
+    ui.painter().galley(
+        Pos2::new(rect.left() + 16.0, rect.top()),
+        galley,
+        p.text_secondary,
+    );
+    ui.add_space(4.0);
+}
+
+/// A quiet explanatory note: a hairline rule at the left, no icon container.
+fn note(ui: &mut Ui, p: &Palette, text: &str) {
+    let width = ui.available_width();
+    let text_w = (width - 16.0).max(80.0);
+    let galley = ui
+        .painter()
+        .layout(text.to_owned(), theme::font(12.0), p.text_secondary, text_w);
+    let height = galley.size().y.max(16.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(rect.left(), rect.top() + 1.0),
+            Vec2::new(2.0, height - 2.0),
+        ),
+        CornerRadius::same(1),
+        p.border_strong,
+    );
+    ui.painter().galley(
+        Pos2::new(rect.left() + 14.0, rect.top()),
+        galley,
+        p.text_secondary,
+    );
+}
+
+fn section_header(ui: &mut Ui, p: &Palette, title: &str, subtitle: &str) {
+    let width = ui.available_width();
+    paragraph(ui, title, theme::semibold(26.0), p.text_primary, width);
+    ui.add_space(6.0);
+    paragraph(ui, subtitle, theme::font(13.0), p.text_secondary, width);
+    ui.add_space(24.0);
+}
+
+/// One settings row: label and helper text on the left, a control on the right.
+fn setting_row(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    caption: &str,
+    control_w: f32,
+    add_control: impl FnOnce(&mut Ui),
+) {
+    let full = ui.available_width();
+    let text_w = (full - control_w - 20.0).max(120.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(text_w);
+            paragraph(ui, title, theme::medium(13.0), p.text_primary, text_w);
+            ui.add_space(3.0);
+            paragraph(ui, caption, theme::font(12.0), p.text_secondary, text_w);
+        });
+        ui.add_space(20.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(control_w, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                add_control(ui);
+            },
+        );
+    });
+}
+
+/// Toggle settings row. Returns true when the value changed.
+fn toggle_row(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    caption: &str,
+    value: &mut bool,
+    enabled: bool,
+) -> bool {
+    let mut changed = false;
+    setting_row(ui, p, title, caption, 38.0, |ui| {
+        if widgets::toggle(ui, p, value, enabled).clicked() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn row_separator(ui: &mut Ui, p: &Palette) {
+    ui.add_space(14.0);
+    hairline(ui, p);
+    ui.add_space(14.0);
+}
+
+fn centered_buttons(
+    ui: &mut Ui,
+    p: &Palette,
+    buttons: &[(&str, ButtonKind, &'static str)],
+) -> Option<&'static str> {
+    let mut clicked = None;
+    let gap = 10.0;
+    let width = ui.available_width();
+    let widths: Vec<f32> = buttons
+        .iter()
+        .map(|(label, _, _)| button_width(ui.painter(), label, None))
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + gap * (buttons.len().saturating_sub(1)) as f32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let pad = ((width - total) / 2.0).max(0.0);
+        if pad > 0.0 {
+            ui.add_space(pad);
+        }
+        for (label, kind, id) in buttons {
+            if button(ui, p, label, None, *kind).clicked() {
+                clicked = Some(*id);
+            }
+        }
+    });
+    clicked
+}
+
+fn option_row<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    caption: &str,
+    value: T,
+    selected: &mut T,
+) -> bool {
+    let width = ui.available_width();
+    let cap_w = (width - 48.0).max(100.0);
+    let cap_galley = ui.painter().layout(
+        caption.to_owned(),
+        theme::font(12.0),
+        p.text_secondary,
+        cap_w,
+    );
+    let height = 34.0 + cap_galley.size().y + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let is_selected = *selected == value;
+    let hover = ui
+        .ctx()
+        .animate_bool(resp.id.with("hover"), resp.hovered() && !is_selected);
+    if is_selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), p.elevated);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, p.border),
+            StrokeKind::Inside,
+        );
+    } else if hover > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(8),
+            alpha(p.hover, (hover * 255.0) as u8),
+        );
+    }
+    let radio_center = Pos2::new(rect.left() + 18.0, rect.top() + 19.0);
+    ui.painter().circle_stroke(
+        radio_center,
+        7.5,
+        Stroke::new(
+            1.5,
+            if is_selected {
+                p.text_primary
+            } else {
+                p.border_strong
+            },
+        ),
+    );
+    if is_selected {
+        ui.painter()
+            .circle_filled(radio_center, 3.5, p.text_primary);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 36.0, rect.top() + 19.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::medium(13.0),
+        p.text_primary,
+    );
+    ui.painter().galley(
+        Pos2::new(rect.left() + 36.0, rect.top() + 33.0),
+        cap_galley,
+        p.text_secondary,
+    );
+    if resp.clicked() && !is_selected {
+        *selected = value;
+        true
+    } else {
+        false
+    }
+}
+
+impl TesseraApp {
+    // ----------------------------------------------------------------------
+    // Content dispatch
+    // ----------------------------------------------------------------------
+
+    pub(super) fn content_ui(&mut self, ui: &mut Ui) {
+        let page = parse_tessera_url(self.session.active_url()).unwrap_or(InternalPage::NewTab);
+        let full = ui.max_rect();
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(full)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(full);
+                match page {
+                    InternalPage::NewTab => self.newtab_page(ui),
+                    InternalPage::Settings => self.settings_page(ui),
+                    InternalPage::Engine => self.engine_page(ui),
+                    InternalPage::EnginePending(request) => self.pending_page(ui, &request),
+                    InternalPage::Bookmarks => self.placeholder_page(
+                        ui,
+                        "Bookmarks",
+                        "Saved pages will appear here once the library store is implemented.",
+                        "Nothing has been bookmarked in this shell, and no bookmark data is stored on disk.",
+                    ),
+                    InternalPage::History => self.placeholder_page(
+                        ui,
+                        "History",
+                        "Visited pages will appear here once history storage is implemented.",
+                        "This shell records no browsing history, in memory or on disk.",
+                    ),
+                    InternalPage::Downloads => self.placeholder_page(
+                        ui,
+                        "Downloads",
+                        "Downloads will be handled by the Servo engine stage.",
+                        "Nothing has been downloaded and no download manager is attached yet.",
+                    ),
+                }
+            },
+        );
+    }
+
+    // ----------------------------------------------------------------------
+    // New tab page
+    // ----------------------------------------------------------------------
+
+    fn newtab_page(&mut self, ui: &mut Ui) {
+        let p = self.palette.clone();
+        let ctx = ui.ctx().clone();
+        let full_w = ui.available_width();
+        let col_w = (full_w - 96.0)
+            .clamp(300.0, 600.0)
+            .min((full_w - 32.0).max(240.0));
+
+        ScrollArea::vertical()
+            .id_salt("tessera_newtab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(132.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+
+                            // The date is the one thing that is always true on a
+                            // start page; there is no greeting and no dashboard.
+                            let now = time::OffsetDateTime::now_local()
+                                .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+                            let date_line =
+                                format!("{} {} {}", now.weekday(), now.day(), now.month());
+                            paragraph_centered(
+                                ui,
+                                &date_line,
+                                theme::font(13.0),
+                                p.text_secondary,
+                                col_w,
+                            );
+                            ui.add_space(20.0);
+
+                            self.newtab_search_field(ui, col_w);
+                            ui.add_space(18.0);
+
+                            self.newtab_space_links(ui, &p, col_w);
+                            ui.add_space(220.0);
+
+                            self.newtab_footer(ui, &p, &ctx, col_w);
+                        },
+                    );
+                });
+                ui.add_space(48.0);
+            });
+    }
+
+    fn newtab_search_field(&mut self, ui: &mut Ui, width: f32) {
+        let p = self.palette.clone();
+        let ctx = ui.ctx().clone();
+        let height = 48.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let radius = 10u8;
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(radius), p.surface);
+        widgets::paint_icon(
+            ui,
+            Icon::Search,
+            Pos2::new(rect.left() + 18.0, rect.center().y),
+            18.0,
+            p.text_secondary,
+            1.6,
+        );
+
+        let text_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 44.0, rect.top() + 8.0),
+            Vec2::new((rect.width() - 44.0 - 16.0).max(80.0), rect.height() - 16.0),
+        );
+
+        let mut submitted = false;
+        let mut focused = false;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                let out = egui::TextEdit::singleline(&mut self.newtab_query)
+                    .id(egui::Id::unique("tessera_newtab_search"))
+                    .hint_text("Search or enter address")
+                    .font(theme::font(14.5))
+                    .text_color(p.text_primary)
+                    .background_color(Color32::TRANSPARENT)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .desired_width(text_rect.width())
+                    .show(ui);
+                focused = out.response.has_focus();
+                if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submitted = true;
+                }
+            },
+        );
+
+        let border = if focused {
+            p.text_secondary
+        } else if ui.rect_contains_pointer(rect) {
+            p.border_strong
+        } else {
+            p.border
+        };
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(radius),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+
+        if submitted {
+            let query = self.newtab_query.trim().to_owned();
+            if !query.is_empty() {
+                self.newtab_query.clear();
+                self.navigate_input(&ctx, &query);
+            }
+        }
+    }
+
+    /// The three Spaces as quiet text links: no cards, no dots, no icons.
+    fn newtab_space_links(&mut self, ui: &mut Ui, p: &Palette, width: f32) {
+        let spaces = self.session.spaces.clone();
+        let active = self.session.active_space;
+        let font_active = theme::medium(12.5);
+        let font_idle = theme::font(12.5);
+        let gap = 24.0;
+        let widths: Vec<f32> = spaces
+            .iter()
+            .map(|space| {
+                ui.painter()
+                    .layout_no_wrap(space.name.clone(), font_idle.clone(), p.text_primary)
+                    .size()
+                    .x
+            })
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + gap * spaces.len().saturating_sub(1) as f32;
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+        let mut x = row.center().x - total / 2.0;
+        let mut open_index: Option<usize> = None;
+
+        for (index, (space, w)) in spaces.iter().zip(widths.iter()).enumerate() {
+            let is_active = index == active;
+            let hit = Rect::from_min_size(
+                Pos2::new(x - 6.0, row.top()),
+                Vec2::new(w + 12.0, row.height()),
+            );
+            let resp = ui
+                .interact(
+                    hit,
+                    ui.scope_id().with(("newtab_space", index)),
+                    Sense::click(),
+                )
+                .on_hover_text(format!("Open {} with a new tab", space.name))
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let hover = ui.ctx().animate_bool(resp.id.with("hover"), resp.hovered());
+            let color = if is_active {
+                p.text_primary
+            } else {
+                theme::mix(p.text_secondary, p.text_primary, hover)
+            };
+            let font = if is_active || resp.hovered() {
+                font_active.clone()
+            } else {
+                font_idle.clone()
+            };
+            ui.painter().text(
+                Pos2::new(x, row.center().y),
+                Align2::LEFT_CENTER,
+                &space.name,
+                font,
+                color,
+            );
+            if resp.clicked() {
+                open_index = Some(index);
+            }
+            x += w + gap;
+        }
+
+        if let Some(index) = open_index {
+            self.open_space(index);
+        }
+    }
+
+    fn newtab_footer(&mut self, ui: &mut Ui, p: &Palette, _ctx: &egui::Context, width: f32) {
+        let text = "Servo not attached — web pages open as local previews";
+        let link = "Engine details";
+        let tg = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), theme::font(12.0), p.text_disabled);
+        let lg =
+            ui.painter()
+                .layout_no_wrap(link.to_owned(), theme::medium(12.0), p.text_secondary);
+        let gap = 16.0;
+        let total = tg.size().x + gap + lg.size().x;
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+        let start = (row.center().x - total / 2.0).max(row.left());
+        ui.painter().galley(
+            Pos2::new(start, row.center().y - tg.size().y / 2.0),
+            tg.clone(),
+            p.text_disabled,
+        );
+        let text_w = tg.size().x;
+        let link_x = start + text_w + gap;
+        let link_rect = Rect::from_min_size(
+            Pos2::new(link_x - 4.0, row.center().y - lg.size().y / 2.0 - 4.0),
+            Vec2::new(lg.size().x + 8.0, lg.size().y + 8.0),
+        );
+        let link_resp = ui
+            .interact(
+                link_rect,
+                ui.scope_id().with("newtab_engine_details"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let link_color = if link_resp.hovered() {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        ui.painter().text(
+            Pos2::new(link_x, row.center().y),
+            Align2::LEFT_CENTER,
+            link,
+            theme::medium(12.0),
+            link_color,
+        );
+        if link_resp.clicked() {
+            self.open_internal_page(ENGINE_URL);
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Settings page
+    // ----------------------------------------------------------------------
+
+    fn settings_page(&mut self, ui: &mut Ui) {
+        let p = self.palette.clone();
+        let ctx = ui.ctx().clone();
+        let full = ui.max_rect();
+        let nav_w = 204.0_f32.min(full.width() * 0.32);
+        let nav_rect = Rect::from_min_max(full.min, Pos2::new(full.left() + nav_w, full.bottom()));
+        let body_rect = Rect::from_min_max(Pos2::new(nav_rect.right() + 1.0, full.top()), full.max);
+
+        ui.painter()
+            .vline(nav_rect.right(), full.y_range(), Stroke::new(1.0, p.border));
+
+        let before = self.settings.clone();
+        let mut changed_section: Option<SettingsSection> = None;
+        let current_section = self.settings_section;
+
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(nav_rect.shrink2(Vec2::new(12.0, 22.0)))
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                let width = ui.available_width();
+                paragraph(ui, "Settings", theme::semibold(18.0), p.text_primary, width);
+                ui.add_space(18.0);
+                for (section, label, icon) in SettingsSection::ALL {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
+                    let active = section == current_section;
+                    let hover = ui
+                        .ctx()
+                        .animate_bool(resp.id.with("hover"), resp.hovered() && !active);
+                    let radius = CornerRadius::same(7);
+                    if active {
+                        ui.painter().rect_filled(rect, radius, p.elevated);
+                    } else if hover > 0.01 {
+                        ui.painter().rect_filled(
+                            rect,
+                            radius,
+                            alpha(p.hover, (hover * 255.0) as u8),
+                        );
+                    }
+                    let color = if active {
+                        p.text_primary
+                    } else {
+                        theme::mix(p.text_secondary, p.text_primary, hover)
+                    };
+                    widgets::paint_icon(
+                        ui,
+                        icon,
+                        Pos2::new(rect.left() + 16.0, rect.center().y),
+                        18.0,
+                        color,
+                        1.6,
+                    );
+                    ui.painter().text(
+                        Pos2::new(rect.left() + 38.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        if active {
+                            theme::medium(13.0)
+                        } else {
+                            theme::font(13.0)
+                        },
+                        color,
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() && !active {
+                        changed_section = Some(section);
+                    }
+                    ui.add_space(2.0);
+                }
+            },
+        );
+
+        if let Some(section) = changed_section {
+            self.settings_section = section;
+        }
+
+        let mut reset_clicked = false;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ScrollArea::vertical()
+                    .id_salt("tessera_settings_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(32.0);
+                        let avail = ui.available_width();
+                        let content_w = (avail - 64.0)
+                            .clamp(340.0, 640.0)
+                            .min((avail - 32.0).max(220.0));
+                        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(content_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(content_w);
+                                    self.settings_section_body(ui, &p);
+                                    ui.add_space(24.0);
+                                    hairline(ui, &p);
+                                    ui.add_space(16.0);
+                                    ui.horizontal(|ui| {
+                                        if button(
+                                            ui,
+                                            &p,
+                                            "Reset to defaults",
+                                            None,
+                                            ButtonKind::Secondary,
+                                        )
+                                        .clicked()
+                                        {
+                                            reset_clicked = true;
+                                        }
+                                        ui.add_space(12.0);
+                                        let (state_color, state_text) = match self.save_state {
+                                            SaveState::Idle => (
+                                                p.text_disabled,
+                                                "Changes are saved as you make them.".to_owned(),
+                                            ),
+                                            SaveState::Saved => (
+                                                p.text_secondary,
+                                                format!("Saved to {}", self.settings_path_display),
+                                            ),
+                                            SaveState::Error => (
+                                                p.text_primary,
+                                                format!(
+                                                    "Not saved: {}",
+                                                    self.save_error.clone().unwrap_or_else(|| {
+                                                        "Could not save settings.".to_owned()
+                                                    })
+                                                ),
+                                            ),
+                                        };
+                                        let status_w = ui.available_width().max(120.0);
+                                        paragraph(
+                                            ui,
+                                            &state_text,
+                                            theme::font(11.5),
+                                            state_color,
+                                            status_w,
+                                        );
+                                    });
+                                    ui.add_space(28.0);
+                                },
+                            );
+                        });
+                    });
+            },
+        );
+
+        if reset_clicked {
+            self.reset_settings(&ctx);
+        } else if self.settings != before {
+            self.settings_changed(&ctx);
+        }
+    }
+
+    fn settings_section_body(&mut self, ui: &mut Ui, p: &Palette) {
+        match self.settings_section {
+            SettingsSection::Appearance => {
+                section_header(
+                    ui,
+                    p,
+                    "Appearance",
+                    "One pure-black theme. Adjust density and motion; changes apply instantly and save to your profile.",
+                );
+                group(ui, p, |ui| {
+                    setting_row(
+                        ui,
+                        p,
+                        "Interface density",
+                        "Compact tightens the title bar, tabs and toolbar to leave more room for pages.",
+                        196.0,
+                        |ui| {
+                            widgets::segmented(
+                                ui,
+                                p,
+                                &[
+                                    (Density::Comfortable, "Comfortable"),
+                                    (Density::Compact, "Compact"),
+                                ],
+                                &mut self.settings.appearance.density,
+                                true,
+                            );
+                        },
+                    );
+                });
+                ui.add_space(12.0);
+                group(ui, p, |ui| {
+                    toggle_row(
+                        ui,
+                        p,
+                        "Reduce motion",
+                        "Turns off hover and switch animations so state changes are instant.",
+                        &mut self.settings.appearance.reduce_motion,
+                        true,
+                    );
+                });
+            }
+            SettingsSection::Performance => {
+                section_header(
+                    ui,
+                    p,
+                    "Performance",
+                    "Memory is a first-class design goal. These preferences record the policy the engine stage will follow.",
+                );
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Memory saver",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(3.0);
+                    paragraph(
+                        ui,
+                        "How eagerly Tessera will rest background tabs once Servo is attached.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(10.0);
+                    option_row(
+                        ui,
+                        p,
+                        "Relaxed",
+                        "Keeps more tabs fully active. Best on machines with plenty of memory.",
+                        MemorySaverMode::Relaxed,
+                        &mut self.settings.performance.memory_saver,
+                    );
+                    ui.add_space(2.0);
+                    option_row(
+                        ui,
+                        p,
+                        "Balanced",
+                        "Sleeps background tabs after inactivity while protecting active work.",
+                        MemorySaverMode::Balanced,
+                        &mut self.settings.performance.memory_saver,
+                    );
+                    ui.add_space(2.0);
+                    option_row(
+                        ui,
+                        p,
+                        "Aggressive",
+                        "Sleeps background tabs sooner and reclaims more memory.",
+                        MemorySaverMode::Aggressive,
+                        &mut self.settings.performance.memory_saver,
+                    );
+                });
+                ui.add_space(12.0);
+                note(
+                    ui,
+                    p,
+                    "Saved now. Tab sleeping is not active in this shell; no tab is suspended.",
+                );
+                ui.add_space(16.0);
+                group(ui, p, |ui| {
+                    let mut always_on = true;
+                    toggle_row(
+                        ui,
+                        p,
+                        "Protect active tabs",
+                        "Always on. Tabs you are using, or that are playing audio, will not sleep.",
+                        &mut always_on,
+                        false,
+                    );
+                    row_separator(ui, p);
+                    toggle_row(
+                        ui,
+                        p,
+                        "Never sleep pinned tabs",
+                        "Pinned tabs stay awake even in Aggressive mode.",
+                        &mut self.settings.performance.never_sleep_pinned,
+                        true,
+                    );
+                });
+                ui.add_space(12.0);
+                note(
+                    ui,
+                    p,
+                    "Memory saver has no visible effect until Servo is attached. The setting is stored for the engine stage.",
+                );
+            }
+            SettingsSection::Privacy => {
+                section_header(
+                    ui,
+                    p,
+                    "Privacy & security",
+                    "Private by default. This shell has no network engine, so these switches record policy without blocking anything yet.",
+                );
+                note(
+                    ui,
+                    p,
+                    "Nothing is fetched in this shell, so blocking cannot be exercised yet. Choices are saved and will drive the engine stage.",
+                );
+                ui.add_space(16.0);
+                group(ui, p, |ui| {
+                    toggle_row(
+                        ui,
+                        p,
+                        "Block ads and trackers",
+                        "Stop known advertising and tracking requests before pages load them. Filter lists are planned, not bundled.",
+                        &mut self.settings.privacy.block_ads_trackers,
+                        true,
+                    );
+                    row_separator(ui, p);
+                    toggle_row(
+                        ui,
+                        p,
+                        "Block third-party cookies",
+                        "Keep cross-site cookies out of the default profile.",
+                        &mut self.settings.privacy.block_third_party_cookies,
+                        true,
+                    );
+                    row_separator(ui, p);
+                    toggle_row(
+                        ui,
+                        p,
+                        "HTTPS-first mode",
+                        "Upgrade typed addresses to HTTPS and warn before falling back.",
+                        &mut self.settings.privacy.https_first,
+                        true,
+                    );
+                    row_separator(ui, p);
+                    toggle_row(
+                        ui,
+                        p,
+                        "Block fingerprinting",
+                        "Reduce the signals pages can use to recognise your device.",
+                        &mut self.settings.privacy.block_fingerprinting,
+                        true,
+                    );
+                });
+                ui.add_space(16.0);
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Local data",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(4.0);
+                    paragraph(
+                        ui,
+                        "Settings live in a single JSON file in your Windows profile. This shell keeps no browsing history, telemetry or account.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(10.0);
+                    let path = self.settings_path_display.clone();
+                    inset_mono(ui, p, &path);
+                });
+            }
+            SettingsSection::Extensions => {
+                section_header(
+                    ui,
+                    p,
+                    "Extensions",
+                    "Chrome-compatible extensions are a long-term goal that needs a real runtime around Servo, not a Chromium layer hidden underneath.",
+                );
+                group(ui, p, |ui| {
+                    status_row(ui, p, "Extension runtime", "Not implemented");
+                    status_row(ui, p, "Chrome Web Store installs", "Not supported yet");
+                    status_row(ui, p, "WebExtension API layer", "Planned");
+                    status_row(ui, p, "Bundled Chromium / V8 engine", "None");
+                });
+                ui.add_space(16.0);
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "What we are aiming for",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(6.0);
+                    paragraph(
+                        ui,
+                        "Load unpacked Manifest V3 extensions and run a reviewed, documented subset of the chrome.* APIs inside a Rust runtime around Servo. Research on Galileo, a Chromium fork with a Firefox-based extension system, shows a bounded subset can work; it does not prove general Chrome Web Store compatibility, and Tessera does not claim it today.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                });
+                ui.add_space(16.0);
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Principles",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(8.0);
+                    bullet(
+                        ui,
+                        p,
+                        "Capability-based permissions: every API call an extension can make is reviewed before it runs.",
+                    );
+                    bullet(
+                        ui,
+                        p,
+                        "No bundled Chromium, Blink or V8 browser engine to fake compatibility.",
+                    );
+                    bullet(
+                        ui,
+                        p,
+                        "Extensions never get direct access to Tessera internals or the engine process.",
+                    );
+                    bullet(
+                        ui,
+                        p,
+                        "Compatibility claims will name the exact APIs and versions verified by tests.",
+                    );
+                });
+            }
+            SettingsSection::Engine => {
+                let backend = self.engine.display_name();
+                let rendering = if self.engine.web_rendering_available() {
+                    "Available"
+                } else {
+                    "Not attached"
+                };
+                section_header(
+                    ui,
+                    p,
+                    "Engine",
+                    "Servo is Tessera's rendering engine. This Phase 2 shell defines the engine boundary but does not attach Servo yet.",
+                );
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Servo not attached",
+                        theme::medium(15.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(8.0);
+                    paragraph(
+                        ui,
+                        "The address bar, tabs, Spaces and internal pages are real. Web addresses are captured and shown on a clearly labelled engine-pending page: nothing is fetched, rendered, or handed to Chromium, WebView2, Blink, Gecko or WebKit.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(12.0);
+                    hairline(ui, p);
+                    ui.add_space(8.0);
+                    status_row(ui, p, "Active backend", backend);
+                    status_row(ui, p, "Target release", TARGET_SERVO_VERSION);
+                    status_row(ui, p, "Engine boundary", "Defined");
+                    status_row(ui, p, "Web rendering", rendering);
+                    status_row(ui, p, "Network access", "None");
+                    status_row(ui, p, "Engine substitution", "None");
+                });
+                ui.add_space(16.0);
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Next step",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(6.0);
+                    paragraph(
+                        ui,
+                        "Stage 1 of the roadmap is a Servo embedding spike: pin a reviewed Servo revision, implement EngineBackend in a dedicated tessera-engine crate, render offscreen and composite frames into this content area, then route keyboard and pointer input into the engine view.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(14.0);
+                    if button(
+                        ui,
+                        p,
+                        "Open engine status page",
+                        Some(Icon::Cpu),
+                        ButtonKind::Secondary,
+                    )
+                    .clicked()
+                    {
+                        self.open_internal_page(ENGINE_URL);
+                    }
+                });
+            }
+            SettingsSection::About => {
+                section_header(
+                    ui,
+                    p,
+                    "About",
+                    "A calm, fast, private browser built in Rust on Servo",
+                );
+                let path = self.settings_path_display.clone();
+                let platform_line =
+                    format!("{} — {}", self.platform.os_label(), self.platform.arch);
+                group(ui, p, |ui| {
+                    let row_w = ui.available_width();
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 56.0), Sense::hover());
+                    brand_glyph(
+                        ui.painter(),
+                        Pos2::new(rect.left(), rect.top() + 8.0),
+                        40.0,
+                        p.text_primary,
+                        p.text_secondary,
+                        p.text_disabled,
+                        p.border,
+                    );
+                    ui.painter().text(
+                        Pos2::new(rect.left() + 54.0, rect.top() + 19.0),
+                        Align2::LEFT_CENTER,
+                        "tessera",
+                        theme::semibold(24.0),
+                        p.text_primary,
+                    );
+                    ui.painter().text(
+                        Pos2::new(rect.left() + 54.0, rect.top() + 42.0),
+                        Align2::LEFT_CENTER,
+                        "Calm. Fast. Yours.",
+                        theme::font(12.5),
+                        p.text_secondary,
+                    );
+                    ui.add_space(10.0);
+                    hairline(ui, p);
+                    ui.add_space(8.0);
+                    status_row(ui, p, "Version", APP_VERSION);
+                    status_row(ui, p, "Channel", "Shell preview — Phase 2");
+                    status_row(ui, p, "Platform", &platform_line);
+                    status_row(ui, p, "Interface", "egui 0.38.1 + eframe (glow)");
+                    status_row(ui, p, "Typography", "Geist — SIL OFL 1.1");
+                    status_row(ui, p, "Icons", "Lucide — ISC licence");
+                    status_row(ui, p, "Rendering engine", "Servo not attached");
+                    status_row(ui, p, "Settings file", &path);
+                    ui.add_space(10.0);
+                    paragraph(
+                        ui,
+                        "Tessera is a working codename for this prototype and has not been trademark-cleared. Interface direction draws on ideas from Arc, Dia and Zen; memory-saving ideas are informed by research on qutebrowser. Type is Geist (SIL Open Font License 1.1) and icons are Lucide (ISC licence). No other third-party assets or trademarks are bundled.",
+                        theme::font(11.5),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                });
+                ui.add_space(16.0);
+                group(ui, p, |ui| {
+                    status_row(ui, p, "Rendering engine", "Servo (ADR-0001)");
+                    status_row(ui, p, "Web engine attached", "No");
+                    status_row(ui, p, "Network / telemetry", "None");
+                    ui.add_space(8.0);
+                    paragraph(
+                        ui,
+                        "See docs/prototype/DEVELOPMENT_REPORT.md in the project workspace for verified scope, commands and known gaps.",
+                        theme::font(11.5),
+                        p.text_disabled,
+                        ui.available_width(),
+                    );
+                });
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Engine status page
+    // ----------------------------------------------------------------------
+
+    fn engine_page(&mut self, ui: &mut Ui) {
+        let p = self.palette.clone();
+        let full_w = ui.available_width();
+        let col_w = (full_w - 64.0)
+            .clamp(320.0, 620.0)
+            .min((full_w - 32.0).max(220.0));
+        let mut action: Option<&'static str> = None;
+
+        ScrollArea::vertical()
+            .id_salt("tessera_engine_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(64.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            paragraph_centered(
+                                ui,
+                                "Engine status",
+                                theme::medium(12.0),
+                                p.text_secondary,
+                                col_w,
+                            );
+                            ui.add_space(8.0);
+                            paragraph_centered(
+                                ui,
+                                "Servo is not attached yet",
+                                theme::semibold(28.0),
+                                p.text_primary,
+                                col_w,
+                            );
+                            ui.add_space(10.0);
+                            paragraph_centered(
+                                ui,
+                                "The engine boundary exists; the renderer is the next stage. This shell is honest about what it cannot do.",
+                                theme::font(13.5),
+                                p.text_secondary,
+                                col_w,
+                            );
+                            ui.add_space(28.0);
+
+                            group(ui, &p, |ui| {
+                                status_row(ui, &p, "Engine", "Servo (planned)");
+                                status_row(ui, &p, "Target release", TARGET_SERVO_VERSION);
+                                status_row(ui, &p, "Engine boundary", "EngineBackend trait — defined");
+                                status_row(ui, &p, "Web rendering", "Not attached");
+                                status_row(ui, &p, "Network access", "None");
+                                status_row(ui, &p, "Engine substitution", "None");
+                            });
+                            ui.add_space(16.0);
+
+                            group(ui, &p, |ui| {
+                                paragraph(
+                                    ui,
+                                    "What works in this shell",
+                                    theme::medium(13.0),
+                                    p.text_primary,
+                                    ui.available_width(),
+                                );
+                                ui.add_space(8.0);
+                                bullet(ui, &p, "Custom window chrome, tabs and Spaces");
+                                bullet(ui, &p, "Omnibox parsing for addresses and searches");
+                                bullet(
+                                    ui,
+                                    &p,
+                                    "Internal pages: new tab, settings, engine status",
+                                );
+                                bullet(ui, &p, "Settings saved to your Windows profile");
+                                bullet(
+                                    ui,
+                                    &p,
+                                    "A clearly labelled engine-pending page for every web address",
+                                );
+                            });
+                            ui.add_space(16.0);
+
+                            group(ui, &p, |ui| {
+                                paragraph(
+                                    ui,
+                                    "What comes next",
+                                    theme::medium(13.0),
+                                    p.text_primary,
+                                    ui.available_width(),
+                                );
+                                ui.add_space(6.0);
+                                paragraph(
+                                    ui,
+                                    "Stage 1: a Servo embedding spike. Pin a reviewed Servo revision, implement EngineBackend in a dedicated tessera-engine crate, render offscreen and composite frames into the content area, then route keyboard and pointer input into the engine view. Until that lands, web pages cannot load here.",
+                                    theme::font(12.5),
+                                    p.text_secondary,
+                                    ui.available_width(),
+                                );
+                            });
+                            ui.add_space(28.0);
+
+                            if let Some(choice) = centered_buttons(
+                                ui,
+                                &p,
+                                &[
+                                    ("Open engine settings", ButtonKind::Primary, "settings"),
+                                    ("Back to new tab", ButtonKind::Secondary, "newtab"),
+                                ],
+                            ) {
+                                action = Some(choice);
+                            }
+                            ui.add_space(16.0);
+                            paragraph_centered(
+                                ui,
+                                "No web engine is bundled in this prototype, and no other engine is used in Servo's place.",
+                                theme::font(11.5),
+                                p.text_disabled,
+                                col_w,
+                            );
+                        },
+                    );
+                });
+                ui.add_space(48.0);
+            });
+
+        match action {
+            Some("settings") => self.open_settings_page(Some(SettingsSection::Engine)),
+            Some("newtab") => self.go_home(),
+            _ => {}
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Engine-pending page
+    // ----------------------------------------------------------------------
+
+    fn pending_page(&mut self, ui: &mut Ui, request: &PendingRequest) {
+        let p = self.palette.clone();
+        let full_w = ui.available_width();
+        let col_w = (full_w - 64.0)
+            .clamp(320.0, 620.0)
+            .min((full_w - 32.0).max(220.0));
+        let planned_search = crate::core::planned_url_for_request(request, &self.settings);
+        let mut action: Option<&'static str> = None;
+
+        ScrollArea::vertical()
+            .id_salt("tessera_pending_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(64.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            paragraph_centered(
+                                ui,
+                                "Engine pending",
+                                theme::medium(12.0),
+                                p.text_secondary,
+                                col_w,
+                            );
+                            ui.add_space(8.0);
+                            paragraph_centered(
+                                ui,
+                                "This page needs Servo",
+                                theme::semibold(28.0),
+                                p.text_primary,
+                                col_w,
+                            );
+                            ui.add_space(10.0);
+                            paragraph_centered(
+                                ui,
+                                "The shell captured your request. Nothing was fetched or rendered, and no other engine was substituted.",
+                                theme::font(13.5),
+                                p.text_secondary,
+                                col_w,
+                            );
+                            ui.add_space(28.0);
+
+                            group(ui, &p, |ui| {
+                                let kind_label = match request.kind {
+                                    PendingKind::Url => "Requested address",
+                                    PendingKind::Search => "Search query",
+                                };
+                                ui.label(
+                                    egui::RichText::new(kind_label)
+                                        .font(theme::medium(11.5))
+                                        .color(p.text_secondary),
+                                );
+                                ui.add_space(8.0);
+                                let value_w = ui.available_width();
+                                match request.kind {
+                                    PendingKind::Url => {
+                                        paragraph(
+                                            ui,
+                                            &request.value,
+                                            theme::mono(14.0),
+                                            p.text_primary,
+                                            value_w,
+                                        );
+                                        ui.add_space(10.0);
+                                        paragraph(
+                                            ui,
+                                            "When the engine is attached, Servo will request this address and paint the result here.",
+                                            theme::font(12.5),
+                                            p.text_secondary,
+                                            value_w,
+                                        );
+                                    }
+                                    PendingKind::Search => {
+                                        paragraph(
+                                            ui,
+                                            &request.value,
+                                            theme::medium(18.0),
+                                            p.text_primary,
+                                            value_w,
+                                        );
+                                        ui.add_space(10.0);
+                                        paragraph(
+                                            ui,
+                                            "Planned search URL, not requested:",
+                                            theme::font(11.5),
+                                            p.text_secondary,
+                                            value_w,
+                                        );
+                                        ui.add_space(6.0);
+                                        if let Some(url) = &planned_search {
+                                            inset_mono(ui, &p, url);
+                                        }
+                                    }
+                                }
+                                ui.add_space(14.0);
+                                hairline(ui, &p);
+                                ui.add_space(8.0);
+                                status_row(ui, &p, "Engine status", "Servo not attached");
+                                status_row(ui, &p, "Network request", "Not sent");
+                                status_row(ui, &p, "Substitute engine", "None");
+                            });
+                            ui.add_space(18.0);
+
+                            note(
+                                ui,
+                                &p,
+                                "Tessera's Phase 2 prototype is the browser shell only. Servo is not attached and no other engine is used in its place, so this request stays on this page and is not sent anywhere.",
+                            );
+                            ui.add_space(28.0);
+
+                            if let Some(choice) = centered_buttons(
+                                ui,
+                                &p,
+                                &[
+                                    ("Back to new tab", ButtonKind::Primary, "newtab"),
+                                    ("Edit address", ButtonKind::Secondary, "edit"),
+                                    ("Engine details", ButtonKind::Ghost, "engine"),
+                                ],
+                            ) {
+                                action = Some(choice);
+                            }
+                        },
+                    );
+                });
+                ui.add_space(48.0);
+            });
+
+        match action {
+            Some("newtab") => self.go_home(),
+            Some("edit") => self.focus_omnibox = true,
+            Some("engine") => self.open_internal_page(ENGINE_URL),
+            _ => {}
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Library placeholder pages
+    // ----------------------------------------------------------------------
+
+    fn placeholder_page(&mut self, ui: &mut Ui, title: &str, lead: &str, detail: &str) {
+        let p = self.palette.clone();
+        let full_w = ui.available_width();
+        let col_w = (full_w - 64.0)
+            .clamp(320.0, 580.0)
+            .min((full_w - 32.0).max(220.0));
+        let mut action: Option<&'static str> = None;
+
+        ScrollArea::vertical()
+            .id_salt(("tessera_placeholder_scroll", title))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(72.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            paragraph_centered(
+                                ui,
+                                "Library",
+                                theme::medium(12.0),
+                                p.text_secondary,
+                                col_w,
+                            );
+                            ui.add_space(8.0);
+                            paragraph_centered(
+                                ui,
+                                title,
+                                theme::semibold(28.0),
+                                p.text_primary,
+                                col_w,
+                            );
+                            ui.add_space(10.0);
+                            paragraph_centered(
+                                ui,
+                                lead,
+                                theme::font(13.5),
+                                p.text_secondary,
+                                col_w,
+                            );
+                            ui.add_space(28.0);
+                            group(ui, &p, |ui| {
+                                paragraph(
+                                    ui,
+                                    detail,
+                                    theme::font(12.5),
+                                    p.text_secondary,
+                                    ui.available_width(),
+                                );
+                                ui.add_space(8.0);
+                                paragraph(
+                                    ui,
+                                    "Not stored in this shell. The library store arrives with the engine stage, so this page is an honest placeholder rather than a dead button.",
+                                    theme::font(12.0),
+                                    p.text_secondary,
+                                    ui.available_width(),
+                                );
+                            });
+                            ui.add_space(28.0);
+                            if let Some(choice) = centered_buttons(
+                                ui,
+                                &p,
+                                &[
+                                    ("Back to new tab", ButtonKind::Primary, "newtab"),
+                                    ("Open settings", ButtonKind::Secondary, "settings"),
+                                ],
+                            ) {
+                                action = Some(choice);
+                            }
+                        },
+                    );
+                });
+                ui.add_space(48.0);
+            });
+
+        match action {
+            Some("newtab") => self.go_home(),
+            Some("settings") => self.open_settings_page(None),
+            _ => {}
+        }
+    }
+}

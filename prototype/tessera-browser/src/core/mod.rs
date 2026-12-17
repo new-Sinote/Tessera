@@ -1,0 +1,887 @@
+//! Pure browser-shell state: Spaces, tabs, navigation parsing and per-tab history.
+//!
+//! Nothing in this module performs I/O, network access, or rendering. Every
+//! state transition is deterministic and unit-tested.
+
+pub mod settings;
+
+use settings::Settings;
+
+pub const NEWTAB_URL: &str = "tessera://newtab";
+pub const SETTINGS_URL: &str = "tessera://settings";
+pub const ENGINE_URL: &str = "tessera://engine";
+pub const BOOKMARKS_URL: &str = "tessera://bookmarks";
+pub const HISTORY_URL: &str = "tessera://history";
+pub const DOWNLOADS_URL: &str = "tessera://downloads";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceColor {
+    Amber,
+    Teal,
+    Violet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    Url,
+    Search,
+}
+
+/// A web navigation or search request captured by the shell because no web
+/// engine is attached. It is displayed on the engine-pending page only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRequest {
+    pub kind: PendingKind,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InternalPage {
+    NewTab,
+    Settings,
+    Engine,
+    EnginePending(PendingRequest),
+    Bookmarks,
+    History,
+    Downloads,
+}
+
+impl InternalPage {
+    pub fn url(&self) -> String {
+        match self {
+            Self::NewTab => NEWTAB_URL.to_owned(),
+            Self::Settings => SETTINGS_URL.to_owned(),
+            Self::Engine => ENGINE_URL.to_owned(),
+            Self::EnginePending(request) => pending_url(request.kind, &request.value),
+            Self::Bookmarks => BOOKMARKS_URL.to_owned(),
+            Self::History => HISTORY_URL.to_owned(),
+            Self::Downloads => DOWNLOADS_URL.to_owned(),
+        }
+    }
+}
+
+/// A navigation target produced by the omnibox parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavigationTarget {
+    Internal(InternalPage),
+    Web { url: String },
+    Search { query: String, planned_url: String },
+}
+
+/// Builds a `tessera://engine-pending` URL that carries the requested target.
+pub fn pending_url(kind: PendingKind, value: &str) -> String {
+    let kind_str = match kind {
+        PendingKind::Url => "url",
+        PendingKind::Search => "search",
+    };
+    format!(
+        "tessera://engine-pending?kind={kind_str}&value={}",
+        percent_encode(value)
+    )
+}
+
+/// Parses a `tessera://` URL into an internal page, if it is one.
+pub fn parse_tessera_url(url: &str) -> Option<InternalPage> {
+    let rest = url.strip_prefix("tessera://")?;
+    let (head, query) = match rest.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (rest, None),
+    };
+    let head = head.trim_end_matches('/');
+    match head {
+        "newtab" | "home" | "" => Some(InternalPage::NewTab),
+        "settings" => Some(InternalPage::Settings),
+        "engine" => Some(InternalPage::Engine),
+        "bookmarks" => Some(InternalPage::Bookmarks),
+        "history" => Some(InternalPage::History),
+        "downloads" => Some(InternalPage::Downloads),
+        "engine-pending" => {
+            let mut kind = PendingKind::Url;
+            let mut value = String::new();
+            if let Some(query) = query {
+                for pair in query.split('&') {
+                    let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
+                    match key {
+                        "kind" if raw == "search" => kind = PendingKind::Search,
+                        "value" => value = percent_decode(raw),
+                        _ => {}
+                    }
+                }
+            }
+            Some(InternalPage::EnginePending(PendingRequest { kind, value }))
+        }
+        _ => None,
+    }
+}
+
+/// Human-friendly tab title derived from a URL (internal pages or hosts).
+pub fn title_for_url(url: &str) -> String {
+    match parse_tessera_url(url) {
+        Some(InternalPage::NewTab) => "New Tab".to_owned(),
+        Some(InternalPage::Settings) => "Settings".to_owned(),
+        Some(InternalPage::Engine) => "Servo Engine".to_owned(),
+        Some(InternalPage::Bookmarks) => "Bookmarks".to_owned(),
+        Some(InternalPage::History) => "History".to_owned(),
+        Some(InternalPage::Downloads) => "Downloads".to_owned(),
+        Some(InternalPage::EnginePending(request)) => match request.kind {
+            PendingKind::Url => {
+                let host = host_of(&request.value);
+                if host.is_empty() {
+                    "Engine pending".to_owned()
+                } else {
+                    format!("Pending - {}", shorten(&host, 20))
+                }
+            }
+            PendingKind::Search => format!("Search - {}", shorten(&request.value, 18)),
+        },
+        None => {
+            let host = host_of(url);
+            if host.is_empty() {
+                shorten(url, 28)
+            } else {
+                shorten(&host, 28)
+            }
+        }
+    }
+}
+
+fn shorten(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Extracts a display host from a URL, stripping scheme and `www.`.
+pub fn host_of(url: &str) -> String {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = authority.split('@').next_back().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim_start_matches("www.").to_owned()
+}
+
+pub fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Fills a search template such as `https://duckduckgo.com/?q=%s`.
+pub fn build_search_url(template: &str, query: &str) -> String {
+    let encoded = percent_encode(query);
+    if template.contains("%s") {
+        template.replace("%s", &encoded)
+    } else {
+        format!("{template}{encoded}")
+    }
+}
+
+/// Parses omnibox / new-tab search input into an internal page, an explicit
+/// web URL, or a search query. Returns `None` for blank input.
+pub fn parse_omnibox(input: &str, search_template: &str) -> Option<NavigationTarget> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.to_ascii_lowercase().starts_with("tessera://") {
+        let page = parse_tessera_url(trimmed).unwrap_or(InternalPage::NewTab);
+        return Some(NavigationTarget::Internal(page));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let after_scheme = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        if !after_scheme.is_empty() && !trimmed.chars().any(char::is_whitespace) {
+            return Some(NavigationTarget::Web {
+                url: trimmed.to_owned(),
+            });
+        }
+        return Some(search_target(trimmed, search_template));
+    }
+
+    if !trimmed.chars().any(char::is_whitespace) {
+        if lower == "localhost"
+            || lower.starts_with("localhost:")
+            || lower.starts_with("localhost/")
+        {
+            return Some(NavigationTarget::Web {
+                url: format!("http://{trimmed}"),
+            });
+        }
+        if looks_like_host(trimmed) {
+            return Some(NavigationTarget::Web {
+                url: format!("https://{trimmed}"),
+            });
+        }
+    }
+
+    Some(search_target(trimmed, search_template))
+}
+
+fn search_target(query: &str, search_template: &str) -> NavigationTarget {
+    NavigationTarget::Search {
+        query: query.to_owned(),
+        planned_url: build_search_url(search_template, query),
+    }
+}
+
+fn looks_like_host(token: &str) -> bool {
+    let host_port = token.split(['/', '?', '#']).next().unwrap_or_default();
+    if host_port.is_empty() {
+        return false;
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            host
+        }
+        None => host_port,
+    };
+
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() == 4 && labels.iter().all(|part| part.parse::<u8>().is_ok()) {
+        return true;
+    }
+    if labels.len() < 2 {
+        return false;
+    }
+    let valid_label = |label: &&str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if !labels.iter().all(valid_label) {
+        return false;
+    }
+    let last = labels.last().copied().unwrap_or_default();
+    last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tab {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub history: Vec<String>,
+    pub history_index: usize,
+}
+
+impl Tab {
+    fn new(id: u64, url: String) -> Self {
+        let title = title_for_url(&url);
+        Self {
+            id,
+            title,
+            url: url.clone(),
+            history: vec![url],
+            history_index: 0,
+        }
+    }
+
+    fn navigate(&mut self, url: String) {
+        if self.history.get(self.history_index) == Some(&url) {
+            self.title = title_for_url(&url);
+            return;
+        }
+        let keep = self.history_index.saturating_add(1).min(self.history.len());
+        self.history.truncate(keep);
+        self.history.push(url.clone());
+        self.history_index = self.history.len().saturating_sub(1);
+        self.title = title_for_url(&url);
+        self.url = url;
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index + 1 < self.history.len()
+    }
+
+    fn sync_from_history(&mut self) {
+        if let Some(url) = self.history.get(self.history_index) {
+            self.url = url.clone();
+            self.title = title_for_url(url);
+        }
+    }
+
+    fn go_back(&mut self) -> bool {
+        if self.history_index == 0 {
+            return false;
+        }
+        self.history_index -= 1;
+        self.sync_from_history();
+        true
+    }
+
+    fn go_forward(&mut self) -> bool {
+        if self.history_index + 1 >= self.history.len() {
+            return false;
+        }
+        self.history_index += 1;
+        self.sync_from_history();
+        true
+    }
+
+    fn reload(&mut self) {
+        self.title = title_for_url(&self.url);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Space {
+    pub name: String,
+    pub color: SpaceColor,
+    pub description: String,
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
+}
+
+impl Space {
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active_tab)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub spaces: Vec<Space>,
+    pub active_space: usize,
+    next_tab_id: u64,
+}
+
+impl Session {
+    /// Builds the designed starter state: three Spaces with 3, 2 and 1 tabs.
+    pub fn starter() -> Self {
+        let mut session = Self {
+            spaces: Vec::new(),
+            active_space: 0,
+            next_tab_id: 1,
+        };
+        session.push_seed_space(
+            "Studio",
+            SpaceColor::Amber,
+            "Daily browsing, active tabs and projects.",
+            &[
+                NEWTAB_URL.to_owned(),
+                ENGINE_URL.to_owned(),
+                SETTINGS_URL.to_owned(),
+            ],
+        );
+        session.push_seed_space(
+            "Research",
+            SpaceColor::Teal,
+            "Servo notes, engine status and reading.",
+            &[
+                NEWTAB_URL.to_owned(),
+                pending_url(PendingKind::Url, "https://servo.org/"),
+            ],
+        );
+        session.push_seed_space(
+            "Personal",
+            SpaceColor::Violet,
+            "A quiet corner for everything else.",
+            &[NEWTAB_URL.to_owned()],
+        );
+        session
+    }
+
+    fn push_seed_space(
+        &mut self,
+        name: &str,
+        color: SpaceColor,
+        description: &str,
+        urls: &[String],
+    ) {
+        let mut tabs = Vec::with_capacity(urls.len());
+        for url in urls {
+            let id = self.next_tab_id;
+            self.next_tab_id = self.next_tab_id.saturating_add(1);
+            tabs.push(Tab::new(id, url.clone()));
+        }
+        self.spaces.push(Space {
+            name: name.to_owned(),
+            color,
+            description: description.to_owned(),
+            tabs,
+            active_tab: 0,
+        });
+    }
+
+    pub fn active_space(&self) -> &Space {
+        self.spaces
+            .get(self.active_space)
+            .unwrap_or(&self.spaces[0])
+    }
+
+    pub fn active_space_mut(&mut self) -> &mut Space {
+        let index = self.active_space.min(self.spaces.len().saturating_sub(1));
+        &mut self.spaces[index]
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.active_space().active_tab()
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let space = self.active_space_mut();
+        let index = space.active_tab.min(space.tabs.len().saturating_sub(1));
+        space.tabs.get_mut(index)
+    }
+
+    pub fn total_tabs(&self) -> usize {
+        self.spaces.iter().map(|space| space.tabs.len()).sum()
+    }
+
+    /// Opens a fresh New Tab in the active Space and selects it.
+    pub fn new_tab(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let space = self.active_space_mut();
+        space.tabs.push(Tab::new(id, NEWTAB_URL.to_owned()));
+        space.active_tab = space.tabs.len().saturating_sub(1);
+        id
+    }
+
+    pub fn select_tab(&mut self, index: usize) {
+        let space = self.active_space_mut();
+        if index < space.tabs.len() {
+            space.active_tab = index;
+        }
+    }
+
+    /// Switches Space and selects a tab index inside it (Space-aware tab
+    /// selection used by the session tests and future tab-strip features).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn switch_tab_in_space(&mut self, space_index: usize, tab_index: usize) {
+        if let Some(space) = self.spaces.get_mut(space_index) {
+            if tab_index < space.tabs.len() {
+                space.active_tab = tab_index;
+                self.active_space = space_index;
+            }
+        }
+    }
+
+    /// Closes a tab. Closing the only tab replaces it with a fresh New Tab so
+    /// the shell never shows an empty window. Returns the closed tab's title.
+    pub fn close_tab(&mut self, index: usize) -> Option<String> {
+        if index >= self.active_space().tabs.len() {
+            return None;
+        }
+        if self.active_space().tabs.len() == 1 {
+            let id = self.next_tab_id;
+            self.next_tab_id = self.next_tab_id.saturating_add(1);
+            let space = self.active_space_mut();
+            let title = space.tabs[0].title.clone();
+            space.tabs[0] = Tab::new(id, NEWTAB_URL.to_owned());
+            space.active_tab = 0;
+            return Some(title);
+        }
+        let space = self.active_space_mut();
+        let title = space.tabs[index].title.clone();
+        space.tabs.remove(index);
+        if index < space.active_tab {
+            space.active_tab = space.active_tab.saturating_sub(1);
+        } else if index == space.active_tab {
+            space.active_tab = index.min(space.tabs.len().saturating_sub(1));
+        }
+        Some(title)
+    }
+
+    pub fn cycle_tab(&mut self, forward: bool) {
+        let space = self.active_space_mut();
+        let count = space.tabs.len();
+        if count <= 1 {
+            return;
+        }
+        let current = space.active_tab.min(count - 1);
+        space.active_tab = if forward {
+            (current + 1) % count
+        } else {
+            (current + count - 1) % count
+        };
+    }
+
+    pub fn switch_space(&mut self, index: usize) {
+        if index < self.spaces.len() {
+            self.active_space = index;
+        }
+    }
+
+    /// Switches to a Space and opens a New Tab there (used by Space cards).
+    pub fn open_space_with_new_tab(&mut self, index: usize) {
+        if index < self.spaces.len() {
+            self.active_space = index;
+            self.new_tab();
+        }
+    }
+
+    pub fn navigate_active(&mut self, url: String) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.navigate(url);
+        }
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        self.active_tab_mut().is_some_and(Tab::go_back)
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        self.active_tab_mut().is_some_and(Tab::go_forward)
+    }
+
+    pub fn reload_active(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.reload();
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.active_tab().is_some_and(Tab::can_go_back)
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.active_tab().is_some_and(Tab::can_go_forward)
+    }
+
+    pub fn active_url(&self) -> &str {
+        self.active_tab().map_or(NEWTAB_URL, |tab| tab.url.as_str())
+    }
+}
+
+/// Maps a parsed omnibox target to the URL stored by the shell. Web and search
+/// targets become `tessera://engine-pending` pages because no engine is attached.
+pub fn shell_url_for_target(target: &NavigationTarget) -> String {
+    match target {
+        NavigationTarget::Internal(page) => page.url(),
+        NavigationTarget::Web { url } => pending_url(PendingKind::Url, url),
+        NavigationTarget::Search { query, .. } => pending_url(PendingKind::Search, query),
+    }
+}
+
+/// Convenience used by tests and pages that need the current search URL.
+pub fn planned_url_for_request(request: &PendingRequest, settings: &Settings) -> Option<String> {
+    match request.kind {
+        PendingKind::Search => Some(build_search_url(settings.search_template(), &request.value)),
+        PendingKind::Url => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
+
+    #[test]
+    fn starter_has_three_spaces_with_expected_tabs() {
+        let session = Session::starter();
+        assert_eq!(session.spaces.len(), 3);
+        assert_eq!(session.spaces[0].name, "Studio");
+        assert_eq!(session.spaces[0].tabs.len(), 3);
+        assert_eq!(session.spaces[1].name, "Research");
+        assert_eq!(session.spaces[1].tabs.len(), 2);
+        assert_eq!(session.spaces[2].name, "Personal");
+        assert_eq!(session.spaces[2].tabs.len(), 1);
+        assert_eq!(session.total_tabs(), 6);
+        assert_eq!(session.active_url(), NEWTAB_URL);
+        assert_eq!(session.spaces[1].tabs[1].title, "Pending - servo.org");
+    }
+
+    #[test]
+    fn parses_internal_pages() {
+        assert_eq!(parse_tessera_url(NEWTAB_URL), Some(InternalPage::NewTab));
+        assert_eq!(
+            parse_tessera_url(SETTINGS_URL),
+            Some(InternalPage::Settings)
+        );
+        assert_eq!(parse_tessera_url(ENGINE_URL), Some(InternalPage::Engine));
+        assert_eq!(
+            parse_tessera_url(BOOKMARKS_URL),
+            Some(InternalPage::Bookmarks)
+        );
+        assert_eq!(parse_tessera_url(HISTORY_URL), Some(InternalPage::History));
+        assert_eq!(
+            parse_tessera_url(DOWNLOADS_URL),
+            Some(InternalPage::Downloads)
+        );
+        assert_eq!(parse_tessera_url("tessera://unknown"), None);
+        assert_eq!(parse_tessera_url("https://servo.org/"), None);
+    }
+
+    #[test]
+    fn pending_url_round_trips_unicode_and_punctuation() {
+        let value = "café & rust? a+b=c#d %20";
+        for kind in [PendingKind::Url, PendingKind::Search] {
+            let url = pending_url(kind, value);
+            let parsed = parse_tessera_url(&url).expect("pending URL must parse");
+            match parsed {
+                InternalPage::EnginePending(request) => {
+                    assert_eq!(request.kind, kind);
+                    assert_eq!(request.value, value);
+                }
+                other => panic!("unexpected page: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn percent_decode_keeps_invalid_sequences() {
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%ZZ"), "%ZZ");
+        assert_eq!(percent_decode("a%2Fb"), "a/b");
+    }
+
+    #[test]
+    fn omnibox_blank_returns_none() {
+        assert_eq!(parse_omnibox("   ", TEMPLATE), None);
+    }
+
+    #[test]
+    fn omnibox_recognises_internal_urls() {
+        assert_eq!(
+            parse_omnibox("tessera://settings", TEMPLATE),
+            Some(NavigationTarget::Internal(InternalPage::Settings))
+        );
+        assert_eq!(
+            parse_omnibox("  tessera://engine  ", TEMPLATE),
+            Some(NavigationTarget::Internal(InternalPage::Engine))
+        );
+        assert_eq!(
+            parse_omnibox("tessera://nope", TEMPLATE),
+            Some(NavigationTarget::Internal(InternalPage::NewTab))
+        );
+    }
+
+    #[test]
+    fn omnibox_recognises_urls_and_searches() {
+        assert_eq!(
+            parse_omnibox("https://servo.org/blog", TEMPLATE),
+            Some(NavigationTarget::Web {
+                url: "https://servo.org/blog".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_omnibox("servo.org", TEMPLATE),
+            Some(NavigationTarget::Web {
+                url: "https://servo.org".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_omnibox("github.com/servo/servo", TEMPLATE),
+            Some(NavigationTarget::Web {
+                url: "https://github.com/servo/servo".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_omnibox("localhost:8080/app", TEMPLATE),
+            Some(NavigationTarget::Web {
+                url: "http://localhost:8080/app".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_omnibox("192.168.1.20", TEMPLATE),
+            Some(NavigationTarget::Web {
+                url: "https://192.168.1.20".to_owned()
+            })
+        );
+
+        let search = parse_omnibox("servo wpt scores", TEMPLATE);
+        assert_eq!(
+            search,
+            Some(NavigationTarget::Search {
+                query: "servo wpt scores".to_owned(),
+                planned_url: "https://duckduckgo.com/?q=servo%20wpt%20scores".to_owned(),
+            })
+        );
+        assert!(matches!(
+            parse_omnibox("hello", TEMPLATE),
+            Some(NavigationTarget::Search { .. })
+        ));
+        assert!(matches!(
+            parse_omnibox("https://example.com/a b", TEMPLATE),
+            Some(NavigationTarget::Search { .. })
+        ));
+        assert!(matches!(
+            parse_omnibox("1.5", TEMPLATE),
+            Some(NavigationTarget::Search { .. })
+        ));
+    }
+
+    #[test]
+    fn shell_target_maps_web_and_search_to_pending_pages() {
+        let target = parse_omnibox("servo.org", TEMPLATE).expect("target");
+        let url = shell_url_for_target(&target);
+        assert!(url.starts_with("tessera://engine-pending?"));
+        let search = parse_omnibox("rust browser", TEMPLATE).expect("target");
+        let search_url = shell_url_for_target(&search);
+        match parse_tessera_url(&search_url) {
+            Some(InternalPage::EnginePending(request)) => {
+                assert_eq!(request.kind, PendingKind::Search);
+                assert_eq!(request.value, "rust browser");
+                assert_eq!(
+                    planned_url_for_request(&request, &Settings::default()).as_deref(),
+                    Some("https://duckduckgo.com/?q=rust%20browser")
+                );
+            }
+            other => panic!("unexpected page: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_back_forward_and_truncation() {
+        let mut session = Session::starter();
+        assert!(!session.can_go_back());
+        session.navigate_active(SETTINGS_URL.to_owned());
+        session.navigate_active(ENGINE_URL.to_owned());
+        assert_eq!(
+            session.active_tab().map(|t| t.title.as_str()),
+            Some("Servo Engine")
+        );
+        assert!(session.go_back());
+        assert_eq!(session.active_url(), SETTINGS_URL);
+        assert!(session.can_go_forward());
+        assert!(session.go_back());
+        assert_eq!(session.active_url(), NEWTAB_URL);
+        assert!(!session.go_back());
+        assert!(session.go_forward());
+        assert_eq!(session.active_url(), SETTINGS_URL);
+        session.navigate_active(DOWNLOADS_URL.to_owned());
+        assert!(!session.can_go_forward());
+        assert_eq!(session.active_tab().map(|t| t.history.len()), Some(3));
+        assert_eq!(
+            session.active_tab().map(|t| t.history.clone()),
+            Some(vec![
+                NEWTAB_URL.to_owned(),
+                SETTINGS_URL.to_owned(),
+                DOWNLOADS_URL.to_owned()
+            ])
+        );
+    }
+
+    #[test]
+    fn navigating_to_same_url_does_not_duplicate_history() {
+        let mut session = Session::starter();
+        session.navigate_active(NEWTAB_URL.to_owned());
+        assert_eq!(session.active_tab().map(|t| t.history.len()), Some(1));
+    }
+
+    #[test]
+    fn closing_tabs_selects_sensible_neighbours() {
+        let mut session = Session::starter();
+        session.select_tab(1);
+        let closed = session.close_tab(1);
+        assert_eq!(closed.as_deref(), Some("Servo Engine"));
+        assert_eq!(session.active_space().tabs.len(), 2);
+        assert_eq!(session.active_space().active_tab, 1);
+        assert_eq!(session.active_url(), SETTINGS_URL);
+
+        session.select_tab(0);
+        session.close_tab(1);
+        assert_eq!(session.active_space().active_tab, 0);
+
+        let closed_last = session
+            .close_tab(0)
+            .expect("closing the only tab returns its title");
+        assert_eq!(closed_last, "New Tab");
+        assert_eq!(session.active_space().tabs.len(), 1);
+        assert_eq!(session.active_url(), NEWTAB_URL);
+        assert!(session.close_tab(5).is_none());
+    }
+
+    #[test]
+    fn new_tabs_and_cycling_wrap() {
+        let mut session = Session::starter();
+        let id = session.new_tab();
+        assert!(id > 0);
+        assert_eq!(session.active_space().tabs.len(), 4);
+        assert_eq!(session.active_space().active_tab, 3);
+        session.cycle_tab(true);
+        assert_eq!(session.active_space().active_tab, 0);
+        session.cycle_tab(false);
+        assert_eq!(session.active_space().active_tab, 3);
+    }
+
+    #[test]
+    fn switching_spaces_and_opening_space_cards() {
+        let mut session = Session::starter();
+        session.switch_space(1);
+        assert_eq!(session.active_space().name, "Research");
+        assert_eq!(session.active_url(), NEWTAB_URL);
+        session.open_space_with_new_tab(2);
+        assert_eq!(session.active_space().name, "Personal");
+        assert_eq!(session.active_space().tabs.len(), 2);
+        assert_eq!(session.active_space().active_tab, 1);
+        session.switch_space(99);
+        assert_eq!(session.active_space().name, "Personal");
+        session.switch_tab_in_space(0, 2);
+        assert_eq!(session.active_space().name, "Studio");
+        assert_eq!(session.active_url(), SETTINGS_URL);
+    }
+
+    #[test]
+    fn titles_and_hosts_are_clean() {
+        assert_eq!(title_for_url(NEWTAB_URL), "New Tab");
+        assert_eq!(title_for_url(SETTINGS_URL), "Settings");
+        assert_eq!(title_for_url(ENGINE_URL), "Servo Engine");
+        assert_eq!(title_for_url("https://www.example.com/path"), "example.com");
+        assert_eq!(host_of("https://user@www.servo.org:443/x"), "servo.org");
+        let search = pending_url(PendingKind::Search, "servo browser memory usage");
+        assert_eq!(title_for_url(&search), "Search - servo browser mem…");
+    }
+}
