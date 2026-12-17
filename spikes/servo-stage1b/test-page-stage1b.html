@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>stage1b ready</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 2200px;
+    background: #10202a;
+    color: #f4f7fa;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { position: absolute; left: 40px; top: 8px; margin: 0; font-size: 26px; }
+  #btn {
+    position: absolute; left: 40px; top: 60px; width: 180px; height: 48px;
+    background: #20ccb1; color: #07151a; border: 0; border-radius: 6px;
+    font-size: 18px; font-weight: 700;
+  }
+  #txt {
+    position: absolute; left: 40px; top: 130px; width: 320px; height: 40px;
+    font-size: 18px; padding: 2px 8px;
+  }
+  #bottom { position: absolute; left: 40px; top: 2100px; font-size: 22px; }
+  #note { position: absolute; left: 40px; top: 200px; opacity: 0.8; }
+</style>
+</head>
+<body>
+  <h1>Stage 1b Interaction Page</h1>
+  <button id="btn" onclick="clicks += 1; update()">Click me</button>
+  <input id="txt" type="text">
+  <p id="note">Scroll, click, type, and resize are reported in the page title.</p>
+  <div id="bottom">Bottom marker (scroll target)</div>
+  <script>
+    var clicks = 0;
+    var txt = document.getElementById('txt');
+    function update() {
+      var focused = document.activeElement === txt;
+      document.title = 'stage1b clicks=' + clicks +
+        ' text=' + txt.value +
+        ' scroll=' + Math.round(window.scrollY) +
+        ' focused=' + focused;
+    }
+    txt.addEventListener('input', update);
+    txt.addEventListener('focus', update);
+    txt.addEventListener('blur', update);
+    window.addEventListener('scroll', update);
+    window.addEventListener('load', update);
+    update();
+  </script>
+</body>
+</html>

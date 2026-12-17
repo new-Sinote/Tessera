@@ -1,0 +1,155 @@
+# Mistake Log
+
+Running record of mistakes made while building the Tessera Stage 1b browser
+prototype. Every new mistake gets an entry here when it is found and fixed.
+Entries record what happened, how it was caught, and the correction.
+
+## 2026-12-17 — Stage 1b shell implementation
+
+1. **Wrong `Weak` type in the delegate bridge.**
+   - What: `src/delegate.rs` imported `std::sync::Weak` while the shell uses
+     `Rc<Shell>` (`std::rc::Weak`).
+   - Caught by: `cargo check --all-targets` (E0308).
+   - Fix: switched to `std::rc::{Rc, Weak}`.
+
+2. **Integer literals passed to `f32` parameters in a geometry test.**
+   - What: `ViewportGeometry::from_points(0.0, 88.0, 100, 50, 1.0)` used
+     unsuffixed integers in the new clamped-point test.
+   - Caught by: `cargo check --all-targets` (E0308).
+   - Fix: changed to `100.0, 50.0`.
+
+3. **Trait-object coercion done through `Rc::clone(&offscreen)`.**
+   - What: trying to coerce `Rc<OffscreenRenderingContext>` to
+     `Rc<dyn RenderingContext>` inside `Rc::clone(&offscreen)` failed because
+     the expected type fixed `Rc::clone`'s receiver type.
+   - Caught by: `cargo check --all-targets` (E0308).
+   - Fix: clone the concrete `Rc` into an explicitly typed binding first:
+     `let render_context: Rc<dyn RenderingContext> = offscreen.clone();`.
+
+4. **Read `status_text` from the wrong struct in the UI closure.**
+   - What: `snapshot.status_text` was referenced inside `paint`; `status_text`
+     lives on `snapshot.active` (`ActiveSnapshot`).
+   - Caught by: `cargo check --all-targets` (E0609).
+   - Fix: use `snapshot.active.as_ref().and_then(|active| active.status_text.clone())`.
+
+5. **Passed `Url` by value to a `&Url` parameter, then over-corrected with `&`.**
+   - What: `Shell::new(..., page_url.clone())` expected `&Url`; after switching
+     to `&page_url` while `page_url` was already a `&Url` parameter, clippy
+     flagged a needless borrow.
+   - Caught by: `cargo check` (E0308) and `cargo clippy` (needless_borrow).
+   - Fix: pass `page_url` directly in `App::start`.
+
+6. **Borrow of a `RefCell` temporary kept alive across a tuple expression.**
+   - What: returning `(tab.webview.clone(), tab.url_text.borrow().clone())`
+     from a block while `tabs` was a local `Ref` made the borrow outlive the
+     `RefCell` guard scope (E0597).
+   - Caught by: `cargo check --all-targets`.
+   - Fix: bind `webview` and `url_text` to locals before returning the tuple.
+
+7. **Used deprecated `egui::Id::new`.** 
+   - What: `address_bar_id()` used `Id::new(ADDRESS_BAR_SALT)`, which is
+     deprecated in egui 0.38.1 and would fail under `-D warnings`.
+   - Caught by: compiler deprecation warning.
+   - Fix: use `Id::unique(ADDRESS_BAR_SALT)`.
+
+8. **Left dead helper methods that would trip `-D warnings`.**
+   - What: `FocusState::window_focused()` was unused; `FocusState::owner()` and
+     `ViewportGeometry::size()` were only used in tests, removing them would
+     lose public API/tests without reason.
+   - Caught by: `cargo check --all-targets` dead_code warnings.
+   - Fix: used `owner()` in the status bar focus display and
+     `viewport.size()` in the viewport status label; `window_focused()` was
+     later restored when the trace log needed it.
+
+9. **Unnecessary `mut` binding for `egui` in `Shell::new`.**
+   - What: `mut egui: EguiGlow` was never mutated directly.
+   - Caught by: compiler `unused_mut` warning.
+   - Fix: removed `mut`.
+
+10. **Clippy `single_match` in the embedder-control delegate.**
+    - What: matched `EmbedderControl::InputMethod` with a catch-all `_ => {}`.
+    - Caught by: `cargo clippy --all-targets -- -D warnings`.
+    - Fix: rewrote as `if let` with the unsupported-control note kept above it.
+
+11. **Clippy `wrong_self_convention` on `ViewportGeometry` conversion methods.**
+    - What: `to_page_point(&self, ...)` and `to_page_point_clamped(&self, ...)`
+      on a `Copy` struct should take `self` by value.
+    - Caught by: `cargo clippy --all-targets -- -D warnings`.
+    - Fix: changed both receiver parameters to `self`.
+
+12. **Address bar kept abandoned edits after focus returned to the page.**
+    - What: typed text in the address bar followed by a click on the page left
+      the edited address visible because `synced_url_text` still matched the
+      unchanged page URL.
+    - Caught by: designing the focus-handoff automation scenario; fixed before
+      running the harness.
+    - Fix: added `reset_address_to_active()` and call it when a page click
+      takes focus back from the address bar.
+
+13. **Earlier process slip: used a placeholder site list instead of the real
+    Stage 1b list.**
+    - What: the Stage 1b spec had `[list your 10-15 sites]`; a concrete
+      representative 15-site list was chosen and documented instead of leaving
+      the placeholder. Recorded here because the task initially carried the
+      placeholder unmodified before the decision was made.
+    - Fix: documented the chosen 15 sites (`example.com`, `servo.org`,
+      `en.wikipedia.org`, `github.com`, `news.ycombinator.com`,
+      `rust-lang.org`, `developer.mozilla.org`, `duckduckgo.com`,
+      `wikipedia.org`, `google.com`, `youtube.com`, `reddit.com`,
+      `cloudflare.com`, `microsoft.com`, `bing.com`) and require honest
+      per-site results. Any untested or failed site is reported as such.
+
+14. **Interaction harness appeared hung for over an hour after the test finished.**
+    - What: `stage1b-interact.ps1` embedded the full ~430 KB stderr trace in
+      the results object and passed it to `ConvertTo-Json`. Windows PowerShell
+      5.1 spent over an hour burning one CPU core serializing that large
+      multi-line string, never writing `interaction-results.json`.
+    - Caught by: the user noticing the background shell had run for 1h06m and
+      a standalone timing test that also failed to finish within 30 seconds.
+    - Fix: keep `stderr-trace.log` and `stdout.log` as file references in the
+      JSON (`trace_log`, `stdout_log`) instead of embedding their full text.
+      The same hang recurred in `stage1b-idle.ps1` when it embedded raw
+      `stdout.log` text; switched that result to `stdout_path` as well.
+
+15. **Clean-exit check reported a false failure with a null exit code.**
+    - What: `Start-Process -PassThru` with redirected stdout/stderr leaves
+      `Process.ExitCode` null in Windows PowerShell 5.1 after `WaitForExit`,
+      so the harness printed `process exited with code ` and marked exit 0 as
+      `clean=false`.
+    - Caught by: the first clean interaction run (all 17 UI steps passed, only
+      the exit check failed).
+    - Fix: access `$proc.Handle` immediately after `Start-Process` in the
+      interaction, matrix, and idle harnesses so the process handle (and its
+      exit code) is retained. Verified with `cmd /c exit 7`.
+
+16. **Servo's shutdown wakes logged `stage1b: failed to wake event loop`.**
+    - What: Servo worker threads called the event-loop waker while tabs were
+      being destroyed after winit stopped accepting proxy events, producing
+      up to 11 scary-looking error lines on every clean exit.
+    - Caught by: `stderr-trace.log` from the smoke and interaction runs.
+    - Fix: `Waker` now shares an `AtomicBool` shutdown flag with `Shell`;
+      `Shell::drop` sets it before tearing down tabs, and the waker suppresses
+      the error when shutdown is in progress.
+
+17. **Misdiagnosed user interference as an input bug.**
+    - What: during an interrupted test run the window title showed extra
+      clicks and text `ahahahah...`; this was the user typing and clicking in
+      the live test window, not corrupted key forwarding.
+    - Caught by: the user explaining they had typed into the window.
+    - Lesson: when a trace shows odd input, first check whether the window
+      was touched by anyone else; keep manual interaction out of automated
+      runs.
+
+18. **Idle CPU/repaint test was nearly reported from one anomalous run.**
+    - What: the first run of `stage1b-idle.ps1` measured 2.39 % of one CPU
+      core during the 15 s idle sample because trace timestamps showed a
+      one-off 198-frame burst at t=64.494-64.812 s; a single sample would have
+      looked like continuous idle repainting or hidden a real bug.
+    - Caught by: bucketing frame timestamps from `trace-run1.log` instead of
+      trusting the aggregate CPU number.
+    - Fix: reran the identical harness unchanged; the second run measured
+      0.104 % of one core with 5 startup frames total (last at t=0.272 s) and
+      0 frames during the 60 s idle wait and 15 s sample. Both runs are kept
+      (`results-run1.json`/`trace-run1.log` and `results.json`/`trace.log`)
+      and the anomaly is documented in `spikes/servo-stage1b/REPORT.md`.
+      Lesson: repeat idle measurements and inspect frame timestamps.

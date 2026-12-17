@@ -7,10 +7,10 @@ This directory records significant decisions for Tessera, the Servo + Rust Windo
 | ADR | Title | Status | Date |
 |---|---|---|---|
 | [ADR-0001](ADR-0001-SERVO-AS-RENDERING-ENGINE.md) | Servo as the rendering engine | Accepted | 2026-12-17 |
+| [ADR-0002](ADR-0002-EMBEDDING-AND-COMPOSITING.md) | Embedding and compositing architecture (egui chrome + Servo offscreen GL contexts) | Accepted — conditional go | 2026-12-17 |
 
 Planned/needed ADRs (not yet written; track in [Open Questions](../16_OPEN_QUESTIONS.md)):
 
-- ADR-0002: Phase 1 embedding/compositing architecture (window GL vs offscreen/wgpu) - after Stage 1 spike.
 - ADR-0003: Product license and governance - before public code/alpha.
 - ADR-0004: Storage engine (SQLite/rusqlite vs redb) - Stage 3.
 - ADR-0005: Extension manifest/lifecycle target and JS runtime/process model - Stage 9.
