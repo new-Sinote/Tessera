@@ -1,0 +1,8 @@
+# Local build output, logs and tools for the Stage 1b gate crate (not committed).
+.tools/
+target/
+/build-debug.log
+/build-release.log
+/clippy.log
+/test.log
+/fmt.log

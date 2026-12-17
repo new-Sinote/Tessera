@@ -1,0 +1,15 @@
+﻿{
+    "exe":  "C:\\New folder\\spikes\\servo-stage1b\\scripts\\..\\target\\debug\\servo-stage1b-gate.exe",
+    "exe_bytes":  208559616,
+    "window_title":  "Tessera Stage 1b Gate",
+    "client_width":  1000,
+    "client_height":  700,
+    "foreground":  true,
+    "wait_seconds":  8,
+    "working_set_bytes":  236081152,
+    "private_bytes":  324489216,
+    "processes_in_tree":  1,
+    "exit_code":  0,
+    "screenshot":  "C:\\New folder\\spikes\\servo-stage1b\\scripts\\..\\evidence\\gate-first-frame.png",
+    "stderr":  "stage1b-gate: pid=16764 page=file:///C:/New%20folder/spikes/servo-stage1b/test-page.html initial_size=1000x700 scale_factor=1\n"
+}
