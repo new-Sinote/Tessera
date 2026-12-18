@@ -893,7 +893,7 @@ impl TesseraApp {
                         ui,
                         p,
                         "Block third-party cookies",
-                        "Keep cross-site cookies out of the default profile.",
+                        "Keep cross-site cookies out of the default profile. Not enforced yet.",
                         &mut self.settings.privacy.block_third_party_cookies,
                         true,
                     );
@@ -902,7 +902,7 @@ impl TesseraApp {
                         ui,
                         p,
                         "HTTPS-first mode",
-                        "Upgrade typed addresses to HTTPS and warn before falling back.",
+                        "Upgrade typed addresses to HTTPS and warn before falling back. Not enforced yet.",
                         &mut self.settings.privacy.https_first,
                         true,
                     );
@@ -911,7 +911,7 @@ impl TesseraApp {
                         ui,
                         p,
                         "Block fingerprinting",
-                        "Reduce the signals pages can use to recognise your device.",
+                        "Reduce the signals pages can use to recognise your device. Not enforced yet.",
                         &mut self.settings.privacy.block_fingerprinting,
                         true,
                     );

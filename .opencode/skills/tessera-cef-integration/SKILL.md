@@ -28,7 +28,9 @@ before changing the subsystem it covers). CEF crate is pinned
 3. **Child windows:** one windowed ALLOY child HWND per web tab, parented to
    the winit window, positioned to the egui content rect in physical pixels.
    Show with `SW_SHOWNOACTIVATE` only (`SW_SHOW` steals OS focus and loops
-   `ApplyWindowTask`). Hide with `SW_HIDE` + `host.was_hidden(1)`.
+   `ApplyWindowTask`). Hide with `SW_HIDE` only — `was_hidden` is a
+   documented no-op for windowed browsers (pinned cef-dll-sys headers:
+   "only used when window rendering is disabled"), so do not call it.
 4. **Navigation ownership (the bounce bug, MISTAKES 38):** reconcile must
    only post a navigation when the *session* URL changed
    (`last_session_url` tracking + `should_navigate_to_session` in

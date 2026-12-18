@@ -478,6 +478,24 @@ tab; the waker send result is checked with registration rollback;
 download registry keys are (tab, id) and deletions verify the file's
 creation-time identity so a user-replaced file is never unlinked.
 
+## Post-M1 hardening Task 1: was_hidden removal, debug log severity, privacy captions (2026-12-19)
+
+Research-derived (`CEF_INTEGRATION` §6/§8.6, `IMPLEMENTATION_OPPORTUNITIES`
+#8, `CEF_PRIVACY_SECURITY` §8.1). Pinned-header verification
+(cef-dll-sys bindings line 26977): `was_hidden` is "only used when
+window rendering is disabled" — Tessera is windowed, so both call sites
+(`CloseTabTask` hide path, `apply_tab_window` visibility branch) were
+no-ops; `SW_HIDE` remains solely responsible for hiding. Calls removed;
+the tessera-cef-integration skill invariant corrected to match.
+`log_severity` is now `WARNING` under `debug_assertions` (CEF writes
+`debug.log` beside the executable on Windows; verified present after a
+debug run) and stays `DISABLE` in release. The three privacy captions
+(third-party cookies, HTTPS-first, fingerprinting) now end with "Not
+enforced yet." — the section already disclosed policy-only status, the
+captions now say it per-row. Live-verified: page load, tab switch to
+Settings and back, and tab close all hide/show/reveal cleanly with no
+orphaned child HWND; clean exit.
+
 ## M1 Task 10: Sandbox spike — feature+flag flip is NOT sufficient (2026-12-19)
 
 Spike per `docs/research/CEF_INTEGRATION.md` §8.1: enabled cef's

@@ -311,7 +311,13 @@ fn ensure_initialized() -> Result<(), String> {
             multi_threaded_message_loop: 1,
             cache_path: CefString::from(cache_path.as_str()),
             root_cache_path: CefString::from(cache_path.as_str()),
-            log_severity: LogSeverity::DISABLE,
+            // Surface CEF warnings in dev builds (sandbox/GPU/fallback
+            // diagnostics); release stays quiet.
+            log_severity: if cfg!(debug_assertions) {
+                LogSeverity::WARNING
+            } else {
+                LogSeverity::DISABLE
+            },
             ..Default::default()
         };
 
@@ -2483,7 +2489,6 @@ wrap_task! {
                         unsafe {
                             let _ = ShowWindow(hwnd as *mut core::ffi::c_void, SW_HIDE);
                         }
-                        host.was_hidden(1);
                     }
                 }
                 host.close_browser(1);
@@ -2752,7 +2757,6 @@ fn apply_tab_window(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
                 if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
         }
-        host.was_hidden(i32::from(!visible));
         let mut state = lock_state(shared);
         state.applied_visible = Some(visible);
     }
