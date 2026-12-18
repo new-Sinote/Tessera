@@ -361,3 +361,52 @@ escape (our sanitizer is the second, unit-tested layer). Post-review
 re-verification after atomic reservation: content still lands
 correctly. Stale "downloads not implemented" shell copy updated in the
 same commit. Test files cleaned up after each run.
+
+## M1 Task 7: ContextMenuHandler — custom egui menu (2026-12-19)
+
+Default probed first (logging handler, return 0): Alloy's default menu
+is minimal — Back / Forward / Print… / View page source (model_count=5
+with separator) with no link actions at all, even on a link. Params
+carry x/y view coordinates and link/source/page/selection/editable
+state, which the custom menu consumes directly.
+
+**Implementation:** `run_context_menu` returns 1 (custom display):
+snapshot params into a `ContextMenuEvent`, register the callback clone,
+suspend the child HWND through the shared modal machinery, and wake
+the shell. The shell paints a Pure Black egui menu at the click point
+(content-rect origin + params x/y, clamped to the viewport): Back /
+Forward (session-state enabled), Reload, then context rows — Open link
+in new tab / Copy link address (link), Open image in new tab / Copy
+image address (image source), standard edit commands via CEF ids
+110–117 when editable (Copy for plain selection), and View page
+source. Shell-direct actions execute shell-side then `cont(0)`;
+standard ids are passed through `cont(id)` for CEF's default handling;
+outside-click/Esc/Enter/Space dismiss via `cancel()`. Exclusivity with
+JS dialogs and permission prompts is enforced in both directions
+(a second modal is suppressed with `cont(0)`, never CEF's default
+menu), and cleanup runs on dismiss, load start, renderer termination,
+and tab close. Probe logging behind `TESSERA_CONTEXT_PROBE=1`.
+
+**Live-verified:** link menu renders exactly at the click point with
+disabled Forward greyed; "Open link in new tab" opens the echo page in
+a new managed tab; "Copy link address" puts the exact link URL on the
+clipboard (command id=0, dismissed logged); plain-page menu opens with
+no link rows and Escape dismisses it with the page fully restored.
+(Menu-row pixel coordinates were verified by screenshot pixel scan
+after an initial automation miss by ~15px.)
+
+Independent-review fixes applied before commit: `view-source:` is now
+a real omnibox Web target (http/https remainder only, unit-tested) —
+previously View page source fell through to a search for the literal
+string; modal exclusivity is now checked in both directions across all
+three registries (JS dialog / permission / context menu) with every
+suspension clear routed through `refresh_tab_suspension`; menu height
+for viewport clamping counts separators and global item spacing
+exactly, with a lower clamp too (bottom-edge right-click verified
+fully on-screen); edit rows enable from CEF's edit-state flags and
+Copy link uses the unfiltered URL; a full-screen blocker layer under
+the menu prevents double-activation of shell widgets underneath, and
+egui focus is surrendered/restored around the menu. Suppressed-menu
+dismissals are counted so CEF's id-less dismissed callback cannot drop
+a real pending menu. Re-verified live after fixes: View page source
+renders the source with the correct omnibox URL.

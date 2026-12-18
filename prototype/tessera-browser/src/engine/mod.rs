@@ -176,6 +176,42 @@ impl UiWaker {
     pub fn permission_cancelled(&self, request_id: u64) {
         self.send(UserEvent::PermissionCancelled(request_id));
     }
+
+    /// Hand a custom context-menu request to the shell. Called from CEF's
+    /// UI thread inside `run_context_menu` (which returns 1 for custom
+    /// display). Returns false when the event loop is already gone.
+    pub fn context_menu(&self, event: ContextMenuEvent) -> bool {
+        self.send(UserEvent::ContextMenu(event))
+    }
+
+    /// Tell the shell CEF dismissed a context menu (navigation/closure).
+    pub fn context_menu_cancelled(&self, request_id: u64) {
+        self.send(UserEvent::ContextMenuCancelled(request_id));
+    }
+}
+
+/// Snapshot of the page context a custom context menu was requested for.
+/// Plain `Send` data; the CEF callback stays engine-side.
+#[derive(Debug, Clone)]
+pub struct ContextMenuEvent {
+    pub request_id: u64,
+    pub tab_id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub link_url: String,
+    /// Unfiltered link URL (CEF's intended value for copy actions).
+    pub unfiltered_link_url: String,
+    pub source_url: String,
+    pub page_url: String,
+    pub selection_text: String,
+    pub is_editable: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub can_cut: bool,
+    pub can_copy: bool,
+    pub can_paste: bool,
+    pub can_delete: bool,
+    pub can_select_all: bool,
 }
 
 /// Human-readable names for `cef_permission_request_types_t` bits set in a
@@ -425,6 +461,14 @@ impl Engine {
     /// Hand keyboard ownership back to the page after a prompt dialog.
     pub fn restore_page_focus(&mut self) {
         self.inner.restore_page_focus();
+    }
+
+    /// Answer a custom context menu: `Some(command_id)` continues with
+    /// that command (0 = no command, shell already acted; standard
+    /// MENU_ID_* values run CEF's default implementation), `None`
+    /// cancels the menu. Continuation runs on CEF's UI thread via task.
+    pub fn answer_context_menu(&mut self, request_id: u64, tab_id: u64, command: Option<i32>) {
+        self.inner.answer_context_menu(request_id, tab_id, command);
     }
 
     /// Answer a pending permission prompt. Called on the winit thread;

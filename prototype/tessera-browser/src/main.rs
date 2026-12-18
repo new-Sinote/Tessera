@@ -56,6 +56,8 @@ pub enum UserEvent {
     JsDialogCancelled(u64),
     PermissionPrompt(crate::engine::PermissionPromptEvent),
     PermissionCancelled(u64),
+    ContextMenu(crate::engine::ContextMenuEvent),
+    ContextMenuCancelled(u64),
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -116,6 +118,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PermissionPrompt(event) => runtime.on_permission_prompt(event),
             UserEvent::PermissionCancelled(request_id) => {
                 runtime.on_permission_cancelled(request_id)
+            }
+            UserEvent::ContextMenu(event) => runtime.on_context_menu(event),
+            UserEvent::ContextMenuCancelled(request_id) => {
+                runtime.on_context_menu_cancelled(request_id)
             }
         }
     }
@@ -257,6 +263,16 @@ impl Runtime {
 
     fn on_permission_cancelled(&mut self, request_id: u64) {
         self.app.handle_permission_cancelled(request_id);
+        self.window.request_redraw();
+    }
+
+    fn on_context_menu(&mut self, event: crate::engine::ContextMenuEvent) {
+        self.app.handle_context_menu(&self.egui.egui_ctx, event);
+        self.window.request_redraw();
+    }
+
+    fn on_context_menu_cancelled(&mut self, request_id: u64) {
+        self.app.handle_context_menu_cancelled(request_id);
         self.window.request_redraw();
     }
 

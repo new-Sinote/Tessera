@@ -253,6 +253,22 @@ pub fn parse_omnibox(input: &str, search_template: &str) -> Option<NavigationTar
     }
 
     let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("view-source:") {
+        // Context-menu "View page source" and typed view-source navigations:
+        // only for http(s) targets, passed through verbatim as a Web target.
+        let rest = &trimmed["view-source:".len()..];
+        let valid = !rest.is_empty()
+            && !trimmed.chars().any(char::is_whitespace)
+            && url::Url::parse(rest)
+                .map(|url| matches!(url.scheme(), "http" | "https"))
+                .unwrap_or(false);
+        if valid {
+            return Some(NavigationTarget::Web {
+                url: trimmed.to_owned(),
+            });
+        }
+        return Some(search_target(trimmed, search_template));
+    }
     if lower.starts_with("http://") || lower.starts_with("https://") {
         let after_scheme = trimmed
             .split_once("://")
@@ -544,6 +560,17 @@ impl Session {
         if activate {
             space.active_tab = space.tabs.len().saturating_sub(1);
         }
+    }
+
+    /// Opens a new tab at `url` in the active Space and selects it
+    /// (context-menu "Open link in new tab").
+    pub fn new_tab_with_url(&mut self, url: String) -> u64 {
+        let id = allocate_tab_id();
+        let engine_name = self.engine_name;
+        let space = self.active_space_mut();
+        space.tabs.push(Tab::new(id, url, engine_name));
+        space.active_tab = space.tabs.len().saturating_sub(1);
+        id
     }
 
     /// Records which engine backend labels the internal `tessera://engine` page.
@@ -874,6 +901,20 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_omnibox("view-source:https://example.com/blog", TEMPLATE),
+            Some(NavigationTarget::Web {
+                url: "view-source:https://example.com/blog".to_owned()
+            })
+        );
+        assert!(matches!(
+            parse_omnibox("view-source:", TEMPLATE),
+            Some(NavigationTarget::Search { .. })
+        ));
+        assert!(matches!(
+            parse_omnibox("view-source:ftp://example.com/x", TEMPLATE),
+            Some(NavigationTarget::Search { .. })
+        ));
+        assert_eq!(
             parse_omnibox("github.com/example/project", TEMPLATE),
             Some(NavigationTarget::Web {
                 url: "https://github.com/example/project".to_owned()
@@ -1074,6 +1115,20 @@ mod tests {
         session.open_popup_tab(bg_id, opener_id, "https://example.com/bg".to_owned(), false);
         assert_eq!(session.active_space, 0);
         assert_eq!(session.spaces[1].tabs.len(), 4);
+    }
+
+    #[test]
+    fn new_tab_with_url_opens_selected_tab_at_url() {
+        let mut session = Session::starter();
+        let before = session.active_space().tabs.len();
+        let id = session.new_tab_with_url("https://example.com/linked".to_owned());
+        let space = session.active_space();
+        assert_eq!(space.tabs.len(), before + 1);
+        assert_eq!(space.tabs[space.active_tab].id, id);
+        assert_eq!(
+            space.tabs[space.active_tab].url,
+            "https://example.com/linked"
+        );
     }
 
     #[test]

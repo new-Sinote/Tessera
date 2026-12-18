@@ -12,8 +12,8 @@ use crate::core::{
     parse_omnibox, shell_url_for_target, NavigationTarget, Session, NEWTAB_URL, SETTINGS_URL,
 };
 use crate::engine::{
-    media_permission_names, permission_names, Engine, JsDialogEvent, JsDialogKind,
-    PermissionPromptEvent,
+    media_permission_names, permission_names, ContextMenuEvent, Engine, JsDialogEvent,
+    JsDialogKind, PermissionPromptEvent,
 };
 use crate::platform::{self, PlatformInfo};
 use crate::theme::{self, Metrics, Palette};
@@ -25,6 +25,36 @@ use std::time::Duration;
 /// focus-aware omnibox synchronisation).
 pub(super) fn omnibox_id() -> egui::Id {
     egui::Id::unique("tessera_omnibox")
+}
+
+/// One row of the shell context menu. Returns true when clicked.
+fn context_menu_row(ui: &mut Ui, palette: &Palette, label: &str, enabled: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(224.0, 28.0), Sense::click());
+    if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), palette.hover);
+    }
+    ui.painter().text(
+        egui::Pos2::new(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        theme::font(12.5),
+        if enabled {
+            palette.text_primary
+        } else {
+            palette.text_disabled
+        },
+    );
+    enabled && response.clicked()
+}
+
+fn context_menu_separator(ui: &mut Ui, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(224.0, 9.0), Sense::hover());
+    ui.painter().hline(
+        rect.left() + 8.0..=rect.right() - 8.0,
+        rect.center().y,
+        Stroke::new(1.0, palette.border),
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +119,31 @@ pub struct PermissionPromptRequest {
     pub(super) focus_given: bool,
 }
 
+/// A pending custom context menu presented by the shell at the page
+/// click point. The engine holds the CEF callback; answering removes
+/// the entry and continues it (or cancels on outside-click/Esc).
+#[derive(Debug, Clone)]
+pub struct ContextMenuRequest {
+    pub(super) request_id: u64,
+    pub(super) tab_id: u64,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) link_url: String,
+    pub(super) unfiltered_link_url: String,
+    pub(super) source_url: String,
+    pub(super) page_url: String,
+    pub(super) selection_text: String,
+    pub(super) is_editable: bool,
+    pub(super) can_undo: bool,
+    pub(super) can_redo: bool,
+    pub(super) can_cut: bool,
+    pub(super) can_copy: bool,
+    pub(super) can_paste: bool,
+    pub(super) can_delete: bool,
+    pub(super) can_select_all: bool,
+    pub(super) focus_given: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub message: String,
@@ -118,6 +173,7 @@ pub struct TesseraApp {
     pub(super) newtab_query: String,
     pub(super) js_dialogs: VecDeque<JsDialogRequest>,
     pub(super) permission_prompts: VecDeque<PermissionPromptRequest>,
+    pub(super) context_menus: VecDeque<ContextMenuRequest>,
     /// In-memory permission decisions for this session only (M1 scope;
     /// persistence arrives with the M2 store). Keyed by
     /// (origin, media, mask): media and general-prompt masks are
@@ -178,6 +234,7 @@ impl TesseraApp {
             newtab_query: String::new(),
             js_dialogs: VecDeque::new(),
             permission_prompts: VecDeque::new(),
+            context_menus: VecDeque::new(),
             permission_decisions: HashMap::new(),
             toast: None,
             save_state: SaveState::Idle,
@@ -455,6 +512,74 @@ impl TesseraApp {
             .retain(|req| req.request_id != request_id);
     }
 
+    /// Queue a custom context-menu request from the engine.
+    pub(crate) fn handle_context_menu(&mut self, ctx: &Context, event: ContextMenuEvent) {
+        let is_active = self
+            .session
+            .active_tab()
+            .is_some_and(|tab| tab.id == event.tab_id);
+        self.context_menus.push_back(ContextMenuRequest {
+            request_id: event.request_id,
+            tab_id: event.tab_id,
+            x: event.x,
+            y: event.y,
+            link_url: event.link_url,
+            unfiltered_link_url: event.unfiltered_link_url,
+            source_url: event.source_url,
+            page_url: event.page_url,
+            selection_text: event.selection_text,
+            is_editable: event.is_editable,
+            can_undo: event.can_undo,
+            can_redo: event.can_redo,
+            can_cut: event.can_cut,
+            can_copy: event.can_copy,
+            can_paste: event.can_paste,
+            can_delete: event.can_delete,
+            can_select_all: event.can_select_all,
+            focus_given: is_active,
+        });
+        if is_active {
+            self.engine.focus_shell();
+            // OS focus moved to the parent, but egui focus may still sit
+            // on a chrome widget (omnibox): surrender it so keystrokes
+            // cannot leak into the omnibox behind the modal menu.
+            ctx.memory_mut(|memory| memory.surrender_focus(omnibox_id()));
+        }
+        ctx.request_repaint();
+    }
+
+    /// CEF dismissed a context menu (navigation/closure/command): drop
+    /// it without answering — the engine already completed it.
+    pub(crate) fn handle_context_menu_cancelled(&mut self, request_id: u64) {
+        let had_focus = self
+            .context_menus
+            .iter()
+            .any(|req| req.request_id == request_id && req.focus_given);
+        self.context_menus
+            .retain(|req| req.request_id != request_id);
+        if had_focus {
+            self.engine.restore_page_focus();
+        }
+    }
+
+    fn answer_context_menu_by_id(&mut self, request_id: u64, command: Option<i32>) {
+        let Some(index) = self
+            .context_menus
+            .iter()
+            .position(|req| req.request_id == request_id)
+        else {
+            return;
+        };
+        let Some(req) = self.context_menus.remove(index) else {
+            return;
+        };
+        if req.focus_given {
+            self.engine.restore_page_focus();
+        }
+        self.engine
+            .answer_context_menu(req.request_id, req.tab_id, command);
+    }
+
     fn answer_permission_by_id(&mut self, request_id: u64, allowed: bool, store_decision: bool) {
         let Some(index) = self
             .permission_prompts
@@ -519,7 +644,25 @@ impl TesseraApp {
             .retain(|req| valid_tabs.contains(&req.tab_id));
         self.permission_prompts
             .retain(|req| valid_tabs.contains(&req.tab_id));
+        self.context_menus
+            .retain(|req| valid_tabs.contains(&req.tab_id));
         let active_id = self.session.active_tab().map(|tab| tab.id);
+        // Context menu for the active tab is modal for keys: Esc/Enter/
+        // Space dismiss it (cancel) without activating anything.
+        if let Some(front) = self
+            .context_menus
+            .iter()
+            .find(|req| Some(req.tab_id) == active_id)
+            .cloned()
+        {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+                || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
+                || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space))
+            {
+                self.answer_context_menu_by_id(front.request_id, None);
+            }
+            return true;
+        }
         // Permission prompt for the active tab takes keyboard precedence:
         // Enter, Esc, and Space all deny WITHOUT storing a decision
         // (keyboard must never be the grant path — Space would otherwise
@@ -835,6 +978,254 @@ impl TesseraApp {
         }
     }
 
+    fn paint_context_menu(&mut self, ctx: &Context, content_rect: egui::Rect) {
+        let valid_tabs: Vec<u64> = self
+            .session
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+            .collect();
+        self.context_menus
+            .retain(|req| valid_tabs.contains(&req.tab_id));
+        let active_id = self.session.active_tab().map(|tab| tab.id);
+        let Some(mut req) = self
+            .context_menus
+            .iter()
+            .find(|req| Some(req.tab_id) == active_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !req.focus_given {
+            self.engine.focus_shell();
+            req.focus_given = true;
+        }
+        let palette = self.palette.clone();
+        #[derive(Clone, PartialEq)]
+        enum MenuAction {
+            None,
+            Back,
+            Forward,
+            Reload,
+            OpenLink,
+            CopyLink,
+            OpenImage,
+            CopyImage,
+            ViewSource,
+            Command(i32),
+        }
+        let mut action = MenuAction::None;
+        let can_back = self.session.can_go_back();
+        let can_forward = self.session.can_go_forward();
+        let has_link = !req.link_url.is_empty();
+        let has_image = !req.source_url.is_empty();
+        let has_selection = !req.selection_text.is_empty();
+        // Exact height for viewport clamping: rows (28px), separators
+        // (9px), global item spacing (8px, theme.rs), frame margins (8px).
+        let has_page = !req.page_url.is_empty();
+        let mut row_count = 3_usize; // Back, Forward, Reload
+        let mut sep_count = 0_usize;
+        if has_link {
+            row_count += 2;
+            sep_count += 1;
+        }
+        if has_image {
+            row_count += 2;
+            sep_count += 1;
+        }
+        if req.is_editable {
+            row_count += 7;
+            sep_count += 1;
+        } else if has_selection {
+            row_count += 1;
+            sep_count += 1;
+        }
+        if has_page {
+            row_count += 1;
+            sep_count += 1;
+        }
+        let elements = row_count + sep_count;
+        let menu_h = 8.0
+            + row_count as f32 * 28.0
+            + sep_count as f32 * 9.0
+            + elements.saturating_sub(1) as f32 * 8.0;
+        let menu_w = 240.0_f32;
+        let origin = egui::Pos2::new(
+            (content_rect.min.x + req.x as f32).clamp(
+                content_rect.min.x,
+                (content_rect.max.x - menu_w).max(content_rect.min.x),
+            ),
+            (content_rect.min.y + req.y as f32).clamp(
+                content_rect.min.y,
+                (content_rect.max.y - menu_h).max(content_rect.min.y),
+            ),
+        );
+        // Full-screen blocker on the same layer, painted before (below)
+        // the menu: clicks land here instead of activating shell widgets
+        // underneath while the menu is open (double-activation guard).
+        let screen_rect = ctx
+            .input(|input| input.raw.screen_rect)
+            .unwrap_or(content_rect);
+        let blocker = egui::Area::new(egui::Id::unique(("tessera_ctx_blocker", req.request_id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                ui.allocate_rect(screen_rect, Sense::click());
+            });
+        let blocker_clicked = blocker.response.clicked();
+        let area = egui::Area::new(egui::Id::unique(("tessera_context_menu", req.request_id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(origin);
+        let inner = area.show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(palette.elevated)
+                .stroke(Stroke::new(1.0, palette.border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_width(224.0);
+                    if action == MenuAction::None
+                        && context_menu_row(ui, &palette, "Back", can_back)
+                    {
+                        action = MenuAction::Back;
+                    }
+                    if action == MenuAction::None
+                        && context_menu_row(ui, &palette, "Forward", can_forward)
+                    {
+                        action = MenuAction::Forward;
+                    }
+                    if action == MenuAction::None && context_menu_row(ui, &palette, "Reload", true)
+                    {
+                        action = MenuAction::Reload;
+                    }
+                    if has_link {
+                        context_menu_separator(ui, &palette);
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "Open link in new tab", true)
+                        {
+                            action = MenuAction::OpenLink;
+                        }
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "Copy link address", true)
+                        {
+                            action = MenuAction::CopyLink;
+                        }
+                    }
+                    if has_image {
+                        context_menu_separator(ui, &palette);
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "Open image in new tab", true)
+                        {
+                            action = MenuAction::OpenImage;
+                        }
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "Copy image address", true)
+                        {
+                            action = MenuAction::CopyImage;
+                        }
+                    }
+                    if req.is_editable {
+                        context_menu_separator(ui, &palette);
+                        for (label, id, enabled) in [
+                            ("Undo", 110, req.can_undo),
+                            ("Redo", 111, req.can_redo),
+                            ("Cut", 112, req.can_cut),
+                            ("Copy", 113, req.can_copy),
+                            ("Paste", 114, req.can_paste),
+                            ("Delete", 116, req.can_delete),
+                            ("Select all", 117, req.can_select_all),
+                        ] {
+                            if action == MenuAction::None
+                                && context_menu_row(ui, &palette, label, enabled)
+                            {
+                                action = MenuAction::Command(id);
+                            }
+                        }
+                    } else if has_selection {
+                        context_menu_separator(ui, &palette);
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "Copy", req.can_copy)
+                        {
+                            action = MenuAction::Command(113);
+                        }
+                    }
+                    if has_page {
+                        context_menu_separator(ui, &palette);
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "View page source", true)
+                        {
+                            action = MenuAction::ViewSource;
+                        }
+                    }
+                });
+        });
+        // Outside-click dismissal (the opening right-click landed inside
+        // the menu rect, so it cannot immediately dismiss it). The
+        // blocker above also consumed the click, so it cannot activate
+        // the shell widget underneath on release.
+        let outside_click = blocker_clicked
+            || ctx
+                .input(|input| input.pointer.press_origin())
+                .is_some_and(|pos| !inner.response.rect.contains(pos));
+        match action {
+            MenuAction::None => {
+                if outside_click {
+                    self.answer_context_menu_by_id(req.request_id, None);
+                } else if let Some(entry) = self
+                    .context_menus
+                    .iter_mut()
+                    .find(|entry| entry.request_id == req.request_id)
+                {
+                    entry.focus_given = req.focus_given;
+                }
+            }
+            MenuAction::Back => {
+                self.go_back();
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::Forward => {
+                self.go_forward();
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::Reload => {
+                self.engine.reload_tab(req.tab_id);
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::OpenLink => {
+                self.session.new_tab_with_url(req.link_url.clone());
+                self.refresh_omnibox_from_tab();
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::CopyLink => {
+                // CEF's unfiltered URL is the intended copy value.
+                let copy_url = if req.unfiltered_link_url.is_empty() {
+                    req.link_url.clone()
+                } else {
+                    req.unfiltered_link_url.clone()
+                };
+                ctx.copy_text(copy_url);
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::OpenImage => {
+                self.session.new_tab_with_url(req.source_url.clone());
+                self.refresh_omnibox_from_tab();
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::CopyImage => {
+                ctx.copy_text(req.source_url.clone());
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::ViewSource => {
+                let target = format!("view-source:{}", req.page_url);
+                self.navigate_input(ctx, &target);
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::Command(id) => {
+                self.answer_context_menu_by_id(req.request_id, Some(id));
+            }
+        }
+    }
+
     pub(super) fn close_active_tab(&mut self, ctx: &Context) {
         let index = self.session.active_space().active_tab;
         self.close_tab_at(ctx, index);
@@ -1118,6 +1509,7 @@ impl TesseraApp {
         self.paint_toast(&ctx);
         self.paint_js_dialog(&ctx);
         self.paint_permission_prompt(&ctx);
+        self.paint_context_menu(&ctx, content_rect);
 
         // Reconcile once more so UI commands from this frame (tab switches,
         // navigations, Space changes) take effect before IME/cursor sync.

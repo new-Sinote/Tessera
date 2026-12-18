@@ -422,6 +422,257 @@ wrap_client! {
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(CefDownloadHandler::new(self.tab_id, self.waker.clone()))
         }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(CefContextMenuHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+    }
+}
+
+/// Temporary context-menu probe logging switch (`TESSERA_CONTEXT_PROBE=1`).
+static CONTEXT_PROBE: OnceLock<bool> = OnceLock::new();
+
+fn context_probe_enabled() -> bool {
+    *CONTEXT_PROBE.get_or_init(|| {
+        std::env::var("TESSERA_CONTEXT_PROBE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// Pending custom context-menu callbacks: request_id -> (tab_id, callback).
+/// Same lifecycle rules as the JS-dialog/permission registries.
+static CONTEXT_MENU_CALLBACKS: OnceLock<Mutex<HashMap<u64, (u64, RunContextMenuCallback)>>> =
+    OnceLock::new();
+
+fn lock_context_menu_callbacks(
+) -> std::sync::MutexGuard<'static, HashMap<u64, (u64, RunContextMenuCallback)>> {
+    let callbacks = CONTEXT_MENU_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
+    match callbacks.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn context_menu_pending(tab_id: u64) -> bool {
+    lock_context_menu_callbacks()
+        .values()
+        .any(|(owner, _)| *owner == tab_id)
+}
+
+/// Remove every pending context-menu callback for a tab, returning them
+/// with the registry lock already dropped so callback release at the
+/// call site cannot re-enter a handler under lock (same rule as the
+/// JS-dialog take helper).
+fn take_context_menus_for_tab(tab_id: u64) -> Vec<(u64, RunContextMenuCallback)> {
+    let mut callbacks = lock_context_menu_callbacks();
+    let ids: Vec<u64> = callbacks
+        .iter()
+        .filter(|(_, (owner, _))| *owner == tab_id)
+        .map(|(id, _)| *id)
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| callbacks.remove(&id).map(|(_, cb)| (id, cb)))
+        .collect()
+}
+
+/// Count of suppressed run_context_menu invocations per tab (completed
+/// immediately with cont(0) because another modal was pending). CEF
+/// fires on_context_menu_dismissed for those too, and that callback
+/// carries no id — without this counter the dismissed handler could
+/// mistake a suppressed invocation's dismissal for the pending menu's
+/// and drop the real entry.
+static CONTEXT_MENU_SUPPRESSED: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+
+fn note_suppressed_context_menu(tab_id: u64) {
+    let counts = CONTEXT_MENU_SUPPRESSED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match counts.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard.entry(tab_id).or_insert(0) += 1;
+}
+
+fn consume_suppressed_context_menu(tab_id: u64) -> bool {
+    let counts = CONTEXT_MENU_SUPPRESSED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match counts.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match guard.get_mut(&tab_id) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn userfree_to_string(value: &CefStringUserfree) -> String {
+    CefString::from(value).to_string()
+}
+
+/// Register a custom context menu: store the callback, suspend the tab's
+/// child HWND (the egui menu would otherwise be covered), hand the
+/// snapshot to the shell. Returns false on shutdown, when another modal
+/// is pending for the tab, or when the shell loop is gone (rolled back).
+fn begin_context_menu(
+    tab_id: u64,
+    shared: &Arc<Mutex<SharedState>>,
+    waker: &UiWaker,
+    mut event: super::ContextMenuEvent,
+    callback: &RunContextMenuCallback,
+) -> bool {
+    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire)
+        || js_dialog_pending(tab_id)
+        || permission_pending_for_tab(tab_id)
+        || context_menu_pending(tab_id)
+    {
+        return false;
+    }
+    event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
+    lock_context_menu_callbacks().insert(event.request_id, (tab_id, callback.clone()));
+    lock_state(shared).dialog_suspended = true;
+    let request_id = event.request_id;
+    if !waker.context_menu(event) {
+        lock_context_menu_callbacks().remove(&request_id);
+        refresh_tab_suspension(tab_id, shared);
+        return false;
+    }
+    true
+}
+
+wrap_context_menu_handler! {
+    struct CefContextMenuHandler {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            // The default model is left untouched and unused: the shell
+            // builds its menu from the params snapshot in run_context_menu.
+            if context_probe_enabled() {
+                if let Some(params) = params {
+                    eprintln!(
+                        "CONTEXT_PROBE before tab={} x={} y={} type_flags={:?} link={} src={} page={} selection={:?} editable={} media={:?} model_count={}",
+                        self.tab_id,
+                        params.xcoord(),
+                        params.ycoord(),
+                        params.type_flags(),
+                        userfree_to_string(&params.link_url()),
+                        userfree_to_string(&params.source_url()),
+                        userfree_to_string(&params.page_url()),
+                        userfree_to_string(&params.selection_text()),
+                        params.is_editable(),
+                        params.media_type(),
+                        model.map(|model| model.count() as i32).unwrap_or(-1),
+                    );
+                }
+            }
+        }
+
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let Some(params) = params else {
+                return 0;
+            };
+            let edit_bits = cef::sys::cef_context_menu_edit_state_flags_t::from(
+                params.edit_state_flags(),
+            )
+            .0;
+            let event = super::ContextMenuEvent {
+                request_id: 0,
+                tab_id: self.tab_id,
+                x: params.xcoord(),
+                y: params.ycoord(),
+                link_url: userfree_to_string(&params.link_url()),
+                unfiltered_link_url: userfree_to_string(&params.unfiltered_link_url()),
+                source_url: userfree_to_string(&params.source_url()),
+                page_url: userfree_to_string(&params.page_url()),
+                selection_text: userfree_to_string(&params.selection_text()),
+                is_editable: params.is_editable() != 0,
+                can_undo: edit_bits & 1 != 0,
+                can_redo: edit_bits & 2 != 0,
+                can_cut: edit_bits & 4 != 0,
+                can_copy: edit_bits & 8 != 0,
+                can_paste: edit_bits & 16 != 0,
+                can_delete: edit_bits & 32 != 0,
+                can_select_all: edit_bits & 64 != 0,
+            };
+            if context_probe_enabled() {
+                eprintln!(
+                    "CONTEXT_PROBE run_context_menu tab={} x={} y={} link={}",
+                    self.tab_id, event.x, event.y, event.link_url
+                );
+            }
+            if begin_context_menu(self.tab_id, &self.shared, &self.waker, event, callback) {
+                1
+            } else {
+                // Another modal is pending (or shutdown/rollback): show
+                // no menu at all rather than CEF's default over a hidden
+                // shell modal stack. Count it so the following
+                // on_context_menu_dismissed is not mistaken for the
+                // pending menu's dismissal.
+                note_suppressed_context_menu(self.tab_id);
+                callback.cont(0, EventFlags::default());
+                1
+            }
+        }
+
+        fn on_context_menu_command(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            command_id: ::std::os::raw::c_int,
+            _event_flags: EventFlags,
+        ) -> ::std::os::raw::c_int {
+            if context_probe_enabled() {
+                eprintln!(
+                    "CONTEXT_PROBE command tab={} id={command_id} (default handling)",
+                    self.tab_id
+                );
+            }
+            0
+        }
+
+        fn on_context_menu_dismissed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+        ) {
+            if context_probe_enabled() {
+                eprintln!("CONTEXT_PROBE dismissed tab={}", self.tab_id);
+            }
+            if consume_suppressed_context_menu(self.tab_id) {
+                return;
+            }
+            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+                self.waker.context_menu_cancelled(request_id);
+            }
+            refresh_tab_suspension(self.tab_id, &self.shared);
+        }
     }
 }
 
@@ -692,7 +943,10 @@ fn js_dialog_pending(tab_id: u64) -> bool {
 /// Clear the child-HWND suspension once neither a JS dialog nor a
 /// permission prompt is pending for the tab.
 fn refresh_tab_suspension(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
-    if !js_dialog_pending(tab_id) && !permission_pending_for_tab(tab_id) {
+    if !js_dialog_pending(tab_id)
+        && !permission_pending_for_tab(tab_id)
+        && !context_menu_pending(tab_id)
+    {
         lock_state(shared).dialog_suspended = false;
     }
 }
@@ -727,7 +981,7 @@ fn begin_permission_prompt(
     // Cross-registry exclusivity: a JS dialog and a permission prompt for
     // the same tab must never be pending at once (both suspend the same
     // child HWND; answering one must not unsuspend the other).
-    if js_dialog_pending(event.tab_id) {
+    if js_dialog_pending(event.tab_id) || context_menu_pending(event.tab_id) {
         return false;
     }
     event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
@@ -1088,6 +1342,9 @@ wrap_request_handler! {
                 }
                 self.waker.permission_cancelled(request_id);
             }
+            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+                self.waker.context_menu_cancelled(request_id);
+            }
             refresh_tab_suspension(self.tab_id, &self.shared);
             {
                 let mut state = lock_state(&self.shared);
@@ -1138,7 +1395,7 @@ fn begin_js_dialog(
         return false;
     }
     // Cross-registry exclusivity (see begin_permission_prompt).
-    if permission_pending_for_tab(tab_id) {
+    if permission_pending_for_tab(tab_id) || context_menu_pending(tab_id) {
         return false;
     }
     event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
@@ -1461,6 +1718,9 @@ wrap_load_handler! {
                     callback.cancel();
                 }
                 self.waker.permission_cancelled(request_id);
+            }
+            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+                self.waker.context_menu_cancelled(request_id);
             }
             refresh_tab_suspension(self.tab_id, &self.shared);
         }
@@ -1854,6 +2114,9 @@ wrap_life_span_handler! {
                 }
                 self.waker.permission_cancelled(request_id);
             }
+            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+                self.waker.context_menu_cancelled(request_id);
+            }
             let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
             if removed.is_some() {
                 OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel);
@@ -2071,6 +2334,40 @@ wrap_task! {
                             PermissionRequestResult::DENY
                         });
                     }
+                }
+            }
+            if let Some(shared) = &self.shared {
+                apply_tab_window(self.tab_id, shared);
+            }
+            self.waker.engine_wake();
+        }
+    }
+}
+
+wrap_task! {
+    struct ContextMenuAnswerTask {
+        request_id: u64,
+        tab_id: u64,
+        shared: Option<Arc<Mutex<SharedState>>>,
+        command: Option<i32>,
+        waker: UiWaker,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let removed = lock_context_menu_callbacks().remove(&self.request_id);
+            let owned = removed
+                .as_ref()
+                .is_some_and(|(owner_tab, _)| *owner_tab == self.tab_id);
+            if owned {
+                if let Some(shared) = &self.shared {
+                    refresh_tab_suspension(self.tab_id, shared);
+                }
+            }
+            if let Some((_, callback)) = removed {
+                match self.command {
+                    Some(command_id) => callback.cont(command_id, EventFlags::default()),
+                    None => callback.cancel(),
                 }
             }
             if let Some(shared) = &self.shared {
@@ -2642,6 +2939,18 @@ impl CefEngine {
             requested_permissions,
             self.waker.clone(),
         );
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            // Engine closing: leave the registration (see answer_js_dialog).
+        }
+        self.window.request_redraw();
+    }
+
+    /// Answer a custom context menu from the shell (see Engine facade).
+    /// The continuation runs on CEF's UI thread via a posted task.
+    pub fn answer_context_menu(&mut self, request_id: u64, tab_id: u64, command: Option<i32>) {
+        let shared = self.tabs.get(&tab_id).map(|tab| Arc::clone(&tab.shared));
+        let mut task =
+            ContextMenuAnswerTask::new(request_id, tab_id, shared, command, self.waker.clone());
         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
             // Engine closing: leave the registration (see answer_js_dialog).
         }
