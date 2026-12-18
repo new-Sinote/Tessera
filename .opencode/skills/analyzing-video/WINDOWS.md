@@ -19,3 +19,10 @@ The scripts are bash; on this Windows machine run them with Git Bash, not PowerS
 
 Verified: `scripts/video-info.sh` smoke-tested under Git Bash against a generated
 640x360/3s test clip — correct JSON output (tier short, stream 0).
+
+Verified full run 2026-12-18 on a 15.2s/60fps/HEVC screen recording:
+`extract-frames.sh` segfaulted in ffmpeg's `drawtext` filter (this WinGet ffmpeg
+build has no fontconfig config: "Cannot load default config file" then access
+violation). Fix applied to the installed copy: every `drawtext` filter now pins
+`fontfile='C\:/Windows/Fonts/arial.ttf'`, which bypasses fontconfig. After the
+fix, all 912 frames + 57 grids + 8 scene key frames extracted cleanly at 60 fps.

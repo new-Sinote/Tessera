@@ -162,7 +162,7 @@ echo "Output: $OUTPUT_DIR"
 echo ""
 
 # Build FFmpeg filter - resize to max 1280px wide, burn timestamp
-FILTER="fps=${FPS},scale='min(1280,iw)':-2,drawtext=text='%{pts\\:hms}':x=10:y=10:fontsize=28:fontcolor=white:borderw=2:bordercolor=black"
+FILTER="fps=${FPS},scale='min(1280,iw)':-2,drawtext=text='%{pts\\:hms}':x=10:y=10:fontsize=28:fontcolor=white:borderw=2:bordercolor=black:fontfile='C\:/Windows/Fonts/arial.ttf'"
 
 # Add frame limit if specified
 EFFECTIVE_FRAME_LIMIT="$MAX_FRAMES"
@@ -194,7 +194,7 @@ echo "=== Creating Montage Grids ==="
 # Determine grid cell size based on orientation
 # Parse grid layout to determine if portrait-optimized
 GRID_CELL_WIDTH=640
-MONTAGE_FILTER="fps=${FPS},scale='min(${GRID_CELL_WIDTH},iw)':-2,drawtext=text='%{pts\\:hms}':x=5:y=5:fontsize=16:fontcolor=white:borderw=1:bordercolor=black,tile=${GRID_LAYOUT}"
+MONTAGE_FILTER="fps=${FPS},scale='min(${GRID_CELL_WIDTH},iw)':-2,drawtext=text='%{pts\\:hms}':x=5:y=5:fontsize=16:fontcolor=white:borderw=1:bordercolor=black:fontfile='C\:/Windows/Fonts/arial.ttf',tile=${GRID_LAYOUT}"
 
 ffmpeg -i "$INPUT" \
     "${MAP_ARGS[@]}" \
@@ -236,7 +236,7 @@ if [[ "$SCENE_COUNT" -gt 0 ]]; then
             "${MAP_ARGS[@]}" \
             -ss "$TIMESTAMP" \
             -frames:v 1 \
-            -vf "scale='min(1280,iw)':-2,drawtext=text='${TIMESTAMP}s':x=10:y=10:fontsize=32:fontcolor=white:borderw=2:bordercolor=black" \
+            -vf "scale='min(1280,iw)':-2,drawtext=text='${TIMESTAMP}s':x=10:y=10:fontsize=32:fontcolor=white:borderw=2:bordercolor=black:fontfile='C\:/Windows/Fonts/arial.ttf'" \
             -q:v 1 \
             -update 1 \
             "$OUTFILE" \
