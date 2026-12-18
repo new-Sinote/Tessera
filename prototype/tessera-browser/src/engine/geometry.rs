@@ -1,5 +1,5 @@
-//! Conversion between egui points, physical window pixels, and the active
-//! Servo offscreen viewport.
+//! Conversion between egui points and physical window pixels for the CEF
+//! child-window viewport.
 
 /// Viewport of the active page in physical window pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +42,7 @@ impl ViewportGeometry {
 
     /// Convert a window cursor position in physical pixels into page-local
     /// physical pixels, or `None` when it is outside the page viewport.
+    #[cfg(test)]
     pub fn to_page_point(self, cursor_x_px: f64, cursor_y_px: f64) -> Option<(f32, f32)> {
         let x = cursor_x_px - self.left_px;
         let y = cursor_y_px - self.top_px;
@@ -57,34 +58,13 @@ impl ViewportGeometry {
     /// Clamp a window cursor position to the nearest page pixel. Used while a
     /// mouse button pressed on the page is still held, so drag and release
     /// events keep reaching the page even if the pointer leaves the viewport.
+    #[cfg(test)]
     pub fn to_page_point_clamped(self, cursor_x_px: f64, cursor_y_px: f64) -> (f32, f32) {
         let max_x = f64::from(self.width_px.saturating_sub(1));
         let max_y = f64::from(self.height_px.saturating_sub(1));
         let x = (cursor_x_px - self.left_px).clamp(0.0, max_x);
         let y = (cursor_y_px - self.top_px).clamp(0.0, max_y);
         (x as f32, y as f32)
-    }
-}
-
-/// Rectangle passed to Servo's `render_to_parent` callback.
-///
-/// egui reports callback viewports with a bottom-left origin (`from_bottom_px`)
-/// while GL expects that same bottom-left Y coordinate for the destination
-/// rectangle. The top-left Y is intentionally not used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlitRect {
-    pub x: i32,
-    pub y_from_bottom: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-pub fn blit_rect(left_px: i32, from_bottom_px: i32, width_px: i32, height_px: i32) -> BlitRect {
-    BlitRect {
-        x: left_px,
-        y_from_bottom: from_bottom_px,
-        width: width_px,
-        height: height_px,
     }
 }
 
@@ -147,22 +127,5 @@ mod tests {
         assert_eq!(viewport.to_page_point_clamped(10.0, 100.0), (10.0, 12.0));
         assert_eq!(viewport.to_page_point_clamped(-40.0, 0.0), (0.0, 0.0));
         assert_eq!(viewport.to_page_point_clamped(500.0, 500.0), (99.0, 49.0));
-    }
-
-    #[test]
-    fn blit_rect_uses_bottom_origin_not_top() {
-        // ViewportInPixels for a full 1000x700 window with a 112px callback at
-        // the bottom: top_px is 588, from_bottom_px is 112.
-        let rect = blit_rect(24, 112, 800, 96);
-        assert_eq!(
-            rect,
-            BlitRect {
-                x: 24,
-                y_from_bottom: 112,
-                width: 800,
-                height: 96,
-            }
-        );
-        assert_ne!(rect.y_from_bottom, 588);
     }
 }

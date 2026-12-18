@@ -143,6 +143,8 @@ impl TesseraApp {
             maximized: false,
             close_requested: false,
         };
+        let engine_name = app.engine.display_name();
+        app.session.set_engine_name(engine_name);
         app.refresh_omnibox_from_tab();
 
         if let Some(notice) = app.storage_notice.clone() {
@@ -156,7 +158,8 @@ impl TesseraApp {
         &mut self.engine
     }
 
-    /// Spin Servo and apply delegate events before the UI pass.
+    /// Spin the engine before the UI pass (CEF runs on its own UI thread, so
+    /// this is currently a no-op kept for the shared paint loop).
     pub(crate) fn spin_engine(&mut self) {
         self.engine.spin();
     }
@@ -174,7 +177,7 @@ impl TesseraApp {
         self.refresh_omnibox_from_tab();
     }
 
-    /// Reconcile Servo views with the shell's tabs and active tab.
+    /// Reconcile CEF browser views with the shell's tabs and active tab.
     fn reconcile_engine(&mut self) {
         let valid_tabs: Vec<u64> = self
             .session
@@ -384,6 +387,36 @@ impl TesseraApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.maximized));
     }
 
+    /// Apply a shell shortcut forwarded by a native engine whose child window
+    /// currently owns keyboard focus (for example Ctrl+L pressed while a CEF
+    /// page is focused).
+    pub(crate) fn handle_engine_shortcut(
+        &mut self,
+        ctx: &Context,
+        shortcut: crate::engine::ShellShortcut,
+    ) {
+        use crate::engine::ShellShortcut;
+        match shortcut {
+            ShellShortcut::NewTab => self.new_tab(ctx, true),
+            ShellShortcut::CloseTab => self.close_active_tab(ctx),
+            ShellShortcut::FocusOmnibox => self.focus_omnibox = true,
+            ShellShortcut::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
+            ShellShortcut::OpenSettings => self.open_settings_page(None),
+            ShellShortcut::PrevTab => {
+                self.session.cycle_tab(false);
+                self.refresh_omnibox_from_tab();
+            }
+            ShellShortcut::NextTab => {
+                self.session.cycle_tab(true);
+                self.refresh_omnibox_from_tab();
+            }
+            ShellShortcut::Reload => self.reload_active(ctx),
+            ShellShortcut::Back => self.go_back(),
+            ShellShortcut::Forward => self.go_forward(),
+        }
+        ctx.request_repaint();
+    }
+
     fn handle_shortcuts(&mut self, ctx: &Context) {
         let (
             new_tab,
@@ -525,7 +558,7 @@ impl TesseraApp {
         // CentralPanel: a CentralPanel consumes the root Ui's available rect,
         // which makes egui report every pointer position in the area as "over
         // egui" and swallow page clicks/wheel events. Leaving the root rect
-        // unallocated keeps the content area free for Servo input.
+        // unallocated keeps the content area free for engine input.
         let content_rect = ui.available_rect_before_wrap();
         ui.painter()
             .rect_filled(content_rect, CornerRadius::ZERO, palette.bg);

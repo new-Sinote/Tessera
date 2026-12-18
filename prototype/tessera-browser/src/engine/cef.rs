@@ -1,0 +1,1332 @@
+//! CEF (Chromium Embedded Framework) backend for Tessera.
+//!
+//! Each web tab owns one windowed CEF browser created as a child HWND of the
+//! winit window. CEF runs a separate UI thread (`multi_threaded_message_loop`)
+//! and its own renderer/GPU helper processes, so all browser wrapper objects
+//! stay on that UI thread. Shell state shared with CEF callbacks is plain
+//! `Send` data behind a mutex.
+//!
+//! # Safety
+//!
+//! This module contains the FFI glue the crate's `#![deny(unsafe_code)]`
+//! otherwise forbids:
+//!
+//! * Direct `user32` calls (`SetWindowPos`, `ShowWindow`, `SetFocus`) from
+//!   `windows-sys` to position, show/hide and focus the child HWND. They are
+//!   wrapped in small safe helpers with `// SAFETY:` comments.
+//! * CEF's raw helper-process entry point (`cef::execute_process`) and
+//!   initialization are called through the safe `cef` crate API.
+//!
+//! CEF's Windows sandbox is deliberately disabled (`no_sandbox = 1`) for this
+//! prototype because the sandbox bootstrap library is not shipped or
+//! configured; this is a documented limitation, not a production default.
+
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use cef::args::Args;
+use cef::*;
+use egui::{Align2, Color32, CornerRadius, FontId, Rect as EguiRect, Ui};
+use egui_glow::EguiGlow;
+use url::Url;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, GetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+};
+use winit::event::WindowEvent;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::Window;
+
+use super::focus::FocusState;
+use super::geometry::ViewportGeometry;
+use super::ActiveViewState;
+use super::{same_url, ShellShortcut, UiWaker};
+
+const CEF_DISPLAY_VERSION: &str = "158.1.1";
+
+fn lock_state(shared: &Arc<Mutex<SharedState>>) -> MutexGuard<'_, SharedState> {
+    match shared.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn cef_cache_dir() -> std::path::PathBuf {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    root.join("Tessera").join("cef-cache")
+}
+
+static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
+/// Total `do_close` calls received; shutdown waits for one per closing tab
+/// before destroying the parent window (see `CefEngine::shutdown`).
+static DO_CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // CEF wrapper objects are not safe to move between threads; the map is
+    // only touched from CEF's UI thread (tasks and callbacks).
+    static BROWSERS: RefCell<HashMap<u64, Browser>> = RefCell::new(HashMap::new());
+}
+
+/// State shared between the egui/winit thread, CEF callbacks and CEF UI tasks.
+struct SharedState {
+    expected_url: Option<String>,
+    current_url: Option<String>,
+    last_seen_url: Option<String>,
+    title: Option<String>,
+    error: Option<String>,
+    hwnd: Option<isize>,
+    created: bool,
+    create_posted: bool,
+    closed: bool,
+    visible: bool,
+    want_focus: bool,
+    page_focus: bool,
+    bounds: Option<(i32, i32, i32, i32)>,
+    applied_bounds: Option<(i32, i32, i32, i32)>,
+    applied_visible: Option<bool>,
+    applied_focus: Option<bool>,
+    programmatic_focus: bool,
+    focus_epoch: u64,
+    reset_scroll_on_load: bool,
+}
+
+impl Default for SharedState {
+    fn default() -> Self {
+        Self {
+            expected_url: None,
+            current_url: None,
+            last_seen_url: None,
+            title: None,
+            error: None,
+            hwnd: None,
+            created: false,
+            create_posted: false,
+            closed: false,
+            visible: false,
+            want_focus: false,
+            page_focus: false,
+            bounds: None,
+            applied_bounds: None,
+            applied_visible: Some(false),
+            applied_focus: Some(false),
+            programmatic_focus: false,
+            focus_epoch: 0,
+            reset_scroll_on_load: false,
+        }
+    }
+}
+
+struct CefTab {
+    shared: Arc<Mutex<SharedState>>,
+}
+
+/// CEF 148+ requires every process to pin an API version through
+/// `cef_api_hash` before any other CEF call; otherwise the first vtable
+/// dispatch aborts with "called with invalid version -1".
+fn pin_api_version() {
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+}
+
+/// Process-wide CEF helper check. Must be called before any winit window or
+/// event loop exists: CEF launches helper processes by re-running this
+/// executable with `--type=...`, and `execute_process` runs them.
+pub fn preflight() -> Option<i32> {
+    // Check the process arguments directly: no CEF API may be called before
+    // `execute_process` / `initialize` decides which role this process has.
+    let is_helper = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--type" || arg.starts_with("--type="));
+    if !is_helper {
+        return None;
+    }
+    pin_api_version();
+    let args = Args::new();
+    let code = execute_process(Some(args.as_main_args()), None, std::ptr::null_mut());
+    if code >= 0 {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+fn ensure_initialized() -> Result<(), String> {
+    let result = INIT.get_or_init(|| {
+        pin_api_version();
+        let cache_dir = cef_cache_dir();
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|error| format!("cannot create CEF cache directory: {error}"))?;
+        let cache_path = cache_dir.to_string_lossy().into_owned();
+
+        let settings = Settings {
+            // Prototype only: the CEF sandbox bootstrap is not configured.
+            no_sandbox: 1,
+            multi_threaded_message_loop: 1,
+            cache_path: CefString::from(cache_path.as_str()),
+            root_cache_path: CefString::from(cache_path.as_str()),
+            log_severity: LogSeverity::DISABLE,
+            ..Default::default()
+        };
+
+        let args = Args::new();
+        let mut app = CefHostApp::new();
+        let code = initialize(
+            Some(args.as_main_args()),
+            Some(&settings),
+            Some(&mut app),
+            std::ptr::null_mut(),
+        );
+        // CEF's C API returns 1 (true) on success and 0 on failure.
+        if code == 0 {
+            return Err("cef_initialize returned 0 (failure)".to_owned());
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+wrap_app! {
+    struct CefHostApp;
+
+    impl App {
+        /// Tessera's prototype uses CEF's software compositor: in the test
+        /// environment the CEF GPU helper process exits at startup with
+        /// `0x80000003` before its first frame. This is a documented
+        /// limitation; remove the switch where hardware GPU rendering works.
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            if let Some(command_line) = command_line {
+                command_line.append_switch(Some(&CefString::from("disable-gpu")));
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(CefBrowserProcessHandler::new())
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct CefBrowserProcessHandler;
+
+    impl BrowserProcessHandler {}
+}
+
+wrap_client! {
+    struct CefClient {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+        initial_url: String,
+    }
+
+    impl Client {
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(CefDisplayHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(CefLifeSpanHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+                self.initial_url.clone(),
+            ))
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(CefLoadHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(CefKeyboardHandler::new(self.waker.clone()))
+        }
+
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(CefFocusHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct CefDisplayHandler {
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            let Some(frame) = frame else {
+                return;
+            };
+            if frame.is_main() == 0 {
+                return;
+            }
+            let Some(url) = url else {
+                return;
+            };
+            let text = url.to_string();
+            let mut state = lock_state(&self.shared);
+            // Ignore the initial blank document if a real navigation is
+            // already expected.
+            if text == "about:blank"
+                && state
+                    .expected_url
+                    .as_deref()
+                    .is_some_and(|expected| expected != "about:blank")
+            {
+                return;
+            }
+            if state.current_url.as_deref() != Some(text.as_str()) {
+                state.current_url = Some(text);
+                drop(state);
+                self.waker.engine_wake();
+            }
+        }
+
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let title = title
+                .map(CefString::to_string)
+                .filter(|title| !title.trim().is_empty());
+            let mut state = lock_state(&self.shared);
+            if state.title != title {
+                state.title = title;
+                drop(state);
+                self.waker.engine_wake();
+            }
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct CefLoadHandler {
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl LoadHandler {
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _http_status_code: i32,
+        ) {
+            let reset = {
+                let mut state = lock_state(&self.shared);
+                let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
+                if state.reset_scroll_on_load && is_main {
+                    state.reset_scroll_on_load = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if reset {
+                if let Some(frame) = frame {
+                    // CEF/Chromium preserves the scroll offset across a
+                    // reload; reset it once the new document has loaded so a
+                    // reload returns the page to the top.
+                    frame.execute_java_script(
+                        Some(&CefString::from(
+                            "window.scrollTo(0, 0);\
+                             document.documentElement.scrollTop = 0;\
+                             document.body.scrollTop = 0;",
+                        )),
+                        None,
+                        0,
+                    );
+                }
+            }
+        }
+
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: i32,
+            _can_go_back: i32,
+            _can_go_forward: i32,
+        ) {
+            let mut state = lock_state(&self.shared);
+            let loading = is_loading != 0;
+            if loading && state.error.is_some() {
+                state.error = None;
+                drop(state);
+                self.waker.engine_wake();
+            }
+        }
+
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            _failed_url: Option<&CefString>,
+        ) {
+            if frame.is_some_and(|frame| frame.is_main() == 0) {
+                return;
+            }
+            let code = cef::sys::cef_errorcode_t::from(error_code);
+            if code == cef::sys::cef_errorcode_t::ERR_ABORTED {
+                return;
+            }
+            let message = error_text
+                .map(CefString::to_string)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| format!("Load failed ({})", code as i32));
+            let mut state = lock_state(&self.shared);
+            if state.error.as_deref() != Some(message.as_str()) {
+                state.error = Some(message);
+                drop(state);
+                self.waker.engine_wake();
+            }
+        }
+    }
+}
+
+wrap_keyboard_handler! {
+    struct CefKeyboardHandler {
+        waker: UiWaker,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::MSG>,
+            is_keyboard_shortcut: Option<&mut i32>,
+        ) -> i32 {
+            let Some(event) = event else {
+                return 0;
+            };
+            // CEF's RAWKEYDOWN corresponds to a Windows WM_KEYDOWN; handling
+            // it here forwards shell shortcuts before the page consumes them.
+            if event.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            let ctrl = event.modifiers & 4 != 0; // EVENTFLAG_CONTROL_DOWN
+            let alt = event.modifiers & 8 != 0; // EVENTFLAG_ALT_DOWN
+            let shift = event.modifiers & 2 != 0; // EVENTFLAG_SHIFT_DOWN
+            let key = event.windows_key_code as u32;
+            let Some(shortcut) = ShellShortcut::from_virtual_key(ctrl, alt, shift, key) else {
+                return 0;
+            };
+            self.waker.shortcut(shortcut);
+            if let Some(flag) = is_keyboard_shortcut {
+                *flag = 1;
+            }
+            1
+        }
+    }
+}
+
+wrap_focus_handler! {
+    struct CefFocusHandler {
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl FocusHandler {
+        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+            let mut state = lock_state(&self.shared);
+            state.page_focus = true;
+            if state.programmatic_focus {
+                state.programmatic_focus = false;
+            } else {
+                state.focus_epoch = state.focus_epoch.wrapping_add(1);
+            }
+            drop(state);
+            self.waker.engine_wake();
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct CefLifeSpanHandler {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+        initial_url: String,
+    }
+
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            let Some(browser) = browser else {
+                return;
+            };
+            let Some(host) = browser.host() else {
+                return;
+            };
+            let hwnd = host.window_handle().0 as isize;
+            {
+                let state = lock_state(&self.shared);
+                if state.closed {
+                    drop(state);
+                    host.close_browser(1);
+                    return;
+                }
+            }
+            let inserted = BROWSERS.with(|browsers| {
+                browsers
+                    .borrow_mut()
+                    .insert(self.tab_id, browser.clone())
+                    .is_none()
+            });
+            if inserted {
+                OPEN_BROWSERS.fetch_add(1, Ordering::AcqRel);
+            }
+            let pending_navigation = {
+                let mut state = lock_state(&self.shared);
+                state.created = true;
+                state.hwnd = Some(hwnd);
+                state
+                    .expected_url
+                    .clone()
+                    .filter(|expected| !same_url(expected, &self.initial_url))
+            };
+            if let Some(url) = pending_navigation {
+                if let Some(frame) = browser.main_frame() {
+                    frame.load_url(Some(&CefString::from(url.as_str())));
+                }
+            }
+            apply_tab_window(self.tab_id, &self.shared);
+            self.waker.engine_wake();
+        }
+
+        fn do_close(&self, _browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            // Returning 1 tells CEF the app completes browser teardown itself.
+            // The default 0 would make CEF send WM_CLOSE to the top-level
+            // winit parent and wait for it to be destroyed, which never
+            // happens while the main thread is blocked in shutdown, so
+            // on_before_close would never fire. The shell destroys the
+            // top-level parent window during shutdown (see `shutdown`), which
+            // destroys the CEF child windows and drives on_before_close.
+            // Mid-run tab closes rely on the same path at exit: their CEF
+            // browser stays alive (hidden) until then.
+            DO_CLOSE_COUNT.fetch_add(1, Ordering::AcqRel);
+            1
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
+            if removed.is_some() {
+                OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel);
+            }
+            {
+                let mut state = lock_state(&self.shared);
+                state.created = false;
+                state.hwnd = None;
+                state.applied_focus = Some(false);
+                state.want_focus = false;
+                state.page_focus = false;
+                state.programmatic_focus = false;
+                state.create_posted = false;
+            }
+            drop(removed);
+            self.waker.engine_wake();
+        }
+    }
+}
+
+wrap_task! {
+    struct CreateTabTask {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        parent_hwnd: isize,
+        url: String,
+        waker: UiWaker,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            create_browser(
+                self.tab_id,
+                &self.shared,
+                self.parent_hwnd,
+                &self.url,
+                &self.waker,
+            );
+        }
+    }
+}
+
+wrap_task! {
+    struct NavigateTask {
+        tab_id: u64,
+        url: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser = BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                return;
+            };
+            if let Some(frame) = browser.main_frame() {
+                frame.load_url(Some(&CefString::from(self.url.as_str())));
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct ReloadTask {
+        tab_id: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser = BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            if let Some(browser) = browser {
+                browser.reload();
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct ApplyWindowTask {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            apply_tab_window(self.tab_id, &self.shared);
+        }
+    }
+}
+
+wrap_task! {
+    struct CloseTabTask {
+        tab_id: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser = BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                return;
+            };
+            if let Some(host) = browser.host() {
+                host.close_browser(1);
+            }
+        }
+    }
+}
+
+fn create_browser(
+    tab_id: u64,
+    shared: &Arc<Mutex<SharedState>>,
+    parent_hwnd: isize,
+    url: &str,
+    waker: &UiWaker,
+) {
+    {
+        let state = lock_state(shared);
+        if state.closed || state.created || state.hwnd.is_some() || state.error.is_some() {
+            return;
+        }
+    }
+
+    let runtime = RuntimeStyle::ALLOY;
+    let window_info = WindowInfo {
+        runtime_style: runtime,
+        ..Default::default()
+    };
+    let parent = cef::sys::HWND(parent_hwnd as *mut cef::sys::HWND__);
+    let placeholder = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let mut window_info = window_info.set_as_child(parent, &placeholder);
+    // Keep the child hidden until `apply_tab_window` has its real bounds.
+    window_info.style &= !windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
+
+    let mut client = CefClient::new(tab_id, Arc::clone(shared), waker.clone(), url.to_owned());
+    let url_string = CefString::from(url);
+    let browser_settings = BrowserSettings::default();
+    let result = browser_host_create_browser(
+        Some(&window_info),
+        Some(&mut client),
+        Some(&url_string),
+        Some(&browser_settings),
+        None,
+        None,
+    );
+    if result == 0 {
+        let mut state = lock_state(shared);
+        state.error = Some("CEF could not create the browser view".to_owned());
+        drop(state);
+        waker.engine_wake();
+    }
+}
+
+fn apply_needed(state: &SharedState) -> bool {
+    let Some(bounds) = state.bounds else {
+        return false;
+    };
+    state.applied_bounds != Some(bounds)
+        || state.applied_visible != Some(state.visible)
+        || state.applied_focus != Some(state.want_focus)
+        || (!state.want_focus && state.page_focus)
+}
+
+fn post_apply_task(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
+    let mut task = ApplyWindowTask::new(tab_id, Arc::clone(shared));
+    let _ = post_task(ThreadId::UI, Some(&mut task));
+}
+
+/// Apply the tab's desired bounds, visibility and focus on CEF's UI thread.
+fn apply_tab_window(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
+    if currently_on(ThreadId::UI) == 0 {
+        post_apply_task(tab_id, shared);
+        return;
+    }
+    let (bounds, visible, want_focus, applied_bounds, applied_visible, applied_focus) = {
+        let state = lock_state(shared);
+        if state.closed || !state.created {
+            return;
+        }
+        let Some(bounds) = state.bounds else {
+            return;
+        };
+        (
+            bounds,
+            state.visible,
+            state.want_focus,
+            state.applied_bounds,
+            state.applied_visible,
+            state.applied_focus,
+        )
+    };
+    let browser = BROWSERS.with(|browsers| browsers.borrow().get(&tab_id).cloned());
+    let Some(browser) = browser else {
+        return;
+    };
+    let Some(host) = browser.host() else {
+        return;
+    };
+    let hwnd = host.window_handle().0 as isize;
+    if hwnd == 0 {
+        return;
+    }
+    let (x, y, width, height) = bounds;
+    let mut moved = false;
+    if applied_bounds != Some(bounds) {
+        // SAFETY: `hwnd` is this live CEF child window's handle. `SetWindowPos`
+        // repositions/resizes only that child inside its parent; the flags
+        // keep z-order and activation unchanged.
+        unsafe {
+            SetWindowPos(
+                hwnd as *mut core::ffi::c_void,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+        let mut state = lock_state(shared);
+        state.applied_bounds = Some(bounds);
+        moved = true;
+    }
+    if applied_visible != Some(visible) {
+        // SAFETY: `hwnd` is the live CEF child window handle obtained above.
+        // `SW_SHOWNOACTIVATE` displays it without taking focus from egui.
+        unsafe {
+            ShowWindow(
+                hwnd as *mut core::ffi::c_void,
+                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+        }
+        host.was_hidden(i32::from(!visible));
+        let mut state = lock_state(shared);
+        state.applied_visible = Some(visible);
+    }
+    if visible && moved {
+        host.was_resized();
+        host.notify_screen_info_changed();
+    }
+    let want_focus_now = want_focus;
+    if !want_focus_now {
+        let (need_blur, applied_already) = {
+            let state = lock_state(shared);
+            (state.page_focus, state.applied_focus)
+        };
+        if need_blur || applied_already == Some(true) {
+            host.set_focus(0);
+            let mut state = lock_state(shared);
+            state.applied_focus = Some(false);
+            state.page_focus = false;
+            state.programmatic_focus = false;
+        } else if applied_already != Some(false) {
+            let mut state = lock_state(shared);
+            state.applied_focus = Some(false);
+        }
+    } else {
+        let already_page_focus = lock_state(shared).page_focus;
+        if !already_page_focus {
+            let mut state = lock_state(shared);
+            state.programmatic_focus = true;
+            drop(state);
+            host.set_focus(1);
+        }
+        let mut state = lock_state(shared);
+        state.applied_focus = Some(true);
+    }
+    let _ = applied_focus;
+}
+
+/// Return OS keyboard focus from a CEF/WebView2 child to the parent window
+/// (and therefore the egui chrome). Called on the winit thread.
+fn focus_parent_window(parent_hwnd: isize) {
+    if parent_hwnd == 0 {
+        return;
+    }
+    // SAFETY: the parent HWND belongs to this winit window on the calling
+    // thread; `SetFocus` only changes keyboard focus within this thread's
+    // message queue.
+    unsafe {
+        SetFocus(parent_hwnd as *mut core::ffi::c_void);
+    }
+}
+
+/// The CEF windowed backend.
+pub struct CefEngine {
+    window: Rc<Window>,
+    parent_hwnd: isize,
+    waker: UiWaker,
+    tabs: HashMap<u64, CefTab>,
+    active_tab: Option<u64>,
+    focus: FocusState,
+    window_title: String,
+    last_focus_epoch: u64,
+    shutting_down: bool,
+}
+
+impl CefEngine {
+    pub fn new(window: Rc<Window>, waker: UiWaker) -> Result<Self, String> {
+        ensure_initialized()?;
+        let handle = window
+            .window_handle()
+            .map_err(|error| format!("window handle unavailable: {error}"))?;
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return Err("CEF requires a Win32 window".to_owned());
+        };
+        let parent_hwnd = win32.hwnd.get();
+        Ok(Self {
+            window,
+            parent_hwnd,
+            waker,
+            tabs: HashMap::new(),
+            active_tab: None,
+            focus: FocusState::new(),
+            window_title: "Tessera".to_owned(),
+            last_focus_epoch: 0,
+            shutting_down: false,
+        })
+    }
+
+    pub fn display_version(&self) -> String {
+        CEF_DISPLAY_VERSION.to_owned()
+    }
+
+    pub fn web_rendering_available(&self) -> bool {
+        true
+    }
+
+    pub fn spin(&mut self) {}
+
+    pub fn on_engine_wake(&mut self) {
+        self.window.request_redraw();
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
+        self.active_tab = None;
+        let tabs = std::mem::take(&mut self.tabs);
+        let do_close_base = DO_CLOSE_COUNT.load(Ordering::Acquire);
+        let expected_do_close = do_close_base + tabs.len();
+        for (id, tab) in tabs {
+            {
+                let mut state = lock_state(&tab.shared);
+                state.closed = true;
+            }
+            let mut task = CloseTabTask::new(id);
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+        }
+        // Destroying the top-level parent window (owned by this winit/main
+        // thread) destroys the CEF child windows, which is what drives
+        // on_before_close on CEF's UI thread. Without this, do_close's
+        // contract can never complete while this thread blocks below.
+        // Wait until CEF has entered do_close for every closing tab first:
+        // destroying the parent earlier races CEF's own close processing
+        // and can strand a browser without on_before_close.
+        let do_close_deadline = Instant::now() + Duration::from_millis(2_000);
+        while DO_CLOSE_COUNT.load(Ordering::Acquire) < expected_do_close
+            && OPEN_BROWSERS.load(Ordering::Acquire) > 0
+            && Instant::now() < do_close_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.parent_hwnd != 0 {
+            // SAFETY: `parent_hwnd` is this app's winit top-level window,
+            // created on the calling thread; shutdown runs on that same
+            // thread during Runtime drop, before the window object drops.
+            unsafe {
+                let _ = DestroyWindow(self.parent_hwnd as *mut core::ffi::c_void);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(5_000);
+        while OPEN_BROWSERS.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let open = OPEN_BROWSERS.load(Ordering::Acquire);
+        if open > 0 {
+            // cef::shutdown with live browsers blocks forever waiting for
+            // teardown that needs this thread; exit instead of wedging.
+            eprintln!(
+                "tessera: {open} CEF browser(s) did not close in time; exiting without CEF shutdown"
+            );
+            std::process::exit(0);
+        }
+        if !SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
+            ::cef::shutdown();
+        }
+    }
+
+    pub fn reconcile(&mut self, valid_tabs: &[u64], active: Option<(u64, &str)>) -> bool {
+        let is_web = active.is_some_and(|(_, url)| !url.starts_with("tessera://"));
+        let active_id = active.map(|(id, _)| id);
+        let mut changed = false;
+
+        let removed: Vec<u64> = self
+            .tabs
+            .keys()
+            .copied()
+            .filter(|id| !valid_tabs.contains(id))
+            .collect();
+        for id in removed {
+            self.drop_tab(id);
+            changed = true;
+        }
+
+        if self.active_tab != active_id {
+            let mut focus = self.focus;
+            focus.on_tab_switch();
+            self.focus = focus;
+            self.active_tab = active_id;
+            let epoch = active_id
+                .and_then(|id| self.tabs.get(&id))
+                .map(|tab| lock_state(&tab.shared).focus_epoch)
+                .unwrap_or(0);
+            self.last_focus_epoch = epoch;
+            changed = true;
+        }
+
+        if is_web {
+            if let Some((tab_id, url)) = active {
+                let needs_create = !self.tabs.contains_key(&tab_id);
+                if needs_create {
+                    if let Ok(parsed) = Url::parse(url) {
+                        let tab = CefTab {
+                            shared: Arc::new(Mutex::new(SharedState::default())),
+                        };
+                        {
+                            let mut state = lock_state(&tab.shared);
+                            state.expected_url = Some(parsed.to_string());
+                        }
+                        self.tabs.insert(tab_id, tab);
+                        changed = true;
+                    }
+                } else if let Some(tab) = self.tabs.get(&tab_id) {
+                    let parsed = Url::parse(url).ok();
+                    if let Some(parsed) = parsed {
+                        let should_navigate = {
+                            let mut state = lock_state(&tab.shared);
+                            let pending_same = state
+                                .expected_url
+                                .as_deref()
+                                .is_some_and(|expected| same_url(expected, url));
+                            let current_same = state
+                                .current_url
+                                .as_deref()
+                                .is_some_and(|current| same_url(current, url));
+                            if !pending_same && !current_same {
+                                state.expected_url = Some(url.to_owned());
+                                state.error = None;
+                                state.last_seen_url = state.current_url.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_navigate {
+                            let target = parsed.to_string();
+                            let mut task = NavigateTask::new(tab_id, target);
+                            let _ = post_task(ThreadId::UI, Some(&mut task));
+                            changed = true;
+                        }
+                    }
+                }
+                // A freshly created tab still needs its CEF browser. Creation is
+                // deferred until paint has supplied bounds when possible; the
+                // placeholder window size is only a fallback.
+                if let Some(tab) = self.tabs.get(&tab_id) {
+                    let needs_create = {
+                        let state = lock_state(&tab.shared);
+                        !state.create_posted && !state.created && state.error.is_none()
+                    };
+                    if needs_create {
+                        let initial_bounds = state_bounds_or_default(tab);
+                        {
+                            let mut state = lock_state(&tab.shared);
+                            if state.bounds.is_none() {
+                                state.bounds = Some(initial_bounds);
+                            }
+                            state.create_posted = true;
+                        }
+                        let url_owned = url.to_owned();
+                        let mut task = CreateTabTask::new(
+                            tab_id,
+                            Arc::clone(&tab.shared),
+                            self.parent_hwnd,
+                            url_owned,
+                            self.waker.clone(),
+                        );
+                        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                            let mut state = lock_state(&tab.shared);
+                            state.create_posted = false;
+                            state.error = Some("CEF could not queue browser creation".to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Desired visibility applies only to the active web tab.
+        for (id, tab) in &self.tabs {
+            let desired_visible = is_web && Some(*id) == active_id;
+            let mut state = lock_state(&tab.shared);
+            if state.visible != desired_visible {
+                state.visible = desired_visible;
+                changed = true;
+            }
+        }
+
+        if self.apply_page_focus() {
+            changed = true;
+        }
+        if self.request_ready_applies() {
+            changed = true;
+        }
+        if changed {
+            self.window.request_redraw();
+        }
+        changed
+    }
+
+    pub fn sync_active_view(&mut self) -> Option<ActiveViewState> {
+        let id = self.active_tab?;
+        let tab = self.tabs.get(&id)?;
+        let mut state = lock_state(&tab.shared);
+        if !state.visible {
+            return None;
+        }
+        let wv_url = state.current_url.clone();
+        let mut pending = false;
+        if let Some(expected) = state.expected_url.clone() {
+            match &wv_url {
+                Some(url) if same_url(url, &expected) => {
+                    state.expected_url = None;
+                }
+                Some(url)
+                    if state
+                        .last_seen_url
+                        .as_deref()
+                        .is_some_and(|seen| same_url(url, seen)) =>
+                {
+                    pending = true;
+                }
+                Some(_) => {
+                    state.expected_url = None;
+                }
+                None => {
+                    pending = true;
+                }
+            }
+        }
+        state.last_seen_url = wv_url.clone();
+        let title = if pending {
+            None
+        } else {
+            state.title.clone().filter(|title| !title.trim().is_empty())
+        };
+        Some(ActiveViewState {
+            url: wv_url,
+            title,
+            pending,
+        })
+    }
+
+    pub fn reload_tab(&mut self, tab_id: u64) {
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            {
+                let mut state = lock_state(&tab.shared);
+                state.error = None;
+                state.reset_scroll_on_load = true;
+            }
+            let mut task = ReloadTask::new(tab_id);
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+            self.window.request_redraw();
+        }
+    }
+
+    pub fn paint_active_content(&mut self, ui: &mut Ui, content_rect: EguiRect) {
+        let painter = ui.painter().clone();
+        painter.rect_filled(content_rect, CornerRadius::ZERO, Color32::BLACK);
+        let ppp = ui.ctx().pixels_per_point();
+        let viewport = ViewportGeometry::from_points(
+            content_rect.min.x,
+            content_rect.min.y,
+            content_rect.width(),
+            content_rect.height(),
+            ppp,
+        );
+        let Some(viewport) = viewport else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab else {
+            painter.text(
+                content_rect.center(),
+                Align2::CENTER_CENTER,
+                "No page",
+                FontId::proportional(20.0),
+                Color32::from_rgb(140, 140, 140),
+            );
+            return;
+        };
+        let Some(shared) = self.tabs.get(&tab_id).map(|tab| Arc::clone(&tab.shared)) else {
+            painter.text(
+                content_rect.center(),
+                Align2::CENTER_CENTER,
+                "Could not open this address",
+                FontId::proportional(18.0),
+                Color32::from_rgb(140, 140, 140),
+            );
+            return;
+        };
+
+        let bounds = (
+            viewport.left_px.round() as i32,
+            viewport.top_px.round() as i32,
+            viewport.width_px as i32,
+            viewport.height_px as i32,
+        );
+        {
+            let mut state = lock_state(&shared);
+            state.bounds = Some(bounds);
+        }
+        self.request_ready_applies();
+
+        let (created, error) = {
+            let state = lock_state(&shared);
+            (state.created, state.error.clone())
+        };
+        if let Some(reason) = error {
+            painter.text(
+                content_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("Could not load page: {reason}"),
+                FontId::proportional(18.0),
+                Color32::from_rgb(170, 170, 170),
+            );
+        } else if !created {
+            painter.text(
+                content_rect.center(),
+                Align2::CENTER_CENTER,
+                "Starting CEF...",
+                FontId::proportional(18.0),
+                Color32::from_rgb(140, 140, 140),
+            );
+        }
+    }
+
+    pub fn on_address_submitted(&mut self) {
+        let mut focus = self.focus;
+        focus.on_address_submitted();
+        if self.focus != focus {
+            self.focus = focus;
+            self.apply_page_focus();
+            self.window.request_redraw();
+        }
+    }
+
+    pub fn sync_focus_from_egui(&mut self, ctx: &egui::Context) {
+        if self.handle_focus_epoch(ctx) {
+            self.window.request_redraw();
+        }
+        let has_egui_focus = ctx.memory(|memory| memory.focused()).is_some();
+        if self.focus.egui_has_focus() != has_egui_focus {
+            let was_page = self.focus.page_has_keyboard();
+            let mut focus = self.focus;
+            focus.on_egui_focus(has_egui_focus);
+            self.focus = focus;
+            if was_page && !self.focus.page_has_keyboard() {
+                focus_parent_window(self.parent_hwnd);
+            }
+            self.apply_page_focus();
+            self.window.request_redraw();
+        }
+    }
+
+    pub fn handle_window_event(&mut self, event: &WindowEvent, egui: &mut EguiGlow) -> bool {
+        if let WindowEvent::Focused(focused) = event {
+            // Winit reports the parent window as unfocused when OS keyboard
+            // focus moves to the CEF child HWND. The app window is still the
+            // foreground window in that case, so treat it as focused; only a
+            // real foreground change (for example Alt+Tab) clears focus.
+            // SAFETY: `GetForegroundWindow` takes no pointers and returns the
+            // current foreground top-level HWND or null.
+            let parent_is_foreground =
+                unsafe { GetForegroundWindow() == self.parent_hwnd as *mut core::ffi::c_void };
+            let effective = *focused || parent_is_foreground;
+            let mut focus = self.focus;
+            focus.on_window_focus(effective);
+            if focus != self.focus {
+                self.focus = focus;
+                self.apply_page_focus();
+                self.window.request_redraw();
+            }
+        }
+        let response = egui.on_window_event(&self.window, event);
+        if response.repaint {
+            self.window.request_redraw();
+        }
+        false
+    }
+
+    pub fn sync_ime(&mut self, _egui_allow_ime: bool) {}
+
+    pub fn update_cursor(&mut self, _egui_cursor: egui::CursorIcon) {}
+
+    pub fn set_window_title(&mut self, title: &str) {
+        if self.window_title != title {
+            self.window_title.clear();
+            self.window_title.push_str(title);
+            self.window.set_title(title);
+        }
+    }
+
+    fn handle_focus_epoch(&mut self, ctx: &egui::Context) -> bool {
+        let Some(active_id) = self.active_tab else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(&active_id) else {
+            return false;
+        };
+        let epoch = lock_state(&tab.shared).focus_epoch;
+        if epoch == self.last_focus_epoch {
+            return false;
+        }
+        self.last_focus_epoch = epoch;
+        let mut focus = self.focus;
+        focus.on_page_click();
+        self.focus = focus;
+        ctx.memory_mut(|memory| {
+            memory.stop_text_input();
+            memory.surrender_focus(crate::ui::omnibox_id());
+        });
+        self.apply_page_focus();
+        true
+    }
+
+    fn apply_page_focus(&mut self) -> bool {
+        let active_id = self.active_tab;
+        let page_keyboard = self.focus.page_has_keyboard();
+        let mut changed = false;
+        for (id, tab) in &self.tabs {
+            let desired = Some(*id) == active_id && page_keyboard;
+            let mut state = lock_state(&tab.shared);
+            if state.want_focus != desired {
+                state.want_focus = desired;
+                changed = true;
+            }
+        }
+        if changed {
+            self.request_ready_applies();
+        }
+        changed
+    }
+
+    /// Drop a tab, marking its CEF browser closed and closing it on the CEF UI
+    /// thread.
+    fn drop_tab(&mut self, id: u64) {
+        if let Some(tab) = self.tabs.remove(&id) {
+            {
+                let mut state = lock_state(&tab.shared);
+                state.closed = true;
+                state.visible = false;
+            }
+            let mut task = CloseTabTask::new(id);
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+
+    fn request_ready_applies(&mut self) -> bool {
+        let mut posted = false;
+        for (id, tab) in &self.tabs {
+            let needed = {
+                let state = lock_state(&tab.shared);
+                state.created && apply_needed(&state)
+            };
+            if needed {
+                post_apply_task(*id, &tab.shared);
+                posted = true;
+            }
+        }
+        posted
+    }
+}
+
+fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
+    lock_state(&tab.shared).bounds.unwrap_or((0, 0, 800, 600))
+}

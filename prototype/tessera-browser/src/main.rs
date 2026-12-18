@@ -1,17 +1,19 @@
-//! Tessera browser prototype (Phase 2) with embedded Servo 0.9.0 web content.
+//! Tessera browser prototype (Phase 2) with CEF web content.
 //!
 //! The egui shell (custom title bar, tabs, Spaces, omnibox, internal pages)
-//! runs on raw winit + egui_glow. Web pages are rendered by an embedded
-//! Servo WebView into offscreen GL contexts and composited into the content
-//! area. See `docs/prototype/DEVELOPMENT_REPORT.md` for verified scope.
+//! runs on raw winit + egui_glow over a glutin GL context. Web pages are
+//! rendered by CEF (Chromium Embedded Framework) as windowed native child
+//! HWNDs. See `docs/prototype/ENGINE_COMPARISON.md` and
+//! `docs/prototype/DEVELOPMENT_REPORT.md` for verified scope.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 // Release builds are windowed desktop apps: no console window is spawned.
 // Debug builds keep the console so development diagnostics stay visible.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod core;
 mod engine;
+mod gl_context;
 mod platform;
 mod theme;
 mod ui;
@@ -23,16 +25,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use egui_glow::EguiGlow;
-use servo::{EventLoopWaker, RenderingContext, WindowRenderingContext};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use crate::engine::repaint::{RepaintAction, RepaintScheduler};
-use crate::engine::{io_error, Engine};
+use crate::engine::{validate_engine_selection, Engine, ShellShortcut, UiWaker};
 use crate::ui::TesseraApp;
 
 const WINDOW_TITLE: &str = "Tessera";
@@ -43,26 +43,31 @@ const MIN_HEIGHT: f64 = 680.0;
 
 #[derive(Debug, Clone, Copy)]
 pub enum UserEvent {
-    ServoWake,
+    EngineWake,
+    EngineShortcut(ShellShortcut),
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .is_err()
-    {
-        return Err(io::Error::other("failed to install rustls crypto provider").into());
+    // CEF launches helper subprocesses by re-running this executable with
+    // `--type=...` and no `--engine` argument. Detect that before engine
+    // selection, window or event-loop creation; helper processes exit here.
+    if let Some(code) = engine::cef::preflight() {
+        std::process::exit(code);
+    }
+
+    if let Err(message) = validate_engine_selection() {
+        return Err(io::Error::other(message).into());
     }
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    let waker = Waker::new(&event_loop);
+    let waker = UiWaker::new(event_loop.create_proxy(), Arc::new(AtomicBool::new(false)));
     let mut app = App::Initial { waker };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
 
 enum App {
-    Initial { waker: Waker },
+    Initial { waker: UiWaker },
     Running(Box<Runtime>),
 }
 
@@ -86,7 +91,8 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         };
         match event {
-            UserEvent::ServoWake => runtime.on_servo_wake(),
+            UserEvent::EngineWake => runtime.on_engine_wake(),
+            UserEvent::EngineShortcut(shortcut) => runtime.on_engine_shortcut(shortcut),
         }
     }
 
@@ -128,12 +134,12 @@ impl ApplicationHandler<UserEvent> for App {
 
 /// Owns the winit window, GL context, egui integration and the browser app.
 ///
-/// Field order is drop order: the app (Servo views, Servo, tab state) is torn
-/// down before egui, then the rendering context, and the window drops last.
+/// Field order is drop order: the app (CEF browser views, tab state) is torn
+/// down before egui, then the GL surface/context, and the window drops last.
 struct Runtime {
     app: TesseraApp,
     egui: EguiGlow,
-    rendering_context: Rc<WindowRenderingContext>,
+    gl: gl_context::WindowGl,
     signals: Arc<RepaintScheduler>,
     shutting_down: Arc<AtomicBool>,
     window: Rc<Window>,
@@ -141,52 +147,20 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(event_loop: &ActiveEventLoop, waker: &Waker) -> Result<Self, io::Error> {
+    fn new(event_loop: &ActiveEventLoop, waker: &UiWaker) -> Result<Self, io::Error> {
+        validate_engine_selection().map_err(io::Error::other)?;
         let attributes = Window::default_attributes()
             .with_title(WINDOW_TITLE)
             .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
             .with_decorations(false)
             .with_resizable(true);
-        let window = Rc::new(
-            event_loop
-                .create_window(attributes)
-                .map_err(|error| io_error("cannot create window", error))?,
-        );
+        let gl = gl_context::WindowGl::new(event_loop, attributes).map_err(io::Error::other)?;
+        let window = gl.window();
         center_on_monitor(&window);
 
-        let initial_size = window.inner_size();
-        if initial_size.width == 0 || initial_size.height == 0 {
-            return Err(io::Error::other(
-                "window has a zero-sized inner area (cannot start rendering)",
-            ));
-        }
-        let window_handle = window
-            .window_handle()
-            .map_err(|error| io_error("window handle unavailable", error))?;
-        let display_handle = event_loop
-            .display_handle()
-            .map_err(|error| io_error("display handle unavailable", error))?;
-        let rendering_context = Rc::new(
-            WindowRenderingContext::new(display_handle, window_handle, initial_size)
-                .map_err(|error| io_error("cannot create window rendering context", error))?,
-        );
-        rendering_context
-            .make_current()
-            .map_err(|error| io_error("cannot make rendering context current", error))?;
-
-        let engine = Engine::new(
-            Rc::clone(&window),
-            Rc::clone(&rendering_context),
-            Box::new(waker.clone()),
-        );
-        let egui = EguiGlow::new(
-            event_loop,
-            rendering_context.glow_gl_api(),
-            None,
-            None,
-            false,
-        );
+        let engine = Engine::new(Rc::clone(&window), waker).map_err(io::Error::other)?;
+        let egui = EguiGlow::new(event_loop, gl.glow(), None, None, false);
         // Lucide icons ship as inline SVG data; register egui's SVG image
         // loader before the first frame rasterises any icon.
         egui_extras::install_image_loaders(&egui.egui_ctx);
@@ -203,7 +177,7 @@ impl Runtime {
         Ok(Self {
             app,
             egui,
-            rendering_context,
+            gl,
             signals,
             shutting_down: waker.shutdown_flag(),
             window,
@@ -219,11 +193,20 @@ impl Runtime {
         self.app.take_close_requested()
     }
 
-    fn on_servo_wake(&mut self) {
-        self.app.engine_mut().on_servo_wake();
+    fn on_engine_wake(&mut self) {
+        self.app.engine_mut().on_engine_wake();
+    }
+
+    fn on_engine_shortcut(&mut self, shortcut: ShellShortcut) {
+        self.app
+            .handle_engine_shortcut(&self.egui.egui_ctx, shortcut);
+        self.window.request_redraw();
     }
 
     fn handle_window_event(&mut self, event: WindowEvent) {
+        if let WindowEvent::Resized(size) = event {
+            self.gl.resize(size);
+        }
         let Self { app, egui, .. } = self;
         let page_clicked = app.engine_mut().handle_window_event(&event, egui);
         if page_clicked {
@@ -245,9 +228,7 @@ impl Runtime {
     }
 
     fn paint(&mut self) -> Result<(), io::Error> {
-        self.rendering_context
-            .make_current()
-            .map_err(|error| io_error("cannot make rendering context current", error))?;
+        self.gl.make_current().map_err(io::Error::other)?;
         self.signals.begin_frame();
         self.app.spin_engine();
 
@@ -267,26 +248,25 @@ impl Runtime {
             engine.update_cursor(egui_cursor);
         }
 
-        self.rendering_context
-            .make_current()
-            .map_err(|error| io_error("cannot make rendering context current", error))?;
-        self.rendering_context.prepare_for_rendering();
+        self.gl.make_current().map_err(io::Error::other)?;
         self.egui.paint(&self.window);
-        self.rendering_context.present();
+        self.gl.swap_buffers().map_err(io::Error::other)?;
         Ok(())
     }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // Servo worker threads may wake the event loop while the window and
-        // webviews tear down, after winit has already stopped accepting
-        // events. Mark shutdown first so those expected wake failures are not
-        // logged as errors.
+        // CEF callbacks may wake the event loop while the window and browser
+        // views tear down, after winit has already stopped accepting events.
+        // Mark shutdown first so those expected wake failures are not logged
+        // as errors.
         self.shutting_down.store(true, Ordering::Release);
-        let _ = self.rendering_context.make_current();
-        self.app.engine_mut().shutdown();
+        let _ = self.gl.make_current();
+        // Destroy egui's GL painter before engine shutdown destroys the
+        // top-level window (and with it the GL surface's HWND).
         self.egui.destroy();
+        self.app.engine_mut().shutdown();
     }
 }
 
@@ -301,40 +281,5 @@ fn center_on_monitor(window: &Window) {
         let x = monitor_pos.x + ((monitor_size.width - window_size.width) / 2) as i32;
         let y = monitor_pos.y + ((monitor_size.height - window_size.height) / 2) as i32;
         window.set_outer_position(PhysicalPosition::new(x, y));
-    }
-}
-
-/// Waker handed to Servo; wakes winit from Servo worker threads so the event
-/// loop can call `spin_event_loop` on the main thread.
-#[derive(Clone)]
-struct Waker {
-    proxy: EventLoopProxy<UserEvent>,
-    shutting_down: Arc<AtomicBool>,
-}
-
-impl Waker {
-    fn new(event_loop: &EventLoop<UserEvent>) -> Self {
-        Self {
-            proxy: event_loop.create_proxy(),
-            shutting_down: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn shutdown_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.shutting_down)
-    }
-}
-
-impl EventLoopWaker for Waker {
-    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
-        Box::new(self.clone())
-    }
-
-    fn wake(&self) {
-        if self.proxy.send_event(UserEvent::ServoWake).is_err()
-            && !self.shutting_down.load(Ordering::Acquire)
-        {
-            eprintln!("tessera: failed to wake event loop");
-        }
     }
 }

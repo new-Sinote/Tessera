@@ -115,11 +115,17 @@ pub fn parse_tessera_url(url: &str) -> Option<InternalPage> {
 }
 
 /// Human-friendly tab title derived from a URL (internal pages or hosts).
+#[cfg(test)]
 pub fn title_for_url(url: &str) -> String {
+    title_for_url_with_engine(url, "CEF")
+}
+
+/// Engine-aware tab title: the internal engine page names the active backend.
+pub fn title_for_url_with_engine(url: &str, engine_name: &str) -> String {
     match parse_tessera_url(url) {
         Some(InternalPage::NewTab) => "New Tab".to_owned(),
         Some(InternalPage::Settings) => "Settings".to_owned(),
-        Some(InternalPage::Engine) => "Servo Engine".to_owned(),
+        Some(InternalPage::Engine) => format!("{engine_name} Engine"),
         Some(InternalPage::Bookmarks) => "Bookmarks".to_owned(),
         Some(InternalPage::History) => "History".to_owned(),
         Some(InternalPage::Downloads) => "Downloads".to_owned(),
@@ -318,30 +324,32 @@ pub struct Tab {
     pub url: String,
     pub history: Vec<String>,
     pub history_index: usize,
+    engine_name: &'static str,
 }
 
 impl Tab {
-    fn new(id: u64, url: String) -> Self {
-        let title = title_for_url(&url);
+    fn new(id: u64, url: String, engine_name: &'static str) -> Self {
+        let title = title_for_url_with_engine(&url, engine_name);
         Self {
             id,
             title,
             url: url.clone(),
             history: vec![url],
             history_index: 0,
+            engine_name,
         }
     }
 
     fn navigate(&mut self, url: String) {
         if self.history.get(self.history_index) == Some(&url) {
-            self.title = title_for_url(&url);
+            self.title = title_for_url_with_engine(&url, self.engine_name);
             return;
         }
         let keep = self.history_index.saturating_add(1).min(self.history.len());
         self.history.truncate(keep);
         self.history.push(url.clone());
         self.history_index = self.history.len().saturating_sub(1);
-        self.title = title_for_url(&url);
+        self.title = title_for_url_with_engine(&url, self.engine_name);
         self.url = url;
     }
 
@@ -356,7 +364,7 @@ impl Tab {
     fn sync_from_history(&mut self) {
         if let Some(url) = self.history.get(self.history_index) {
             self.url = url.clone();
-            self.title = title_for_url(url);
+            self.title = title_for_url_with_engine(url, self.engine_name);
         }
     }
 
@@ -379,7 +387,7 @@ impl Tab {
     }
 
     fn reload(&mut self) {
-        self.title = title_for_url(&self.url);
+        self.title = title_for_url_with_engine(&self.url, self.engine_name);
     }
 }
 
@@ -403,6 +411,7 @@ pub struct Session {
     pub spaces: Vec<Space>,
     pub active_space: usize,
     next_tab_id: u64,
+    engine_name: &'static str,
 }
 
 impl Session {
@@ -412,6 +421,7 @@ impl Session {
             spaces: Vec::new(),
             active_space: 0,
             next_tab_id: 1,
+            engine_name: "CEF",
         };
         session.push_seed_space(
             "Studio",
@@ -426,8 +436,8 @@ impl Session {
         session.push_seed_space(
             "Research",
             SpaceColor::Teal,
-            "Servo notes, engine status and reading.",
-            &[NEWTAB_URL.to_owned(), "https://servo.org/".to_owned()],
+            "CEF notes, engine status and reading.",
+            &[NEWTAB_URL.to_owned(), "https://example.com/".to_owned()],
         );
         session.push_seed_space(
             "Personal",
@@ -449,7 +459,7 @@ impl Session {
         for url in urls {
             let id = self.next_tab_id;
             self.next_tab_id = self.next_tab_id.saturating_add(1);
-            tabs.push(Tab::new(id, url.clone()));
+            tabs.push(Tab::new(id, url.clone(), self.engine_name));
         }
         self.spaces.push(Space {
             name: name.to_owned(),
@@ -489,10 +499,26 @@ impl Session {
     pub fn new_tab(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let engine_name = self.engine_name;
         let space = self.active_space_mut();
-        space.tabs.push(Tab::new(id, NEWTAB_URL.to_owned()));
+        space
+            .tabs
+            .push(Tab::new(id, NEWTAB_URL.to_owned(), engine_name));
         space.active_tab = space.tabs.len().saturating_sub(1);
         id
+    }
+
+    /// Records which engine backend labels the internal `tessera://engine` page.
+    pub fn set_engine_name(&mut self, engine_name: &'static str) {
+        self.engine_name = engine_name;
+        for space in &mut self.spaces {
+            for tab in &mut space.tabs {
+                tab.engine_name = engine_name;
+                if parse_tessera_url(&tab.url) == Some(InternalPage::Engine) {
+                    tab.title = title_for_url_with_engine(&tab.url, engine_name);
+                }
+            }
+        }
     }
 
     pub fn select_tab(&mut self, index: usize) {
@@ -523,9 +549,10 @@ impl Session {
         if self.active_space().tabs.len() == 1 {
             let id = self.next_tab_id;
             self.next_tab_id = self.next_tab_id.saturating_add(1);
+            let engine_name = self.engine_name;
             let space = self.active_space_mut();
             let title = space.tabs[0].title.clone();
-            space.tabs[0] = Tab::new(id, NEWTAB_URL.to_owned());
+            space.tabs[0] = Tab::new(id, NEWTAB_URL.to_owned(), engine_name);
             space.active_tab = 0;
             return Some(title);
         }
@@ -614,6 +641,7 @@ impl Session {
         if pending {
             return false;
         }
+        let engine_name = self.engine_name;
         let Some(tab) = self.active_tab_mut() else {
             return false;
         };
@@ -635,7 +663,7 @@ impl Session {
             tab.history.push(url.to_owned());
             tab.history_index = tab.history.len().saturating_sub(1);
             tab.url = url.to_owned();
-            tab.title = title_for_url(url);
+            tab.title = title_for_url_with_engine(url, engine_name);
             changed = true;
         }
         if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
@@ -649,7 +677,7 @@ impl Session {
 }
 
 /// Compare two URL strings by parsed value, falling back to exact text, so
-/// `https://servo.org` and `https://servo.org/` compare equal.
+/// `https://example.com` and `https://example.com/` compare equal.
 fn same_url(a: &str, b: &str) -> bool {
     match (url::Url::parse(a), url::Url::parse(b)) {
         (Ok(left), Ok(right)) => left == right,
@@ -693,8 +721,8 @@ mod tests {
         assert_eq!(session.spaces[2].tabs.len(), 1);
         assert_eq!(session.total_tabs(), 6);
         assert_eq!(session.active_url(), NEWTAB_URL);
-        assert_eq!(session.spaces[1].tabs[1].title, "servo.org");
-        assert_eq!(session.spaces[1].tabs[1].url, "https://servo.org/");
+        assert_eq!(session.spaces[1].tabs[1].title, "example.com");
+        assert_eq!(session.spaces[1].tabs[1].url, "https://example.com/");
     }
 
     #[test]
@@ -715,12 +743,12 @@ mod tests {
             Some(InternalPage::Downloads)
         );
         assert_eq!(parse_tessera_url("tessera://unknown"), None);
-        assert_eq!(parse_tessera_url("https://servo.org/"), None);
+        assert_eq!(parse_tessera_url("https://example.com/"), None);
     }
 
     #[test]
     fn pending_url_round_trips_unicode_and_punctuation() {
-        let value = "café & rust? a+b=c#d %20";
+        let value = "cafÃ© & rust? a+b=c#d %20";
         for kind in [PendingKind::Url, PendingKind::Search] {
             let url = pending_url(kind, value);
             let parsed = parse_tessera_url(&url).expect("pending URL must parse");
@@ -765,21 +793,21 @@ mod tests {
     #[test]
     fn omnibox_recognises_urls_and_searches() {
         assert_eq!(
-            parse_omnibox("https://servo.org/blog", TEMPLATE),
+            parse_omnibox("https://example.com/blog", TEMPLATE),
             Some(NavigationTarget::Web {
-                url: "https://servo.org/blog".to_owned()
+                url: "https://example.com/blog".to_owned()
             })
         );
         assert_eq!(
-            parse_omnibox("servo.org", TEMPLATE),
+            parse_omnibox("example.com", TEMPLATE),
             Some(NavigationTarget::Web {
-                url: "https://servo.org".to_owned()
+                url: "https://example.com".to_owned()
             })
         );
         assert_eq!(
-            parse_omnibox("github.com/servo/servo", TEMPLATE),
+            parse_omnibox("github.com/example/project", TEMPLATE),
             Some(NavigationTarget::Web {
-                url: "https://github.com/servo/servo".to_owned()
+                url: "https://github.com/example/project".to_owned()
             })
         );
         assert_eq!(
@@ -795,12 +823,12 @@ mod tests {
             })
         );
 
-        let search = parse_omnibox("servo wpt scores", TEMPLATE);
+        let search = parse_omnibox("cef wpt scores", TEMPLATE);
         assert_eq!(
             search,
             Some(NavigationTarget::Search {
-                query: "servo wpt scores".to_owned(),
-                planned_url: "https://duckduckgo.com/?q=servo%20wpt%20scores".to_owned(),
+                query: "cef wpt scores".to_owned(),
+                planned_url: "https://duckduckgo.com/?q=cef%20wpt%20scores".to_owned(),
             })
         );
         assert!(matches!(
@@ -819,8 +847,8 @@ mod tests {
 
     #[test]
     fn shell_target_maps_web_and_search_to_real_urls() {
-        let target = parse_omnibox("servo.org", TEMPLATE).expect("target");
-        assert_eq!(shell_url_for_target(&target), "https://servo.org");
+        let target = parse_omnibox("example.com", TEMPLATE).expect("target");
+        assert_eq!(shell_url_for_target(&target), "https://example.com");
         let search = parse_omnibox("rust browser", TEMPLATE).expect("target");
         assert_eq!(
             shell_url_for_target(&search),
@@ -833,34 +861,34 @@ mod tests {
     #[test]
     fn engine_sync_updates_canonical_url_and_records_page_navigations() {
         let mut session = Session::starter();
-        session.navigate_active("https://servo.org".to_owned());
-        assert!(session.sync_active_tab_from_engine("https://servo.org/", Some("Servo"), false));
+        session.navigate_active("https://example.com".to_owned());
+        assert!(session.sync_active_tab_from_engine("https://example.com/", Some("CEF"), false));
         let tab = session.active_tab().expect("active tab");
-        assert_eq!(tab.url, "https://servo.org/");
-        assert_eq!(tab.title, "Servo");
+        assert_eq!(tab.url, "https://example.com/");
+        assert_eq!(tab.title, "CEF");
         assert_eq!(
             tab.history
                 .iter()
-                .filter(|entry| entry.contains("servo.org"))
+                .filter(|entry| entry.contains("example.com"))
                 .count(),
             1,
             "canonical URL must not duplicate the history entry"
         );
 
         assert!(!session.sync_active_tab_from_engine(
-            "https://example.com/",
+            "https://example.org/",
             Some("Example"),
             true
         ));
-        assert_eq!(session.active_url(), "https://servo.org/");
+        assert_eq!(session.active_url(), "https://example.com/");
 
         assert!(session.sync_active_tab_from_engine(
-            "https://example.com/",
+            "https://example.org/",
             Some("Example Domain"),
             false
         ));
         let tab = session.active_tab().expect("active tab");
-        assert_eq!(tab.url, "https://example.com/");
+        assert_eq!(tab.url, "https://example.org/");
         assert_eq!(tab.title, "Example Domain");
         assert!(tab.can_go_back());
         assert_eq!(tab.history.len(), 3);
@@ -874,7 +902,7 @@ mod tests {
         session.navigate_active(ENGINE_URL.to_owned());
         assert_eq!(
             session.active_tab().map(|t| t.title.as_str()),
-            Some("Servo Engine")
+            Some("CEF Engine")
         );
         assert!(session.go_back());
         assert_eq!(session.active_url(), SETTINGS_URL);
@@ -909,7 +937,7 @@ mod tests {
         let mut session = Session::starter();
         session.select_tab(1);
         let closed = session.close_tab(1);
-        assert_eq!(closed.as_deref(), Some("Servo Engine"));
+        assert_eq!(closed.as_deref(), Some("CEF Engine"));
         assert_eq!(session.active_space().tabs.len(), 2);
         assert_eq!(session.active_space().active_tab, 1);
         assert_eq!(session.active_url(), SETTINGS_URL);
@@ -961,10 +989,10 @@ mod tests {
     fn titles_and_hosts_are_clean() {
         assert_eq!(title_for_url(NEWTAB_URL), "New Tab");
         assert_eq!(title_for_url(SETTINGS_URL), "Settings");
-        assert_eq!(title_for_url(ENGINE_URL), "Servo Engine");
+        assert_eq!(title_for_url(ENGINE_URL), "CEF Engine");
         assert_eq!(title_for_url("https://www.example.com/path"), "example.com");
-        assert_eq!(host_of("https://user@www.servo.org:443/x"), "servo.org");
-        let search = pending_url(PendingKind::Search, "servo browser memory usage");
-        assert_eq!(title_for_url(&search), "Search - servo browser mem…");
+        assert_eq!(host_of("https://user@www.example.com:443/x"), "example.com");
+        let search = pending_url(PendingKind::Search, "cef browser memory usage");
+        assert_eq!(title_for_url(&search), "Search - cef browser memor…");
     }
 }

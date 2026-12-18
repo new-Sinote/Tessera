@@ -177,3 +177,29 @@ Entries record what happened, how it was caught, and the correction.
 28. **Mouse clicks flaky in the full automation run due to cursor-move events without `WaitForInputIdle`-style pauses.** Earlier one-click probe worked while the long run failed when the cursor was moved directly to the target in one hop. The automation now nudges the cursor nearby, pauses, then moves to the target before pressing; the app-side swallowed-click fix (entry 22) was still the real bug for egui consumption.
 
 29. **Stage 1b docs/exe/screenshots must be refreshed, not assumed.** The pre-Servo `docs/prototype` report described "Servo not attached" and old screenshots; after integration the report, plan addendum, screenshots, delivered exe and SHA-256 were all updated from the verified release run.
+
+## 2026-12-18 — Servo removal, CEF migration (cef 158.1.1 / CEF 158.0.7)
+
+30. **CEF API used before pinning the API version.** CEF 148+ requires `pin_api_version()` (`CEF_API_VERSION_LAST`) before any CEF API, including in `--type=` helper subprocesses.
+    - Fix: `main.rs` calls `engine::cef::preflight()` first, before any CEF API.
+
+31. **CEF GPU helper crashed (`0x80000003`) before first frame.** The GPU process died in the test environment, so no frame ever appeared.
+    - Fix: append `--disable-gpu` in `on_before_command_line_processing`. Caveat: software compositing — a workaround for this environment, not a performance claim.
+
+32. **`SW_SHOW` on CEF child windows caused a focus loop.** Showing the native child HWND stole focus and spammed `ApplyWindowTask`.
+    - Fix: show children with `SW_SHOWNOACTIVATE`.
+
+33. **Chromium preserved scroll across `reload()`.** Unlike the previous engine, reload kept the old scroll position, so reloaded tabs did not return to the top.
+    - Fix: `reset_scroll_on_load` flag, plus JS `scrollTo(0,0)` on `on_load_end` for the main frame only.
+
+34. **Parent reported unfocused while the page had focus.** winit saw the parent window as unfocused whenever a CEF child HWND held OS focus, so shell focus state was wrong during normal page interaction.
+    - Fix: treat parent-is-foreground (`GetForegroundWindow == parent`) as focused.
+
+35. **Switching a tab to an internal `tessera://` page dropped its CEF browser and appeared to hang the harness at Shot 07.** Closing/dropping the browser on the tab-switch path wedged the run at that shot.
+    - Fix: keep the CEF browser alive (hidden) when switching to an internal page instead of dropping it.
+
+36. **Shutdown hang — OPEN, not fixed.** CEF debug E2E (generic harness): 19/21 pass; FAIL custom close button exits app (process did not exit within 20 s), FAIL no leftover process (8). Under active diagnosis — do not claim fixed.
+
+37. **Shutdown hang resolved (supersedes 36).** Root cause: no `do_close` override, so CEF's default `0` made it send `WM_CLOSE` to the top-level winit parent and wait for that window to be destroyed — which never happens while the main thread blocks in `Runtime::drop` waiting for `on_before_close`. Calling `cef::shutdown()` with live browsers then wedged permanently. Destroying the CEF child HWND synchronously inside `do_close` also wedged CEF's UI thread (cross-thread synchronous notifications blocked on the sleeping main thread), and posting `WM_CLOSE` to the child just re-entered `do_close` in a loop.
+    - Fix: `do_close` returns `1` (app owns teardown) and increments a counter; `CefEngine::shutdown` waits for `do_close` to fire for every closing tab, then `DestroyWindow(parent_hwnd)` on the winit/main thread, waits for `OPEN_BROWSERS == 0` (`on_before_close` fired for all), and only then calls `cef::shutdown()` from the main thread. `egui.destroy()` now runs before engine shutdown so the GL painter is gone before its HWND is destroyed. A 5 s timeout fallback logs and `process::exit(0)`s without CEF shutdown as a last resort (not taken in verified runs).
+    - Verified: rewritten harness 21/21 on debug and release builds, clean exit code 0, no leftover processes, empty stderr.

@@ -3,7 +3,7 @@
 //!
 //! egui invokes the callback installed by [`RepaintScheduler::request`] with a
 //! delay whenever it needs another frame. Calls are event-driven: if neither
-//! egui nor Servo asks for a repaint, the winit event loop stays blocked in
+//! egui nor the engine asks for a repaint, the winit event loop stays blocked in
 //! `ControlFlow::Wait` and the process is idle.
 
 use std::sync::{Mutex, MutexGuard};

@@ -104,7 +104,7 @@ impl TesseraApp {
             spaces.len()
         );
         let mut action: Option<SidebarAction> = None;
-        let engine_label = format!("Servo {} attached", crate::engine::TARGET_SERVO_VERSION);
+        let engine_label = self.engine.status_label();
 
         let content = rect.shrink2(Vec2::new(10.0, 14.0));
         ui.scope_builder(

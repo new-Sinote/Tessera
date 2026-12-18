@@ -1,5 +1,5 @@
 //! Explicit keyboard/IME ownership between the egui chrome (`Chrome`) and the
-//! active Servo page (`Page`).
+//! active CEF page (`Page`).
 //!
 //! A page only receives keyboard and IME input when all three conditions hold:
 //! the window has OS focus, the user's last deliberate owner is `Page`, and no

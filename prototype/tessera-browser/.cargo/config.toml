@@ -1,0 +1,4 @@
+# Keep the CEF wrapper's MSVC runtime (/MD) aligned with rustc and Servo's
+# prebuilt mozjs so the crate links (see cmake/msvc_dynamic_runtime.cmake).
+[env]
+CMAKE_TOOLCHAIN_FILE = { value = "cmake/msvc_dynamic_runtime.cmake", relative = true }

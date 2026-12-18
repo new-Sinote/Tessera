@@ -11,3 +11,10 @@ target/
 .env.*
 node_modules/
 docs/prototype/bin/*.exe
+# CEF runtime files copied beside the delivered exe (rebuilt/copied from target/release)
+docs/prototype/bin/*.dll
+docs/prototype/bin/*.pak
+docs/prototype/bin/*.dat
+docs/prototype/bin/*.bin
+docs/prototype/bin/*.json
+docs/prototype/bin/locales/

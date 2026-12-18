@@ -7,7 +7,6 @@ use super::widgets::{
 use super::{SaveState, SettingsSection, TesseraApp};
 use crate::core::settings::{Density, MemorySaverMode};
 use crate::core::{parse_tessera_url, InternalPage, PendingKind, PendingRequest, ENGINE_URL};
-use crate::engine::TARGET_SERVO_VERSION;
 use crate::platform::APP_VERSION;
 use crate::theme::{self, alpha, Palette};
 use egui::{
@@ -295,7 +294,7 @@ impl TesseraApp {
         self.reconcile_engine();
         let active_url = self.session.active_url().to_owned();
         let Some(page) = parse_tessera_url(&active_url) else {
-            // Any non-`tessera://` URL is a web page rendered by Servo.
+            // Any non-`tessera://` URL is a web page rendered by CEF.
             let content_rect = ui.max_rect();
             self.engine.paint_active_content(ui, content_rect);
             return;
@@ -522,11 +521,15 @@ impl TesseraApp {
     }
 
     fn newtab_footer(&mut self, ui: &mut Ui, p: &Palette, _ctx: &egui::Context, width: f32) {
-        let text = "Servo 0.9.0 attached — early preview, some sites may not render";
+        let text = format!(
+            "{} {} attached — early preview; pages use a native child window",
+            self.engine.display_name(),
+            self.engine.display_version()
+        );
         let link = "Engine details";
         let tg = ui
             .painter()
-            .layout_no_wrap(text.to_owned(), theme::font(12.0), p.text_disabled);
+            .layout_no_wrap(text, theme::font(12.0), p.text_disabled);
         let lg =
             ui.painter()
                 .layout_no_wrap(link.to_owned(), theme::medium(12.0), p.text_secondary);
@@ -870,7 +873,10 @@ impl TesseraApp {
                 note(
                     ui,
                     p,
-                    "Web pages now load through Servo. Ad, tracker and fingerprint blocking are not implemented, so requests are not filtered yet.",
+                    &format!(
+                        "Web pages now load through {}. Ad, tracker and fingerprint blocking are not implemented, so requests are not filtered yet.",
+                        self.engine.display_name()
+                    ),
                 );
                 ui.add_space(16.0);
                 group(ui, p, |ui| {
@@ -922,7 +928,10 @@ impl TesseraApp {
                     ui.add_space(4.0);
                     paragraph(
                         ui,
-                        "Settings live in a single JSON file in your Windows profile. Tessera sends no telemetry and creates no account; web pages are fetched by Servo's network stack.",
+                        &format!(
+                            "Settings live in a single JSON file in your Windows profile. Tessera sends no telemetry and creates no account; web pages are fetched by {}'s network stack.",
+                            self.engine.display_name()
+                        ),
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),
@@ -933,17 +942,18 @@ impl TesseraApp {
                 });
             }
             SettingsSection::Extensions => {
-                section_header(
-                    ui,
-                    p,
-                    "Extensions",
-                    "Chrome-compatible extensions are a long-term goal that needs a real runtime around Servo, not a Chromium layer hidden underneath.",
+                let engine_name = self.engine.display_name();
+                let engine_version = self.engine.display_version();
+                let extension_lead = format!(
+                    "Chrome-compatible extensions are not implemented for the {engine_name} backend; no extension API compatibility layer is shipped."
                 );
+                section_header(ui, p, "Extensions", &extension_lead);
+                let bundled_engine = format!("Chromium via CEF {engine_version}");
                 group(ui, p, |ui| {
                     status_row(ui, p, "Extension runtime", "Not implemented");
                     status_row(ui, p, "Chrome Web Store installs", "Not supported yet");
                     status_row(ui, p, "WebExtension API layer", "Planned");
-                    status_row(ui, p, "Bundled Chromium / V8 engine", "None");
+                    status_row(ui, p, "Bundled Chromium / V8 engine", &bundled_engine);
                 });
                 ui.add_space(16.0);
                 group(ui, p, |ui| {
@@ -955,9 +965,12 @@ impl TesseraApp {
                         ui.available_width(),
                     );
                     ui.add_space(6.0);
+                    let aim = format!(
+                        "Extension support is not implemented in this prototype. The active {engine_name} engine does not expose a Tessera extension runtime, and Tessera does not claim Chrome Web Store compatibility today."
+                    );
                     paragraph(
                         ui,
-                        "Load unpacked Manifest V3 extensions and run a reviewed, documented subset of the chrome.* APIs inside a Rust runtime around Servo. Research on Galileo, a Chromium fork with a Firefox-based extension system, shows a bounded subset can work; it does not prove general Chrome Web Store compatibility, and Tessera does not claim it today.",
+                        &aim,
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),
@@ -978,11 +991,10 @@ impl TesseraApp {
                         p,
                         "Capability-based permissions: every API call an extension can make is reviewed before it runs.",
                     );
-                    bullet(
-                        ui,
-                        p,
-                        "No bundled Chromium, Blink or V8 browser engine to fake compatibility.",
+                    let fake_layer = format!(
+                        "The {engine_name} engine is used as-is for page rendering; Tessera adds no extension compatibility layer on top of it."
                     );
+                    bullet(ui, p, &fake_layer);
                     bullet(
                         ui,
                         p,
@@ -997,21 +1009,24 @@ impl TesseraApp {
             }
             SettingsSection::Engine => {
                 let backend = self.engine.display_name();
+                let version = self.engine.display_version();
                 let rendering = if self.engine.web_rendering_available() {
                     "Available"
                 } else {
                     "Not attached"
                 };
-                section_header(
-                    ui,
-                    p,
-                    "Engine",
-                    "Servo is Tessera's rendering engine. This build embeds Servo 0.9.0 for web content.",
+                let engine_lead = format!(
+                    "{backend} is the rendering engine selected for this session. This build uses {backend} {version} for web content."
+                );
+                section_header(ui, p, "Engine", &engine_lead);
+                let status_line = self.engine.status_label();
+                let description = format!(
+                    "Internal pages are drawn with egui. Web addresses load in a CEF browser window (Chromium Embedded Framework {version}) hosted as a native child window in the content area."
                 );
                 group(ui, p, |ui| {
                     paragraph(
                         ui,
-                        "Servo 0.9.0 attached",
+                        &status_line,
                         theme::medium(15.0),
                         p.text_primary,
                         ui.available_width(),
@@ -1019,7 +1034,7 @@ impl TesseraApp {
                     ui.add_space(8.0);
                     paragraph(
                         ui,
-                        "Internal pages are drawn with egui. Web addresses load in an embedded Servo WebView, rendered offscreen and composited into the content area. No Chromium, WebView2, Blink, Gecko or WebKit is used.",
+                        &description,
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),
@@ -1028,7 +1043,7 @@ impl TesseraApp {
                     hairline(ui, p);
                     ui.add_space(8.0);
                     status_row(ui, p, "Active backend", backend);
-                    status_row(ui, p, "Target release", TARGET_SERVO_VERSION);
+                    status_row(ui, p, "Engine version", &version);
                     status_row(ui, p, "Web rendering", rendering);
                     status_row(ui, p, "Network access", "Web pages only");
                     status_row(ui, p, "Engine substitution", "None");
@@ -1043,9 +1058,10 @@ impl TesseraApp {
                         ui.available_width(),
                     );
                     ui.add_space(6.0);
+                    let limits = "Prototype limits: CEF runs with its Windows sandbox disabled (no sandbox bootstrap is configured), native shell menus, dialogs and file pickers are not implemented, page content is not exposed to screen readers (AccessKit version mismatch), and memory saver, content blocking, extensions and downloads are not implemented.".to_owned();
                     paragraph(
                         ui,
-                        "Early embedding: only the input method embedder control is handled (native selects, menus, dialogs and file pickers are not). Screen-reader access to page content, memory saver, content blocking, extensions and downloads are not implemented, and some sites may not render fully.",
+                        &limits,
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),
@@ -1065,15 +1081,16 @@ impl TesseraApp {
                 });
             }
             SettingsSection::About => {
-                section_header(
-                    ui,
-                    p,
-                    "About",
-                    "A calm, fast, private browser built in Rust on Servo",
-                );
+                let engine_name = self.engine.display_name();
+                let engine_version = self.engine.display_version();
+                let about_lead =
+                    format!("A calm, fast, private browser built in Rust with {engine_name}");
+                section_header(ui, p, "About", &about_lead);
                 let path = self.settings_path_display.clone();
                 let platform_line =
                     format!("{} — {}", self.platform.os_label(), self.platform.arch);
+                let channel = format!("Shell preview — Phase 2 + {engine_name} {engine_version}");
+                let rendering_line = format!("{engine_name} {engine_version} (attached)");
                 group(ui, p, |ui| {
                     let row_w = ui.available_width();
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 56.0), Sense::hover());
@@ -1104,12 +1121,12 @@ impl TesseraApp {
                     hairline(ui, p);
                     ui.add_space(8.0);
                     status_row(ui, p, "Version", APP_VERSION);
-                    status_row(ui, p, "Channel", "Shell preview — Phase 2 + Servo 0.9.0");
+                    status_row(ui, p, "Channel", &channel);
                     status_row(ui, p, "Platform", &platform_line);
                     status_row(ui, p, "Interface", "egui 0.38.1 + egui_glow (winit)");
                     status_row(ui, p, "Typography", "Geist — SIL OFL 1.1");
                     status_row(ui, p, "Icons", "Lucide — ISC licence");
-                    status_row(ui, p, "Rendering engine", "Servo 0.9.0 (attached)");
+                    status_row(ui, p, "Rendering engine", &rendering_line);
                     status_row(ui, p, "Settings file", &path);
                     ui.add_space(10.0);
                     paragraph(
@@ -1122,9 +1139,16 @@ impl TesseraApp {
                 });
                 ui.add_space(16.0);
                 group(ui, p, |ui| {
-                    status_row(ui, p, "Rendering engine", "Servo (ADR-0001)");
-                    status_row(ui, p, "Web engine attached", "Yes — Servo 0.9.0");
-                    status_row(ui, p, "Network access", "Web pages via Servo");
+                    let origin = format!("{engine_name} (built in)");
+                    let attached = format!("Yes — {engine_name} {engine_version}");
+                    status_row(ui, p, "Rendering engine", &origin);
+                    status_row(ui, p, "Web engine attached", &attached);
+                    status_row(
+                        ui,
+                        p,
+                        "Network access",
+                        &format!("Web pages via {engine_name}"),
+                    );
                     status_row(ui, p, "Telemetry", "None");
                     ui.add_space(8.0);
                     paragraph(
@@ -1150,6 +1174,9 @@ impl TesseraApp {
             .clamp(320.0, 620.0)
             .min((full_w - 32.0).max(220.0));
         let mut action: Option<&'static str> = None;
+        let engine_name = self.engine.display_name();
+        let engine_version = self.engine.display_version();
+        let web_rendering = self.engine.web_rendering_available();
 
         ScrollArea::vertical()
             .id_salt("tessera_engine_scroll")
@@ -1170,17 +1197,22 @@ impl TesseraApp {
                                 col_w,
                             );
                             ui.add_space(8.0);
+                            let headline =
+                                format!("{engine_name} {engine_version} is attached");
                             paragraph_centered(
                                 ui,
-                                "Servo 0.9.0 is attached",
+                                &headline,
                                 theme::semibold(28.0),
                                 p.text_primary,
                                 col_w,
                             );
                             ui.add_space(10.0);
+                            let intro = format!(
+                                "Web pages render in a CEF (Chromium Embedded Framework {engine_version}) native child window in the content area below the egui chrome."
+                            );
                             paragraph_centered(
                                 ui,
-                                "Web pages render in an embedded Servo WebView, composited into the content area below the egui chrome.",
+                                &intro,
                                 theme::font(13.5),
                                 p.text_secondary,
                                 col_w,
@@ -1188,11 +1220,27 @@ impl TesseraApp {
                             ui.add_space(28.0);
 
                             group(ui, &p, |ui| {
-                                status_row(ui, &p, "Engine", "Servo 0.9.0 (attached)");
-                                status_row(ui, &p, "Target release", TARGET_SERVO_VERSION);
-                                status_row(ui, &p, "Web rendering", "Available");
-                                status_row(ui, &p, "Compositing", "Offscreen GL per tab");
-                                status_row(ui, &p, "Network access", "Web pages via Servo");
+                                let attached = format!("{engine_name} {engine_version} (attached)");
+                                status_row(ui, &p, "Engine", &attached);
+                                status_row(ui, &p, "Engine version", &engine_version);
+                                status_row(
+                                    ui,
+                                    &p,
+                                    "Web rendering",
+                                    if web_rendering {
+                                        "Available"
+                                    } else {
+                                        "Not attached"
+                                    },
+                                );
+                                let compositing = "Native child HWND (CEF windowed rendering)";
+                                status_row(ui, &p, "Compositing", compositing);
+                                status_row(
+                                    ui,
+                                    &p,
+                                    "Network access",
+                                    &format!("Web pages via {engine_name}"),
+                                );
                                 status_row(ui, &p, "Engine substitution", "None");
                             });
                             ui.add_space(16.0);
@@ -1208,11 +1256,10 @@ impl TesseraApp {
                                 ui.add_space(8.0);
                                 bullet(ui, &p, "Custom window chrome, tabs and Spaces");
                                 bullet(ui, &p, "Omnibox addresses and searches load real web pages");
-                                bullet(
-                                    ui,
-                                    &p,
-                                    "Servo renders pages offscreen and composites them in the content area",
+                                let compositing_bullet = format!(
+                                    "{engine_name} renders pages in a native child window beneath the egui chrome"
                                 );
+                                bullet(ui, &p, &compositing_bullet);
                                 bullet(
                                     ui,
                                     &p,
@@ -1236,26 +1283,15 @@ impl TesseraApp {
                                     ui.available_width(),
                                 );
                                 ui.add_space(6.0);
-                                bullet(
-                                    ui,
-                                    &p,
-                                    "Only the input method embedder control is handled; native selects, menus, dialogs and file pickers are not implemented.",
-                                );
-                                bullet(
-                                    ui,
-                                    &p,
-                                    "Page content is not exposed to screen readers (AccessKit version mismatch between egui and Servo).",
-                                );
-                                bullet(
-                                    ui,
-                                    &p,
-                                    "Memory saver, content blocking, extensions and downloads are not wired yet.",
-                                );
-                                bullet(
-                                    ui,
-                                    &p,
-                                    "Early Servo builds do not render every site completely; some sites may time out or show blank content.",
-                                );
+                                let limits: Vec<String> = vec![
+                                    "CEF runs with its Windows sandbox disabled in this prototype; the sandbox bootstrap is not configured.".to_owned(),
+                                    "Native browser overlays are owned by the CEF child window and cannot be covered by egui overlays, tooltips or menus.".to_owned(),
+                                    "Page content is not exposed to the shell's screen readers (AccessKit version mismatch between egui and the engine).".to_owned(),
+                                    "Memory saver, content blocking, extensions and downloads are not wired yet.".to_owned(),
+                                ];
+                                for line in &limits {
+                                    bullet(ui, &p, line);
+                                }
                             });
                             ui.add_space(28.0);
 
@@ -1270,9 +1306,12 @@ impl TesseraApp {
                                 action = Some(choice);
                             }
                             ui.add_space(16.0);
+                            let footer = format!(
+                                "CEF {engine_version} embeds Chromium as an unmodified third-party dependency."
+                            );
                             paragraph_centered(
                                 ui,
-                                "Servo 0.9.0 is linked as an unmodified dependency. No other browser engine is used in its place.",
+                                &footer,
                                 theme::font(11.5),
                                 p.text_disabled,
                                 col_w,
@@ -1303,6 +1342,8 @@ impl TesseraApp {
             .min((full_w - 32.0).max(220.0));
         let planned_search = crate::core::planned_url_for_request(request, &self.settings);
         let mut action: Option<&'static str> = None;
+        let engine_name = self.engine.display_name();
+        let engine_status = self.engine.status_label();
 
         ScrollArea::vertical()
             .id_salt("tessera_pending_scroll")
@@ -1331,9 +1372,12 @@ impl TesseraApp {
                                 col_w,
                             );
                             ui.add_space(10.0);
+                            let attached_line = format!(
+                                "{engine_name} is attached now: web addresses and searches load directly. This page only appears when an old tessera://engine-pending link is opened."
+                            );
                             paragraph_centered(
                                 ui,
-                                "Servo is attached now: web addresses and searches load directly. This page only appears when an old tessera://engine-pending link is opened.",
+                                &attached_line,
                                 theme::font(13.5),
                                 p.text_secondary,
                                 col_w,
@@ -1362,9 +1406,12 @@ impl TesseraApp {
                                             value_w,
                                         );
                                         ui.add_space(10.0);
+                                        let kept_text = format!(
+                                            "The shell-only prototype kept this address here instead of requesting it. Use Open with {engine_name} to load it now."
+                                        );
                                         paragraph(
                                             ui,
-                                            "The shell-only prototype kept this address here instead of requesting it. Use Open with Servo to load it now.",
+                                            &kept_text,
                                             theme::font(12.5),
                                             p.text_secondary,
                                             value_w,
@@ -1395,24 +1442,24 @@ impl TesseraApp {
                                 ui.add_space(14.0);
                                 hairline(ui, &p);
                                 ui.add_space(8.0);
-                                status_row(ui, &p, "Engine status", "Servo 0.9.0 attached");
+                                status_row(ui, &p, "Engine status", &engine_status);
                                 status_row(ui, &p, "Request sent by this page", "No");
                                 status_row(ui, &p, "Substitute engine", "None");
                             });
                             ui.add_space(18.0);
 
-                            note(
-                                ui,
-                                &p,
-                                "This page is a leftover from the shell-only prototype. Current builds hand web addresses straight to Servo; the text above is not a network request.",
+                            let note_text = format!(
+                                "This page is a leftover from the shell-only prototype. Current builds hand web addresses straight to {engine_name}; the text above is not a network request."
                             );
+                            note(ui, &p, &note_text);
                             ui.add_space(28.0);
 
+                            let open_label = format!("Open with {engine_name}");
                             if let Some(choice) = centered_buttons(
                                 ui,
                                 &p,
                                 &[
-                                    ("Open with Servo", ButtonKind::Primary, "open"),
+                                    (open_label.as_str(), ButtonKind::Primary, "open"),
                                     ("Back to new tab", ButtonKind::Secondary, "newtab"),
                                     ("Edit address", ButtonKind::Ghost, "edit"),
                                 ],
