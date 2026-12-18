@@ -163,6 +163,91 @@ impl UiWaker {
     pub fn js_dialog_cancelled(&self, request_id: u64) {
         self.send(UserEvent::JsDialogCancelled(request_id));
     }
+
+    /// Hand a permission prompt request to the shell. Called from CEF's UI
+    /// thread inside the permission/media handlers (which return 1).
+    /// Returns false when the event loop is already gone (rollback path).
+    pub fn permission_prompt(&self, event: PermissionPromptEvent) -> bool {
+        self.send(UserEvent::PermissionPrompt(event))
+    }
+
+    /// Tell the shell CEF dismissed a pending permission prompt
+    /// (navigation/browser closure) so its prompt UI can be dismissed.
+    pub fn permission_cancelled(&self, request_id: u64) {
+        self.send(UserEvent::PermissionCancelled(request_id));
+    }
+}
+
+/// Human-readable names for `cef_permission_request_types_t` bits set in a
+/// requested-permissions mask. Unknown bits are skipped.
+pub fn permission_names(mask: u32) -> Vec<&'static str> {
+    const NAMES: [(u32, &str); 31] = [
+        (1, "AR session"),
+        (2, "camera pan/tilt/zoom"),
+        (4, "camera"),
+        (8, "captured surface control"),
+        (16, "clipboard"),
+        (32, "top-level storage access"),
+        (64, "disk quota"),
+        (128, "local fonts"),
+        (256, "geolocation"),
+        (512, "hand tracking"),
+        (1024, "identity provider"),
+        (2048, "idle detection"),
+        (4096, "microphone"),
+        (8192, "MIDI devices"),
+        (16384, "multiple downloads"),
+        (32768, "notifications"),
+        (65536, "keyboard lock"),
+        (131072, "pointer lock"),
+        (262144, "protected media"),
+        (524288, "register protocol handler"),
+        (1048576, "storage access"),
+        (2097152, "VR session"),
+        (4194304, "web app installation"),
+        (8388608, "window management"),
+        (16777216, "file system access"),
+        (33554432, "local network"),
+        (67108864, "local network"),
+        (134217728, "loopback network"),
+        (268435456, "sensors"),
+        (536870912, "ambient sign-in"),
+        (0, "device access"),
+    ];
+    NAMES
+        .into_iter()
+        .filter(|(bit, _)| *bit != 0 && mask & bit != 0)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// Human-readable names for `cef_media_access_permission_types_t` bits
+/// (the media-access callback uses a different mask space than general
+/// permission prompts: 1=audio capture, 2=video capture, 4/8=desktop).
+pub fn media_permission_names(mask: u32) -> Vec<&'static str> {
+    const NAMES: [(u32, &str); 4] = [
+        (1, "microphone"),
+        (2, "camera"),
+        (4, "desktop audio"),
+        (8, "desktop video"),
+    ];
+    NAMES
+        .into_iter()
+        .filter(|(bit, _)| mask & bit != 0)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// A permission prompt request handed from CEF's UI thread to the shell.
+/// `media` distinguishes getUserMedia-style media-access callbacks from
+/// general permission prompts (different CEF continuation types).
+#[derive(Debug, Clone)]
+pub struct PermissionPromptEvent {
+    pub request_id: u64,
+    pub tab_id: u64,
+    pub origin: String,
+    pub permissions: u32,
+    pub media: bool,
 }
 
 /// Which kind of page dialog the shell should present.
@@ -342,6 +427,19 @@ impl Engine {
         self.inner.restore_page_focus();
     }
 
+    /// Answer a pending permission prompt. Called on the winit thread;
+    /// the CEF continuation runs on CEF's UI thread via a posted task.
+    pub fn answer_permission_prompt(
+        &mut self,
+        request_id: u64,
+        tab_id: u64,
+        allowed: bool,
+        requested_permissions: u32,
+    ) {
+        self.inner
+            .answer_permission_prompt(request_id, tab_id, allowed, requested_permissions);
+    }
+
     /// Route a winit window event; returns true when the page content area
     /// took keyboard focus from egui.
     pub fn handle_window_event(&mut self, event: &WindowEvent, egui: &mut EguiGlow) -> bool {
@@ -364,6 +462,23 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_names_decodes_known_bits_only() {
+        assert_eq!(permission_names(0), Vec::<&str>::new());
+        assert_eq!(permission_names(4096), vec!["microphone"]);
+        assert_eq!(permission_names(4096 | 4), vec!["camera", "microphone"]);
+        assert_eq!(
+            permission_names(32768 | 256),
+            vec!["geolocation", "notifications"]
+        );
+        // Unknown bits are skipped, not mislabeled.
+        assert_eq!(permission_names(1 << 30), Vec::<&str>::new());
+        // Media masks live in a different bit space (1=audio, 2=video).
+        assert_eq!(media_permission_names(1), vec!["microphone"]);
+        assert_eq!(media_permission_names(3), vec!["microphone", "camera"]);
+        assert_eq!(media_permission_names(4096), Vec::<&str>::new());
+    }
 
     #[test]
     fn engine_selection_is_cef_only() {

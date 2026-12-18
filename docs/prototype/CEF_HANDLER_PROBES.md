@@ -275,3 +275,56 @@ renderer termination were not exercised live (no local client-cert
 fixture; termination needs a crashed renderer) — both are deny-by-default
 documented paths covered by review. Normal http navigation regression
 checked in the same instance.
+
+## M1 Task 5: PermissionHandler — prompt, default-deny, in-memory decisions (2026-12-18)
+
+Sys-doc semantics used: Alloy default handling denies media access and
+returns IGNORE for prompts — safe but silent, with no user choice. Both
+callback types are asynchronous continuations (`MediaAccessCallback`
+cont/cancel; `PermissionPromptCallback` cont with
+ACCEPT/DENY/DISMISS/IGNORE); media `cont` for getUserMedia must pass
+the full requested mask. Media masks (`cef_media_access_permission_types_t`:
+1=audio, 2=video, 4/8=desktop) are a different bit space from general
+permission types — labeling uses separate decode tables
+(`media_permission_names` vs `permission_names`, both unit-tested).
+
+**Implementation:** `CefPermissionHandler` registers callbacks in a
+registry (one pending prompt per tab; a second request is denied
+immediately via its fallback clone), suspends the child HWND through
+the shared `dialog_suspended` machinery, and wakes the shell. The
+shell paints an egui prompt ("This site is asking for: microphone")
+with Block (prominent) / Allow buttons. Enter and Esc both deny
+*without storing* a decision — keyboard is never a grant path.
+Button decisions are remembered in-memory keyed by (origin, exact
+mask) for the session only (durable per-site decisions are M2's
+`permissions` table); remembered decisions answer later prompts with
+no UI. `on_dismiss_permission_prompt` drops the stored callback and
+dismisses the shell prompt; tab close and renderer termination cancel
+pending prompts (media callbacks get `cancel()`). Continuations run
+from a posted CEF UI-thread task, removed-from-registry first.
+
+**Live-verified** (`permission-probe.html`, probe log behind
+`TESSERA_PERMISSION_PROBE=1`): `getUserMedia({audio})` → media prompt
+(mask=1); Escape → `NotAllowedError` and a re-click prompts again
+(dismissal not stored); Allow click → `MEDIA_OK` (stream resolved);
+third call answered from memory with no prompt (page log shows a
+second `resolved`). `Notification.requestPermission()` →
+`on_show_permission_prompt` mask=32768; Escape → DENY
+(`NOTIF_denied`). `getCurrentPosition` → prompt mask=256; Escape →
+denied (no position; Chromium surfaced it as a timeout-class error).
+All prompts hid the child HWND and instance exited cleanly.
+
+Independent-review fixes applied before commit (initial review verdict
+was do-not-merge): remembered decisions are keyed by (origin, media,
+mask) and never stored/answered for empty origins — media and general
+masks are different namespaces and must not collide; JS-dialog and
+permission registries are now mutually exclusive per tab and every
+suspension clear routes through `refresh_tab_suspension`; media
+prompts are cleaned up on main-frame load start (navigation dismissal,
+since media has no CEF dismiss callback); dismiss lookup is scoped to
+the handler's own tab; the answer task conts the entry's registered
+mask; Space is consumed like Enter/Esc so keyboard can never fake-click
+Allow; presentable-entry selection (first entry for the active tab) in
+both queues so a background tab's prompt cannot hide a foreground one.
+Sequence re-verified live after the refactor (media deny/re-prompt/
+allow, JS alert regression).

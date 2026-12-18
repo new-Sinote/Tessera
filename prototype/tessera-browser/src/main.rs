@@ -54,6 +54,8 @@ pub enum UserEvent {
     PageClosedTab(u64),
     JsDialog(crate::engine::JsDialogEvent),
     JsDialogCancelled(u64),
+    PermissionPrompt(crate::engine::PermissionPromptEvent),
+    PermissionCancelled(u64),
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -111,6 +113,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PageClosedTab(tab_id) => runtime.on_page_closed_tab(tab_id),
             UserEvent::JsDialog(event) => runtime.on_js_dialog(event),
             UserEvent::JsDialogCancelled(request_id) => runtime.on_js_dialog_cancelled(request_id),
+            UserEvent::PermissionPrompt(event) => runtime.on_permission_prompt(event),
+            UserEvent::PermissionCancelled(request_id) => {
+                runtime.on_permission_cancelled(request_id)
+            }
         }
     }
 
@@ -240,6 +246,17 @@ impl Runtime {
     fn on_js_dialog_cancelled(&mut self, request_id: u64) {
         self.app
             .handle_js_dialog_cancelled(&self.egui.egui_ctx, request_id);
+        self.window.request_redraw();
+    }
+
+    fn on_permission_prompt(&mut self, event: crate::engine::PermissionPromptEvent) {
+        self.app
+            .handle_permission_prompt(&self.egui.egui_ctx, event);
+        self.window.request_redraw();
+    }
+
+    fn on_permission_cancelled(&mut self, request_id: u64) {
+        self.app.handle_permission_cancelled(request_id);
         self.window.request_redraw();
     }
 

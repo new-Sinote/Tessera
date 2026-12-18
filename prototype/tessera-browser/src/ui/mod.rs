@@ -11,11 +11,14 @@ use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{
     parse_omnibox, shell_url_for_target, NavigationTarget, Session, NEWTAB_URL, SETTINGS_URL,
 };
-use crate::engine::{Engine, JsDialogEvent, JsDialogKind};
+use crate::engine::{
+    media_permission_names, permission_names, Engine, JsDialogEvent, JsDialogKind,
+    PermissionPromptEvent,
+};
 use crate::platform::{self, PlatformInfo};
 use crate::theme::{self, Metrics, Palette};
 use egui::{self, Context, CornerRadius, Key, Modifiers, Sense, Stroke, Ui};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 /// Stable egui id of the omnibox text field (shared with the toolbar and with
@@ -73,6 +76,19 @@ pub struct JsDialogRequest {
     pub(super) focus_given: bool,
 }
 
+/// A pending permission prompt presented by the shell. Decisions are
+/// remembered in-memory only (origin + exact permission mask); durable
+/// per-site decisions land with the M2 store.
+#[derive(Debug, Clone)]
+pub struct PermissionPromptRequest {
+    pub(super) request_id: u64,
+    pub(super) tab_id: u64,
+    pub(super) origin: String,
+    pub(super) permissions: u32,
+    pub(super) media: bool,
+    pub(super) focus_given: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub message: String,
@@ -101,6 +117,13 @@ pub struct TesseraApp {
     pub(super) omnibox_select_all: bool,
     pub(super) newtab_query: String,
     pub(super) js_dialogs: VecDeque<JsDialogRequest>,
+    pub(super) permission_prompts: VecDeque<PermissionPromptRequest>,
+    /// In-memory permission decisions for this session only (M1 scope;
+    /// persistence arrives with the M2 store). Keyed by
+    /// (origin, media, mask): media and general-prompt masks are
+    /// different bit spaces and must never share a remembered decision.
+    /// Empty-origin requests are never remembered or memory-answered.
+    pub(super) permission_decisions: HashMap<(String, bool, u32), bool>,
     pub(super) toast: Option<Toast>,
     pub(super) save_state: SaveState,
     pub(super) save_error: Option<String>,
@@ -154,6 +177,8 @@ impl TesseraApp {
             omnibox_select_all: false,
             newtab_query: String::new(),
             js_dialogs: VecDeque::new(),
+            permission_prompts: VecDeque::new(),
+            permission_decisions: HashMap::new(),
             toast: None,
             save_state: SaveState::Idle,
             save_error: None,
@@ -389,15 +414,77 @@ impl TesseraApp {
         }
     }
 
-    fn answer_front_js_dialog(&mut self, ctx: &Context, expected_id: u64, success: bool) {
-        let Some(req) = self.js_dialogs.pop_front() else {
+    /// Queue a permission prompt from the engine, or answer it silently
+    /// from this session's in-memory decisions when one already exists
+    /// for the exact (origin, mask) pair.
+    pub(crate) fn handle_permission_prompt(&mut self, ctx: &Context, event: PermissionPromptEvent) {
+        let key = (event.origin.clone(), event.media, event.permissions);
+        if !event.origin.is_empty() {
+            if let Some(allowed) = self.permission_decisions.get(&key).copied() {
+                self.engine.answer_permission_prompt(
+                    event.request_id,
+                    event.tab_id,
+                    allowed,
+                    event.permissions,
+                );
+                return;
+            }
+        }
+        let is_active = self
+            .session
+            .active_tab()
+            .is_some_and(|tab| tab.id == event.tab_id);
+        self.permission_prompts.push_back(PermissionPromptRequest {
+            request_id: event.request_id,
+            tab_id: event.tab_id,
+            origin: event.origin,
+            permissions: event.permissions,
+            media: event.media,
+            focus_given: is_active,
+        });
+        if is_active {
+            self.engine.focus_shell();
+        }
+        ctx.request_repaint();
+    }
+
+    /// CEF dismissed a pending permission prompt (navigation/closure):
+    /// drop it without answering — the engine already completed it.
+    pub(crate) fn handle_permission_cancelled(&mut self, request_id: u64) {
+        self.permission_prompts
+            .retain(|req| req.request_id != request_id);
+    }
+
+    fn answer_permission_by_id(&mut self, request_id: u64, allowed: bool, store_decision: bool) {
+        let Some(index) = self
+            .permission_prompts
+            .iter()
+            .position(|req| req.request_id == request_id)
+        else {
             return;
         };
-        if req.request_id != expected_id {
-            // Queue changed under us this frame; put it back untouched.
-            self.js_dialogs.push_front(req);
+        let Some(req) = self.permission_prompts.remove(index) else {
             return;
+        };
+        if store_decision && !req.origin.is_empty() {
+            self.permission_decisions
+                .insert((req.origin.clone(), req.media, req.permissions), allowed);
         }
+        self.engine
+            .answer_permission_prompt(req.request_id, req.tab_id, allowed, req.permissions);
+    }
+
+    fn answer_js_dialog_by_id(&mut self, ctx: &Context, request_id: u64, success: bool) {
+        let Some(index) = self
+            .js_dialogs
+            .iter()
+            .position(|req| req.request_id == request_id)
+        else {
+            return;
+        };
+        let Some(req) = self.js_dialogs.remove(index) else {
+            return;
+        };
         let user_input = if success && matches!(req.kind, JsDialogKind::Prompt) {
             // Surrender egui focus and hand keyboard ownership back to the
             // page explicitly, or typing after the prompt goes nowhere.
@@ -430,18 +517,48 @@ impl TesseraApp {
             .collect();
         self.js_dialogs
             .retain(|req| valid_tabs.contains(&req.tab_id));
-        let Some(front) = self.js_dialogs.front().cloned() else {
+        self.permission_prompts
+            .retain(|req| valid_tabs.contains(&req.tab_id));
+        let active_id = self.session.active_tab().map(|tab| tab.id);
+        // Permission prompt for the active tab takes keyboard precedence:
+        // Enter, Esc, and Space all deny WITHOUT storing a decision
+        // (keyboard must never be the grant path — Space would otherwise
+        // fake-click a focused Allow button; only an explicit Allow
+        // click grants). Dismissing is not a remembered "no".
+        // Presentable = first queued entry belonging to the active tab;
+        // a background tab's entry must not hide an active tab's prompt
+        // behind it in the FIFO.
+        if let Some(front) = self
+            .permission_prompts
+            .iter()
+            .find(|req| Some(req.tab_id) == active_id)
+            .cloned()
+        {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
+                || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+                || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space))
+            {
+                self.answer_permission_by_id(front.request_id, false, false);
+            }
+            return true;
+        }
+        let Some(front) = self
+            .js_dialogs
+            .iter()
+            .find(|req| Some(req.tab_id) == active_id)
+            .cloned()
+        else {
             return false;
         };
-        let active_id = self.session.active_tab().map(|tab| tab.id);
-        if Some(front.tab_id) != active_id {
-            return false;
-        }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
-            self.answer_front_js_dialog(ctx, front.request_id, true);
-        } else if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.answer_js_dialog_by_id(ctx, front.request_id, true);
+        } else if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+            || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space))
+        {
+            // Space is consumed too: it would otherwise fake-click a
+            // focused OK button and confirm instead of cancelling.
             let success = matches!(front.kind, JsDialogKind::Alert);
-            self.answer_front_js_dialog(ctx, front.request_id, success);
+            self.answer_js_dialog_by_id(ctx, front.request_id, success);
         }
         true
     }
@@ -457,17 +574,20 @@ impl TesseraApp {
             .collect();
         self.js_dialogs
             .retain(|req| valid_tabs.contains(&req.tab_id));
-        let Some(mut req) = self.js_dialogs.front().cloned() else {
+        // Only present a dialog for the tab being viewed: the first
+        // queued entry belonging to the active tab. A background tab's
+        // dialog stays queued (its JS remains blocked, as in other
+        // browsers) until the user activates that tab — it must not steal
+        // focus or hide an active tab's dialog behind it in the FIFO.
+        let active_id = self.session.active_tab().map(|tab| tab.id);
+        let Some(mut req) = self
+            .js_dialogs
+            .iter()
+            .find(|req| Some(req.tab_id) == active_id)
+            .cloned()
+        else {
             return;
         };
-        // Only present the dialog for the tab being viewed. A background
-        // tab's dialog stays queued (its JS remains blocked, as in other
-        // browsers) until the user activates that tab — it must not steal
-        // focus or queue-jump a foreground dialog.
-        let active_id = self.session.active_tab().map(|tab| tab.id);
-        if Some(req.tab_id) != active_id {
-            return;
-        }
         if !req.focus_given {
             self.engine.focus_shell();
             req.focus_given = true;
@@ -586,20 +706,130 @@ impl TesseraApp {
         // Write edited prompt text/focus back unless this frame answered.
         match answer {
             Some(success) => {
-                if let Some(front) = self.js_dialogs.front_mut() {
-                    if front.request_id == req.request_id {
-                        front.prompt_text = req.prompt_text;
-                    }
+                if let Some(entry) = self
+                    .js_dialogs
+                    .iter_mut()
+                    .find(|entry| entry.request_id == req.request_id)
+                {
+                    entry.prompt_text = req.prompt_text;
                 }
-                self.answer_front_js_dialog(ctx, req.request_id, success);
+                self.answer_js_dialog_by_id(ctx, req.request_id, success);
             }
             None => {
-                if let Some(front) = self.js_dialogs.front_mut() {
-                    if front.request_id == req.request_id {
-                        front.prompt_text = req.prompt_text;
-                        front.prompt_focused = req.prompt_focused;
-                        front.focus_given = req.focus_given;
+                if let Some(entry) = self
+                    .js_dialogs
+                    .iter_mut()
+                    .find(|entry| entry.request_id == req.request_id)
+                {
+                    entry.prompt_text = req.prompt_text;
+                    entry.prompt_focused = req.prompt_focused;
+                    entry.focus_given = req.focus_given;
+                }
+            }
+        }
+    }
+
+    fn paint_permission_prompt(&mut self, ctx: &Context) {
+        let valid_tabs: Vec<u64> = self
+            .session
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+            .collect();
+        self.permission_prompts
+            .retain(|req| valid_tabs.contains(&req.tab_id));
+        // First queued prompt belonging to the active tab; background
+        // prompts stay queued (same rule as JS dialogs) without hiding
+        // an active tab's prompt behind them.
+        let active_id = self.session.active_tab().map(|tab| tab.id);
+        let Some(mut req) = self
+            .permission_prompts
+            .iter()
+            .find(|req| Some(req.tab_id) == active_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !req.focus_given {
+            self.engine.focus_shell();
+            req.focus_given = true;
+        }
+        let palette = self.palette.clone();
+        let mut answer: Option<(bool, bool)> = None;
+        egui::Window::new("Permission request")
+            .id(egui::Id::unique(("tessera_permission", req.request_id)))
+            .title_bar(true)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                if !req.origin.is_empty() {
+                    let shown =
+                        widgets::ellipsize(ui.painter(), &req.origin, theme::font(11.5), 340.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::new(340.0, 18.0), Sense::hover());
+                    ui.painter().text(
+                        rect.min,
+                        egui::Align2::LEFT_TOP,
+                        shown,
+                        theme::font(11.5),
+                        palette.text_secondary,
+                    );
+                    ui.add_space(4.0);
+                }
+                let names = if req.media {
+                    media_permission_names(req.permissions)
+                } else {
+                    permission_names(req.permissions)
+                };
+                let asking = if names.is_empty() {
+                    "device access".to_owned()
+                } else {
+                    names.join(", ")
+                };
+                widgets::paragraph(
+                    ui,
+                    &format!("This site is asking for: {asking}"),
+                    theme::font(13.0),
+                    palette.text_primary,
+                    340.0,
+                );
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Block is rightmost/primary: the safe choice is the
+                    // prominent one; Allow is an explicit secondary click.
+                    if widgets::button(ui, &palette, "Block", None, widgets::ButtonKind::Primary)
+                        .clicked()
+                    {
+                        answer = Some((false, true));
                     }
+                    ui.add_space(10.0);
+                    if widgets::button(ui, &palette, "Allow", None, widgets::ButtonKind::Secondary)
+                        .clicked()
+                    {
+                        answer = Some((true, true));
+                    }
+                });
+            });
+        match answer {
+            Some((allowed, store)) => {
+                self.answer_permission_by_id(req.request_id, allowed, store);
+            }
+            None => {
+                if let Some(entry) = self
+                    .permission_prompts
+                    .iter_mut()
+                    .find(|entry| entry.request_id == req.request_id)
+                {
+                    entry.focus_given = req.focus_given;
                 }
             }
         }
@@ -887,6 +1117,7 @@ impl TesseraApp {
 
         self.paint_toast(&ctx);
         self.paint_js_dialog(&ctx);
+        self.paint_permission_prompt(&ctx);
 
         // Reconcile once more so UI commands from this frame (tab switches,
         // navigations, Space changes) take effect before IME/cursor sync.

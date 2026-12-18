@@ -47,7 +47,7 @@ use winit::window::Window;
 use super::focus::FocusState;
 use super::geometry::ViewportGeometry;
 use super::ActiveViewState;
-use super::{same_url, JsDialogEvent, JsDialogKind, ShellShortcut, UiWaker};
+use super::{same_url, JsDialogEvent, JsDialogKind, PermissionPromptEvent, ShellShortcut, UiWaker};
 
 const CEF_DISPLAY_VERSION: &str = "158.1.1";
 
@@ -374,6 +374,7 @@ wrap_client! {
 
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(CefLoadHandler::new(
+                self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
             ))
@@ -408,6 +409,262 @@ wrap_client! {
                 Arc::clone(&self.shared),
                 self.waker.clone(),
             ))
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(CefPermissionHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+    }
+}
+
+/// Temporary permission-probe logging switch (`TESSERA_PERMISSION_PROBE=1`).
+static PERMISSION_PROBE: OnceLock<bool> = OnceLock::new();
+
+fn permission_probe_enabled() -> bool {
+    *PERMISSION_PROBE.get_or_init(|| {
+        std::env::var("TESSERA_PERMISSION_PROBE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    })
+}
+
+enum PermissionCallback {
+    Media(MediaAccessCallback),
+    Prompt(PermissionPromptCallback),
+}
+
+struct PermissionEntry {
+    tab_id: u64,
+    cef_prompt_id: Option<u64>,
+    // Stored at registration so the answer task conts the ENTRY's mask,
+    // never a caller-supplied one (handler-side verification).
+    permissions: u32,
+    callback: PermissionCallback,
+}
+
+/// Pending permission callbacks by request id. Same lifecycle rules as the
+/// JS dialog registry: remove before cont, never execute from the winit
+/// thread, exactly-once completion.
+static PERMISSION_CALLBACKS: OnceLock<Mutex<HashMap<u64, PermissionEntry>>> = OnceLock::new();
+
+fn lock_permission_callbacks() -> std::sync::MutexGuard<'static, HashMap<u64, PermissionEntry>> {
+    let callbacks = PERMISSION_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
+    match callbacks.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn permission_pending_for_tab(tab_id: u64) -> bool {
+    lock_permission_callbacks()
+        .values()
+        .any(|entry| entry.tab_id == tab_id)
+}
+
+fn js_dialog_pending(tab_id: u64) -> bool {
+    lock_js_dialog_callbacks()
+        .values()
+        .any(|(owner, _)| *owner == tab_id)
+}
+
+/// Clear the child-HWND suspension once neither a JS dialog nor a
+/// permission prompt is pending for the tab.
+fn refresh_tab_suspension(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
+    if !js_dialog_pending(tab_id) && !permission_pending_for_tab(tab_id) {
+        lock_state(shared).dialog_suspended = false;
+    }
+}
+
+fn take_permissions_for_tab(tab_id: u64) -> Vec<(u64, PermissionEntry)> {
+    let mut callbacks = lock_permission_callbacks();
+    let ids: Vec<u64> = callbacks
+        .iter()
+        .filter(|(_, entry)| entry.tab_id == tab_id)
+        .map(|(id, _)| *id)
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| callbacks.remove(&id).map(|entry| (id, entry)))
+        .collect()
+}
+
+/// Register a permission prompt: store the callback, suspend the tab's
+/// child HWND (same mechanism as JS dialogs), hand the request to the
+/// shell. Returns false on shutdown, when another prompt is already
+/// pending for the tab, or when the shell event loop is gone (rolled
+/// back) — callers then deny via their fallback clone.
+fn begin_permission_prompt(
+    shared: &Arc<Mutex<SharedState>>,
+    waker: &UiWaker,
+    mut event: PermissionPromptEvent,
+    cef_prompt_id: Option<u64>,
+    callback: PermissionCallback,
+) -> bool {
+    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return false;
+    }
+    // Cross-registry exclusivity: a JS dialog and a permission prompt for
+    // the same tab must never be pending at once (both suspend the same
+    // child HWND; answering one must not unsuspend the other).
+    if js_dialog_pending(event.tab_id) {
+        return false;
+    }
+    event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut callbacks = lock_permission_callbacks();
+        if callbacks.values().any(|entry| entry.tab_id == event.tab_id) {
+            return false;
+        }
+        callbacks.insert(
+            event.request_id,
+            PermissionEntry {
+                tab_id: event.tab_id,
+                cef_prompt_id,
+                permissions: event.permissions,
+                callback,
+            },
+        );
+    }
+    lock_state(shared).dialog_suspended = true;
+    let request_id = event.request_id;
+    let tab_id = event.tab_id;
+    if !waker.permission_prompt(event) {
+        lock_permission_callbacks().remove(&request_id);
+        refresh_tab_suspension(tab_id, shared);
+        return false;
+    }
+    true
+}
+
+wrap_permission_handler! {
+    struct CefPermissionHandler {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            let origin = requesting_origin
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            if permission_probe_enabled() {
+                eprintln!(
+                    "PERMISSION_PROBE media tab={} origin={} mask={requested_permissions}",
+                    self.tab_id, origin,
+                );
+            }
+            let Some(callback_ref) = callback else {
+                // No callback to complete: defer to CEF default handling
+                // (Alloy denies) instead of claiming we handled it.
+                return 0;
+            };
+            let fallback = callback_ref.clone();
+            let begun = begin_permission_prompt(
+                &self.shared,
+                &self.waker,
+                PermissionPromptEvent {
+                    request_id: 0,
+                    tab_id: self.tab_id,
+                    origin: origin.clone(),
+                    permissions: requested_permissions,
+                    media: true,
+                },
+                None,
+                PermissionCallback::Media(callback_ref.clone()),
+            );
+            if !begun {
+                // Deny by default: already-pending prompt, shutdown, or a
+                // dead shell loop. Never fall through to CEF default
+                // handling (return 0) — Alloy would deny too, but silently.
+                fallback.cancel();
+            }
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            let origin = requesting_origin
+                .map(CefString::to_string).unwrap_or_default();
+            if permission_probe_enabled() {
+                eprintln!(
+                    "PERMISSION_PROBE prompt tab={} prompt_id={prompt_id} origin={} mask={requested_permissions}",
+                    self.tab_id, origin,
+                );
+            }
+            let Some(callback_ref) = callback else {
+                return 0;
+            };
+            let fallback = callback_ref.clone();
+            let begun = begin_permission_prompt(
+                &self.shared,
+                &self.waker,
+                PermissionPromptEvent {
+                    request_id: 0,
+                    tab_id: self.tab_id,
+                    origin: origin.clone(),
+                    permissions: requested_permissions,
+                    media: false,
+                },
+                Some(prompt_id),
+                PermissionCallback::Prompt(callback_ref.clone()),
+            );
+            if !begun {
+                fallback.cont(PermissionRequestResult::DENY);
+            }
+            1
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            result: PermissionRequestResult,
+        ) {
+            if permission_probe_enabled() {
+                eprintln!(
+                    "PERMISSION_PROBE dismiss tab={} prompt_id={prompt_id} result={result:?}",
+                    self.tab_id
+                );
+            }
+            // CEF dismissed it itself (navigation/closure): drop the
+            // stored callback without cont and dismiss the shell prompt.
+            let request_id = {
+                let mut callbacks = lock_permission_callbacks();
+                // prompt_id scope is undocumented; match this handler's
+                // own tab as well so a same-id prompt in another tab can
+                // never be removed by mistake.
+                let found = callbacks
+                    .iter()
+                    .find(|(_, entry)| {
+                        entry.cef_prompt_id == Some(prompt_id) && entry.tab_id == self.tab_id
+                    })
+                    .map(|(id, _)| *id);
+                if let Some(id) = found {
+                    callbacks.remove(&id);
+                }
+                found
+            };
+            if let Some(request_id) = request_id {
+                refresh_tab_suspension(self.tab_id, &self.shared);
+                self.waker.permission_cancelled(request_id);
+            }
         }
     }
 }
@@ -607,9 +864,15 @@ wrap_request_handler! {
             for (request_id, _) in take_js_dialogs_for_tab(self.tab_id) {
                 self.waker.js_dialog_cancelled(request_id);
             }
+            for (request_id, entry) in take_permissions_for_tab(self.tab_id) {
+                if let PermissionCallback::Media(callback) = entry.callback {
+                    callback.cancel();
+                }
+                self.waker.permission_cancelled(request_id);
+            }
+            refresh_tab_suspension(self.tab_id, &self.shared);
             {
                 let mut state = lock_state(&self.shared);
-                state.dialog_suspended = false;
                 if !state.closed && !evicted {
                     state.error = Some(format!("Page crashed ({detail})"));
                 }
@@ -621,10 +884,11 @@ wrap_request_handler! {
 
 /// Pending custom JS dialog callbacks: request_id -> (tab_id, callback).
 /// The callback is a refcounted CEF continuation (Clone + Send); it is
-/// executed exactly once — by the shell answer task, or cancelled with
-/// success=0 on dialog-state reset — and removed from the map first so a
-/// `cont` that synchronously re-enters a handler cannot deadlock on the
-/// registry lock.
+/// removed from the map before any `cont` runs (answer task or reset
+/// completion), so a continuation that synchronously re-enters a handler
+/// cannot deadlock on the registry lock. Entries CEF dismisses itself
+/// (dialog-closed/close paths) are dropped without cont — CEF has
+/// already resolved those.
 static JS_DIALOG_CALLBACKS: OnceLock<Mutex<HashMap<u64, (u64, JsdialogCallback)>>> =
     OnceLock::new();
 static NEXT_JS_DIALOG_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -655,6 +919,10 @@ fn begin_js_dialog(
     if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
         return false;
     }
+    // Cross-registry exclusivity (see begin_permission_prompt).
+    if permission_pending_for_tab(tab_id) {
+        return false;
+    }
     event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
     {
         // Single lock acquisition for check-then-insert. (CEF serializes
@@ -672,7 +940,7 @@ fn begin_js_dialog(
         // Event loop already gone: roll back so renderer JS is not left
         // blocked on a dialog nobody will ever present or answer.
         lock_js_dialog_callbacks().remove(&request_id);
-        lock_state(shared).dialog_suspended = false;
+        refresh_tab_suspension(tab_id, shared);
         return false;
     }
     true
@@ -828,7 +1096,7 @@ wrap_jsdialog_handler! {
             // confirm=false, prompt=null, unload stayed) instead of hanging
             // the renderer on a callback nobody will ever answer.
             let pending = take_js_dialogs_for_tab(self.tab_id);
-            lock_state(&self.shared).dialog_suspended = false;
+            refresh_tab_suspension(self.tab_id, &self.shared);
             for (request_id, callback) in pending {
                 callback.cont(0, None);
                 self.waker.js_dialog_cancelled(request_id);
@@ -844,7 +1112,7 @@ wrap_jsdialog_handler! {
             // drop it without cont and let the shell dismiss its prompt.
             let pending = take_js_dialogs_for_tab(self.tab_id);
             if !pending.is_empty() {
-                lock_state(&self.shared).dialog_suspended = false;
+                refresh_tab_suspension(self.tab_id, &self.shared);
                 for (request_id, _) in pending {
                     self.waker.js_dialog_cancelled(request_id);
                 }
@@ -949,11 +1217,35 @@ wrap_display_handler! {
 
 wrap_load_handler! {
     struct CefLoadHandler {
+        tab_id: u64,
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
     }
 
     impl LoadHandler {
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
+            if !is_main {
+                return;
+            }
+            // A main-frame navigation dismisses pending permission
+            // prompts. General prompts get CEF's own dismiss callback,
+            // but media prompts have none — without this cleanup their
+            // registry entry, shell prompt, and child suspension would
+            // orphan on the dead document.
+            for (request_id, entry) in take_permissions_for_tab(self.tab_id) {
+                if let PermissionCallback::Media(callback) = entry.callback {
+                    callback.cancel();
+                }
+                self.waker.permission_cancelled(request_id);
+            }
+            refresh_tab_suspension(self.tab_id, &self.shared);
+        }
         fn on_load_end(
             &self,
             _browser: Option<&mut Browser>,
@@ -1338,6 +1630,12 @@ wrap_life_span_handler! {
             for (request_id, _) in take_js_dialogs_for_tab(self.tab_id) {
                 self.waker.js_dialog_cancelled(request_id);
             }
+            for (request_id, entry) in take_permissions_for_tab(self.tab_id) {
+                if let PermissionCallback::Media(callback) = entry.callback {
+                    callback.cancel();
+                }
+                self.waker.permission_cancelled(request_id);
+            }
             let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
             if removed.is_some() {
                 OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel);
@@ -1498,12 +1796,64 @@ wrap_task! {
                 .is_some_and(|(owner_tab, _)| *owner_tab == self.tab_id);
             if owned {
                 if let Some(shared) = &self.shared {
-                    lock_state(shared).dialog_suspended = false;
+                    refresh_tab_suspension(self.tab_id, shared);
                 }
             }
             if let Some((_, callback)) = removed {
                 let input = self.user_input.as_deref().map(CefString::from);
                 callback.cont(self.success, input.as_ref());
+            }
+            if let Some(shared) = &self.shared {
+                apply_tab_window(self.tab_id, shared);
+            }
+            self.waker.engine_wake();
+        }
+    }
+}
+
+wrap_task! {
+    struct PermissionAnswerTask {
+        request_id: u64,
+        tab_id: u64,
+        shared: Option<Arc<Mutex<SharedState>>>,
+        allowed: bool,
+        requested_permissions: u32,
+        waker: UiWaker,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            // Remove first (lock dropped) so a cont that synchronously
+            // re-enters a handler cannot deadlock (same rule as JS dialogs).
+            let removed = lock_permission_callbacks().remove(&self.request_id);
+            let owned = removed
+                .as_ref()
+                .is_some_and(|entry| entry.tab_id == self.tab_id);
+            if owned {
+                if let Some(shared) = &self.shared {
+                    refresh_tab_suspension(self.tab_id, shared);
+                }
+            }
+            if let Some(entry) = removed {
+                match entry.callback {
+                    PermissionCallback::Media(callback) => {
+                        if self.allowed {
+                            // getUserMedia-path cont requires the full
+                            // requested mask (sys-doc contract) — use the
+                            // ENTRY's registered mask, not the caller's.
+                            callback.cont(entry.permissions);
+                        } else {
+                            callback.cancel();
+                        }
+                    }
+                    PermissionCallback::Prompt(callback) => {
+                        callback.cont(if self.allowed {
+                            PermissionRequestResult::ACCEPT
+                        } else {
+                            PermissionRequestResult::DENY
+                        });
+                    }
+                }
             }
             if let Some(shared) = &self.shared {
                 apply_tab_window(self.tab_id, shared);
@@ -2052,6 +2402,30 @@ impl CefEngine {
             // registration in place. Removing it here would drop a CEF
             // callback wrapper on the winit thread, and at shutdown the
             // renderer goes away with the process anyway.
+        }
+        self.window.request_redraw();
+    }
+
+    /// Answer a pending permission prompt from the shell. The CEF
+    /// continuation runs on CEF's UI thread via a posted task.
+    pub fn answer_permission_prompt(
+        &mut self,
+        request_id: u64,
+        tab_id: u64,
+        allowed: bool,
+        requested_permissions: u32,
+    ) {
+        let shared = self.tabs.get(&tab_id).map(|tab| Arc::clone(&tab.shared));
+        let mut task = PermissionAnswerTask::new(
+            request_id,
+            tab_id,
+            shared,
+            allowed,
+            requested_permissions,
+            self.waker.clone(),
+        );
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            // Engine closing: leave the registration (see answer_js_dialog).
         }
         self.window.request_redraw();
     }
