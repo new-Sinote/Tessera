@@ -41,10 +41,17 @@ const INITIAL_HEIGHT: f64 = 920.0;
 const MIN_WIDTH: f64 = 1040.0;
 const MIN_HEIGHT: f64 = 680.0;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum UserEvent {
     EngineWake,
     EngineShortcut(ShellShortcut),
+    OpenPopupTab {
+        tab_id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+    },
+    PageClosedTab(u64),
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -93,6 +100,13 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::EngineWake => runtime.on_engine_wake(),
             UserEvent::EngineShortcut(shortcut) => runtime.on_engine_shortcut(shortcut),
+            UserEvent::OpenPopupTab {
+                tab_id,
+                opener_tab_id,
+                url,
+                activate,
+            } => runtime.on_open_popup_tab(tab_id, opener_tab_id, url, activate),
+            UserEvent::PageClosedTab(tab_id) => runtime.on_page_closed_tab(tab_id),
         }
     }
 
@@ -200,6 +214,17 @@ impl Runtime {
     fn on_engine_shortcut(&mut self, shortcut: ShellShortcut) {
         self.app
             .handle_engine_shortcut(&self.egui.egui_ctx, shortcut);
+        self.window.request_redraw();
+    }
+
+    fn on_open_popup_tab(&mut self, tab_id: u64, opener_tab_id: u64, url: String, activate: bool) {
+        self.app
+            .handle_open_popup_tab(&self.egui.egui_ctx, tab_id, opener_tab_id, url, activate);
+        self.window.request_redraw();
+    }
+
+    fn on_page_closed_tab(&mut self, tab_id: u64) {
+        self.app.handle_page_closed_tab(&self.egui.egui_ctx, tab_id);
         self.window.request_redraw();
     }
 

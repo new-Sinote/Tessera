@@ -5,7 +5,19 @@
 
 pub mod settings;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use settings::Settings;
+
+/// Process-wide tab id source. CEF popup creation happens on CEF's UI
+/// thread inside `on_before_popup`, where no `Session` is reachable, so
+/// popup tab ids are allocated here and adopted by the session afterwards.
+/// Shell-created tabs draw from the same counter — ids can never collide.
+pub static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn allocate_tab_id() -> u64 {
+    NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub const NEWTAB_URL: &str = "tessera://newtab";
 pub const SETTINGS_URL: &str = "tessera://settings";
@@ -410,7 +422,6 @@ impl Space {
 pub struct Session {
     pub spaces: Vec<Space>,
     pub active_space: usize,
-    next_tab_id: u64,
     engine_name: &'static str,
 }
 
@@ -420,7 +431,6 @@ impl Session {
         let mut session = Self {
             spaces: Vec::new(),
             active_space: 0,
-            next_tab_id: 1,
             engine_name: "CEF",
         };
         session.push_seed_space(
@@ -457,8 +467,7 @@ impl Session {
     ) {
         let mut tabs = Vec::with_capacity(urls.len());
         for url in urls {
-            let id = self.next_tab_id;
-            self.next_tab_id = self.next_tab_id.saturating_add(1);
+            let id = allocate_tab_id();
             tabs.push(Tab::new(id, url.clone(), self.engine_name));
         }
         self.spaces.push(Space {
@@ -497,8 +506,7 @@ impl Session {
 
     /// Opens a fresh New Tab in the active Space and selects it.
     pub fn new_tab(&mut self) -> u64 {
-        let id = self.next_tab_id;
-        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let id = allocate_tab_id();
         let engine_name = self.engine_name;
         let space = self.active_space_mut();
         space
@@ -506,6 +514,36 @@ impl Session {
             .push(Tab::new(id, NEWTAB_URL.to_owned(), engine_name));
         space.active_tab = space.tabs.len().saturating_sub(1);
         id
+    }
+
+    /// Adopts a CEF-created popup browser as a tab in the opener tab's Space.
+    /// `id` was allocated engine-side (see `allocate_tab_id`); duplicate ids
+    /// are ignored. The popup tab is selected only when `activate` is set
+    /// (foreground dispositions); background popups stay unselected.
+    pub fn open_popup_tab(&mut self, id: u64, opener_tab_id: u64, url: String, activate: bool) {
+        if self
+            .spaces
+            .iter()
+            .any(|space| space.tabs.iter().any(|tab| tab.id == id))
+        {
+            return;
+        }
+        let space_index = self
+            .spaces
+            .iter()
+            .position(|space| space.tabs.iter().any(|tab| tab.id == opener_tab_id))
+            .unwrap_or_else(|| self.active_space.min(self.spaces.len().saturating_sub(1)));
+        let engine_name = self.engine_name;
+        let Some(space) = self.spaces.get_mut(space_index) else {
+            return;
+        };
+        if activate {
+            self.active_space = space_index;
+        }
+        space.tabs.push(Tab::new(id, url, engine_name));
+        if activate {
+            space.active_tab = space.tabs.len().saturating_sub(1);
+        }
     }
 
     /// Records which engine backend labels the internal `tessera://engine` page.
@@ -547,8 +585,7 @@ impl Session {
             return None;
         }
         if self.active_space().tabs.len() == 1 {
-            let id = self.next_tab_id;
-            self.next_tab_id = self.next_tab_id.saturating_add(1);
+            let id = allocate_tab_id();
             let engine_name = self.engine_name;
             let space = self.active_space_mut();
             let title = space.tabs[0].title.clone();
@@ -558,6 +595,38 @@ impl Session {
         }
         let space = self.active_space_mut();
         let title = space.tabs[index].title.clone();
+        space.tabs.remove(index);
+        if index < space.active_tab {
+            space.active_tab = space.active_tab.saturating_sub(1);
+        } else if index == space.active_tab {
+            space.active_tab = index.min(space.tabs.len().saturating_sub(1));
+        }
+        Some(title)
+    }
+
+    /// Closes a tab by id in any Space (page-initiated `window.close()`).
+    /// Closing a Space's only tab replaces it with a fresh New Tab, mirroring
+    /// `close_tab`. Returns the closed tab's title.
+    pub fn close_tab_by_id(&mut self, id: u64) -> Option<String> {
+        let space_index = self
+            .spaces
+            .iter()
+            .position(|space| space.tabs.iter().any(|tab| tab.id == id))?;
+        let (title, replacement) = {
+            let space = &self.spaces[space_index];
+            let index = space.tabs.iter().position(|tab| tab.id == id)?;
+            let title = space.tabs[index].title.clone();
+            let replacement = (space.tabs.len() == 1)
+                .then(|| Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), self.engine_name));
+            (title, replacement)
+        };
+        let space = &mut self.spaces[space_index];
+        if let Some(fresh) = replacement {
+            space.tabs[0] = fresh;
+            space.active_tab = 0;
+            return Some(title);
+        }
+        let index = space.tabs.iter().position(|tab| tab.id == id)?;
         space.tabs.remove(index);
         if index < space.active_tab {
             space.active_tab = space.active_tab.saturating_sub(1);
@@ -966,6 +1035,60 @@ mod tests {
         assert_eq!(session.active_space().active_tab, 0);
         session.cycle_tab(false);
         assert_eq!(session.active_space().active_tab, 3);
+    }
+
+    #[test]
+    fn popup_tab_adopts_into_opener_space() {
+        let mut session = Session::starter();
+        // Opener lives in Research (space 1, tab index 1 after starter).
+        let opener_id = session.spaces[1].tabs[0].id;
+        let popup_id = allocate_tab_id();
+        session.open_popup_tab(
+            popup_id,
+            opener_id,
+            "https://example.com/popup".to_owned(),
+            true,
+        );
+        assert_eq!(
+            session.active_space, 1,
+            "foreground popup activates its space"
+        );
+        let space = &session.spaces[1];
+        assert_eq!(space.tabs.len(), 3);
+        assert_eq!(space.tabs[space.active_tab].id, popup_id);
+        assert_eq!(
+            space.tabs[space.active_tab].url,
+            "https://example.com/popup"
+        );
+        // Duplicate adoption is ignored.
+        session.open_popup_tab(
+            popup_id,
+            opener_id,
+            "https://example.com/other".to_owned(),
+            true,
+        );
+        assert_eq!(session.spaces[1].tabs.len(), 3);
+        // Background popup does not steal activation.
+        let bg_id = allocate_tab_id();
+        session.switch_space(0);
+        session.open_popup_tab(bg_id, opener_id, "https://example.com/bg".to_owned(), false);
+        assert_eq!(session.active_space, 0);
+        assert_eq!(session.spaces[1].tabs.len(), 4);
+    }
+
+    #[test]
+    fn close_tab_by_id_closes_in_any_space() {
+        let mut session = Session::starter();
+        let research_first = session.spaces[1].tabs[0].id;
+        let closed = session.close_tab_by_id(research_first);
+        assert!(closed.is_some());
+        assert_eq!(session.spaces[1].tabs.len(), 1);
+        assert!(session.close_tab_by_id(u64::MAX).is_none());
+        // Closing a Space's only tab replaces it with a fresh New Tab.
+        let personal_only = session.spaces[2].tabs[0].id;
+        assert!(session.close_tab_by_id(personal_only).is_some());
+        assert_eq!(session.spaces[2].tabs.len(), 1);
+        assert_eq!(session.spaces[2].tabs[0].url, NEWTAB_URL);
     }
 
     #[test]

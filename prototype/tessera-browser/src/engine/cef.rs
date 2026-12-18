@@ -84,6 +84,70 @@ fn popup_probe_enabled() -> bool {
     *POPUP_PROBE.get_or_init(|| std::env::var_os("TESSERA_POPUP_PROBE").is_some())
 }
 
+/// Per-popup `SharedState` awaiting shell adoption (see `on_before_popup`).
+/// The popup browser is created by CEF immediately; the shell tab is
+/// adopted asynchronously via `UiWaker::open_popup_tab`, and reconcile
+/// takes the registered state so both sides share one `SharedState`.
+static POPUP_SHARED_STATES: OnceLock<Mutex<HashMap<u64, Arc<Mutex<SharedState>>>>> =
+    OnceLock::new();
+
+/// popup_id -> (popup_tab_id, opener_tab_id) for abort/close cleanup.
+static POPUP_PENDING: OnceLock<Mutex<HashMap<::std::os::raw::c_int, (u64, u64)>>> = OnceLock::new();
+
+fn popup_shared_states() -> &'static Mutex<HashMap<u64, Arc<Mutex<SharedState>>>> {
+    POPUP_SHARED_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn popup_pending() -> &'static Mutex<HashMap<::std::os::raw::c_int, (u64, u64)>> {
+    POPUP_PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_popup_shared_states(
+) -> std::sync::MutexGuard<'static, HashMap<u64, Arc<Mutex<SharedState>>>> {
+    match popup_shared_states().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_popup_pending() -> std::sync::MutexGuard<'static, HashMap<::std::os::raw::c_int, (u64, u64)>>
+{
+    match popup_pending().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Take a registered popup state for shell adoption (reconcile), also
+/// dropping its pending-popup bookkeeping.
+fn take_popup_shared(tab_id: u64) -> Option<Arc<Mutex<SharedState>>> {
+    lock_popup_pending().retain(|_, (popup_tab, _)| *popup_tab != tab_id);
+    lock_popup_shared_states().remove(&tab_id)
+}
+
+/// Drop pending/state registrations for a popup tab (abort/close paths).
+fn cleanup_popup_registration(tab_id: u64) {
+    lock_popup_pending().retain(|_, (popup_tab, _)| *popup_tab != tab_id);
+    lock_popup_shared_states().remove(&tab_id);
+}
+
+/// Drop registrations for popups whose opener just closed. Their creation
+/// either already failed (abort may still arrive later and must find
+/// nothing) or is about to be aborted; keeping the shared state would leak
+/// one Arc per occurrence.
+fn cleanup_popups_of_opener(opener_tab_id: u64) {
+    let popup_ids: Vec<u64> = lock_popup_pending()
+        .iter()
+        .filter(|(_, (_, opener))| *opener == opener_tab_id)
+        .map(|(_, (popup_tab, _))| *popup_tab)
+        .collect();
+    lock_popup_pending().retain(|_, (_, opener)| *opener != opener_tab_id);
+    let mut shared = lock_popup_shared_states();
+    for popup_id in popup_ids {
+        shared.remove(&popup_id);
+    }
+}
+
 thread_local! {
     // CEF wrapper objects are not safe to move between threads; the map is
     // only touched from CEF's UI thread (tasks and callbacks).
@@ -280,6 +344,8 @@ wrap_client! {
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
         initial_url: String,
+        parent_hwnd: isize,
+        popup: bool,
     }
 
     impl Client {
@@ -296,6 +362,8 @@ wrap_client! {
                 Arc::clone(&self.shared),
                 self.waker.clone(),
                 self.initial_url.clone(),
+                self.parent_hwnd,
+                self.popup,
             ))
         }
 
@@ -524,6 +592,8 @@ wrap_life_span_handler! {
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
         initial_url: String,
+        parent_hwnd: isize,
+        popup: bool,
     }
 
     impl LifeSpanHandler {
@@ -534,31 +604,105 @@ wrap_life_span_handler! {
             popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             target_frame_name: Option<&CefString>,
-            _target_disposition: WindowOpenDisposition,
+            target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
             popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
             _settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            let url = target_url.map(CefString::to_string).unwrap_or_default();
+            let name = target_frame_name
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            let disposition = target_disposition.get_raw();
             if popup_probe_enabled() {
+                let features = popup_features
+                    .map(|f| format!("x={} y={} w={} h={}", f.x, f.y, f.width, f.height))
+                    .unwrap_or_else(|| "none".to_owned());
                 eprintln!(
-                    "POPUP_PROBE before_popup tab={} popup_id={popup_id} url={} name={} gesture={user_gesture} features={} no_js_access={}",
+                    "POPUP_PROBE before_popup tab={} popup_id={popup_id} url={url} name={name} disposition={disposition} gesture={user_gesture} features={features} no_js_access={}",
                     self.tab_id,
-                    target_url.map(CefString::to_string).unwrap_or_default(),
-                    target_frame_name
-                        .map(CefString::to_string)
-                        .unwrap_or_default(),
-                    if popup_features.is_some() {
-                        "some"
-                    } else {
-                        "none"
-                    },
                     no_javascript_access.map(|v| *v).unwrap_or(-1),
                 );
             }
+            // Policy: unsolicited (non-gesture) popups are cancelled here;
+            // Chromium also blocks most of them before this callback (probe
+            // case 5), so this is a second line of defense. Only true
+            // new-window dispositions are allowed (allowlist): 3
+            // NEW_FOREGROUND_TAB, 4 NEW_BACKGROUND_TAB, 5 NEW_POPUP,
+            // 6 NEW_WINDOW. Everything else — current/singleton/switch-to
+            // tab (1/2/10), save-to-disk (7), unknown (0), off-the-record
+            // (8), ignore-action (9), picture-in-picture (11), split view
+            // (12) — is cancelled rather than turned into a popup browser;
+            // the denylist version leaked OTR/error requests into normal
+            // profile tabs. Popups racing app shutdown are cancelled too:
+            // the shell event loop and parent HWND are going away.
+            if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire)
+                || user_gesture == 0
+                || !(3..=6).contains(&disposition)
+            {
+                return 1;
+            }
+            // Without a client slot we cannot give the popup its own client,
+            // and falling back to the opener's client is exactly the state-
+            // sharing corruption the probe documented (MISTAKES 40). Cancel
+            // instead of allowing that.
+            if client.is_none() || window_info.is_none() {
+                return 1;
+            }
+            let popup_tab_id = crate::core::allocate_tab_id();
+            let popup_url = if url.is_empty() {
+                "about:blank".to_owned()
+            } else {
+                url
+            };
+            let opener_bounds = lock_state(&self.shared).bounds;
+            let popup_state = SharedState {
+                expected_url: Some(popup_url.clone()),
+                last_session_url: Some(popup_url.clone()),
+                // CEF is creating this browser now; reconcile must not queue
+                // a second creation for the adopted tab.
+                create_posted: true,
+                bounds: opener_bounds,
+                ..SharedState::default()
+            };
+            let popup_shared = Arc::new(Mutex::new(popup_state));
+            lock_popup_shared_states().insert(popup_tab_id, Arc::clone(&popup_shared));
+            lock_popup_pending().insert(popup_id, (popup_tab_id, self.tab_id));
+            // CEF creates the popup browser (preserving window.opener and
+            // postMessage) using this dedicated client with its own state —
+            // never cancel-and-reopen via our own create_browser.
+            if let Some(client_slot) = client {
+                *client_slot = Some(CefClient::new(
+                    popup_tab_id,
+                    popup_shared,
+                    self.waker.clone(),
+                    popup_url.clone(),
+                    self.parent_hwnd,
+                    true,
+                ));
+            }
+            if let Some(info) = window_info {
+                let (x, y, w, h) = opener_bounds.unwrap_or((0, 0, 800, 600));
+                let rect = Rect {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                };
+                let parent = cef::sys::HWND(self.parent_hwnd as *mut cef::sys::HWND__);
+                let taken = std::mem::take(info);
+                let mut child = taken.set_as_child(parent, &rect);
+                child.runtime_style = RuntimeStyle::ALLOY;
+                child.style &= !windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
+                *info = child;
+            }
+            let activate = disposition != 4; // not NEW_BACKGROUND_TAB
+            self.waker
+                .open_popup_tab(popup_tab_id, self.tab_id, popup_url, activate);
             0
         }
 
@@ -573,9 +717,16 @@ wrap_life_span_handler! {
                     self.tab_id
                 );
             }
+            if let Some((popup_tab_id, _)) = lock_popup_pending().remove(&popup_id) {
+                lock_popup_shared_states().remove(&popup_tab_id);
+            }
         }
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
+            // Pending-popup bookkeeping is fulfilled as soon as CEF calls us
+            // for this browser (SYS cleanup points: aborted / after-created /
+            // opener before-close) — do it before any early return below.
+            lock_popup_pending().retain(|_, (popup_tab, _)| *popup_tab != self.tab_id);
             let Some(browser) = browser else {
                 return;
             };
@@ -662,6 +813,20 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            let closed_by_shell = lock_state(&self.shared).closed;
+            // A popup page that closed itself must stay closed: keep its
+            // registered shared state as a tombstone (closed=true below) so
+            // a reconcile that runs before the PageClosedTab shell event is
+            // processed adopts the dead state instead of creating a fresh
+            // browser and resurrecting the popup URL. Normal tabs keep the
+            // old behavior (reconcile may recreate a browser CEF closed).
+            let self_closed_popup = self.popup && !closed_by_shell;
+            if self_closed_popup {
+                lock_popup_pending().retain(|_, (popup_tab, _)| *popup_tab != self.tab_id);
+            } else {
+                cleanup_popup_registration(self.tab_id);
+            }
+            cleanup_popups_of_opener(self.tab_id);
             let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
             if removed.is_some() {
                 OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel);
@@ -674,9 +839,21 @@ wrap_life_span_handler! {
                 state.want_focus = false;
                 state.page_focus = false;
                 state.programmatic_focus = false;
-                state.create_posted = false;
+                if self_closed_popup {
+                    state.closed = true;
+                    state.create_posted = true;
+                } else {
+                    state.create_posted = false;
+                }
             }
             drop(removed);
+            if !closed_by_shell {
+                // The page closed itself (popup window.close()): tell the
+                // shell to close this tab, or reconcile would recreate its
+                // browser and resurrect the page. Shell-initiated closes set
+                // `closed=true` first (drop_tab/shutdown), so they skip this.
+                self.waker.page_closed_tab(self.tab_id);
+            }
             self.waker.engine_wake();
         }
     }
@@ -815,7 +992,14 @@ fn create_browser(
     // Keep the child hidden until `apply_tab_window` has its real bounds.
     window_info.style &= !windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
 
-    let mut client = CefClient::new(tab_id, Arc::clone(shared), waker.clone(), url.to_owned());
+    let mut client = CefClient::new(
+        tab_id,
+        Arc::clone(shared),
+        waker.clone(),
+        url.to_owned(),
+        parent_hwnd,
+        false,
+    );
     let url_string = CefString::from(url);
     let browser_settings = BrowserSettings::default();
     let result = browser_host_create_browser(
@@ -1089,6 +1273,46 @@ impl CefEngine {
             changed = true;
         }
 
+        // Adopt CEF-created popup browsers for every valid tab, not just the
+        // active one: reconcile's create path below only runs for the active
+        // tab, so a background popup never adopted here would be orphaned
+        // (browser + HWND alive) if its tab were closed before activation —
+        // the removed-loop above only sees engine tabs. With an engine entry
+        // from the start, closing the session tab drops it normally.
+        for id in valid_tabs {
+            if !self.tabs.contains_key(id) {
+                if let Some(shared) = take_popup_shared(*id) {
+                    self.tabs.insert(*id, CefTab { shared });
+                    changed = true;
+                }
+            }
+        }
+        // Sweep tombstoned self-closed popup registrations whose tab is
+        // already gone from the session.
+        // shortcut: a frame racing the adoption event could sweep a
+        // tombstone a moment early; the page load that triggers self-close
+        // takes longer than the immediate waker wakeup in practice.
+        let candidates: Vec<(u64, Arc<Mutex<SharedState>>)> = {
+            let states = lock_popup_shared_states();
+            states
+                .iter()
+                .filter(|(id, _)| !valid_tabs.contains(id))
+                .map(|(id, shared)| (*id, Arc::clone(shared)))
+                .collect()
+        };
+        let tombstoned: Vec<u64> = candidates
+            .into_iter()
+            .filter(|(_, shared)| lock_state(shared).closed)
+            .map(|(id, _)| id)
+            .collect();
+        if !tombstoned.is_empty() {
+            let mut states = lock_popup_shared_states();
+            for id in tombstoned {
+                states.remove(&id);
+            }
+            changed = true;
+        }
+
         if self.active_tab != active_id {
             let mut focus = self.focus;
             focus.on_tab_switch();
@@ -1107,14 +1331,19 @@ impl CefEngine {
                 let needs_create = !self.tabs.contains_key(&tab_id);
                 if needs_create {
                     if let Ok(parsed) = Url::parse(url) {
-                        let tab = CefTab {
-                            shared: Arc::new(Mutex::new(SharedState::default())),
-                        };
-                        {
-                            let mut state = lock_state(&tab.shared);
-                            state.expected_url = Some(parsed.to_string());
-                            state.last_session_url = Some(parsed.to_string());
-                        }
+                        // Adopt a CEF-created popup browser's state when this
+                        // tab came from `on_before_popup` (its browser already
+                        // exists; `create_posted` is preset so the create path
+                        // below stays out of the way). Fresh tabs get a new
+                        // state seeded with the session URL as expected.
+                        let shared = take_popup_shared(tab_id).unwrap_or_else(|| {
+                            Arc::new(Mutex::new(SharedState {
+                                expected_url: Some(parsed.to_string()),
+                                last_session_url: Some(parsed.to_string()),
+                                ..SharedState::default()
+                            }))
+                        });
+                        let tab = CefTab { shared };
                         self.tabs.insert(tab_id, tab);
                         changed = true;
                     }

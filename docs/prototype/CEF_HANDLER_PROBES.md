@@ -97,3 +97,73 @@ popup close, named reuse landing in the popup tab, delayed-6s still blocked.
 Probe instrumentation stays in `cef.rs` behind `TESSERA_POPUP_PROBE`
 (silent by default) for the re-run; remove or keep gated at implementation
 review.
+
+## Managed popup implementation (M1 Task 2, live-verified 2026-12-18)
+
+Implemented in `CefLifeSpanHandler::on_before_popup`: CEF creates the
+popup browser with a dedicated per-popup `CefClient`/`SharedState` and a
+windowed ALLOY child `WindowInfo` parented to the winit window; the
+incoming CEF-populated `window_info` is mutated in place via
+`set_as_child` (not replaced with a default), `WS_VISIBLE` is stripped
+until `apply_tab_window` applies bounds, and `no_javascript_access` /
+`settings` are left untouched. Popup tab ids come from the process-wide
+`core::allocate_tab_id` counter (shell tabs draw from the same counter,
+so collisions are impossible by construction). The shell adopts the tab
+via `UiWaker::OpenPopupTab` into the opener tab's Space; reconcile takes
+the registered `SharedState` (`take_popup_shared`) so the engine tab and
+the CEF-created browser share one state and no second browser is created
+(`create_posted` is preset in the popup state).
+
+Policy: `user_gesture == 0` → cancel (return 1) — a second line of
+defense, since Chromium already blocks most non-gesture opens before the
+callback (case 5). Dispositions are an **allowlist** (independent review
+finding: a denylist leaked UNKNOWN/OTR/IGNORE_ACTION/PiP/split-view into
+normal profile tabs): only 3 NEW_FOREGROUND_TAB, 4 NEW_BACKGROUND_TAB,
+5 NEW_POPUP and 6 NEW_WINDOW are allowed; everything else is cancelled.
+NEW_BACKGROUND_TAB (4) adopts unselected; the other allowed
+dispositions activate. Empty target URL becomes `about:blank`.
+`popup_features` sizing is still ignored (tab fills the content rect),
+as planned. Popups arriving while the engine is shutting down are
+cancelled. If CEF passes no client/window-info slot, the popup is
+cancelled rather than falling back to the opener's client (the
+corruption path above).
+
+Review fixes applied before commit: reconcile adopts an engine entry
+for **every** valid popup tab (not just the active one), so a background
+popup closed before ever being activated goes through the normal
+`drop_tab` close path instead of orphaning its browser/HWND; a
+self-closed popup's shared state is kept as a closed tombstone so a
+racing reconcile cannot resurrect it; opener-close cleanup also removes
+its pending popups' shared states. Synthetic Ctrl+click and
+middle-click on a `target="_blank"` link did **not** produce a
+`NEW_BACKGROUND_TAB` callback in this embedded build — both navigated
+the current tab with no `on_before_popup` at all — so disposition 4
+could not be exercised live; its code path is the same adoption loop
+verified via foreground popups (M3 should re-check if a real
+background-tab gesture ever appears).
+
+Lifecycle additions forced by the probe: a page-initiated
+`window.close()` now notifies the shell (`UserEvent::PageClosedTab` →
+`Session::close_tab_by_id`) when the shell did not initiate the close
+(`closed` flag unset), so reconcile cannot resurrect a self-closed popup
+tab. Pending-popup registrations are cleaned on abort, on
+`on_after_created`, and on `on_before_close`.
+
+Re-run of the exact probe suite against the managed build (debug,
+isolated profile):
+
+| Case | Result |
+|---|---|
+| 1. `window.open(url,'_blank')` | `disposition=3 gesture=1`; new tab id 7, `after_created … inserted_new=true`, **no new OS window**, opener intact; `postMessage` works popup→opener (`ping-from-popup` in opener title) |
+| 2. `<a target="_blank">` | Same managed-tab outcome (no top-level window) |
+| 3. Named window ×2 | First click creates the managed popup tab; second click fires **no** `on_before_popup` and creates no tab — Chromium reuses the existing popup browser |
+| 5. Delayed 6000ms | Click registers in the page, no callback, no tab — still blocked by Chromium before the handler, with our gesture gate behind it |
+| Popup `window.close()` (CLOSE-SELF) | Popup tab closes itself via `PageClosedTab`, does not resurrect; opener page/title intact |
+| Opener closed while popup open | Popup tab remains and stays functional (PING-OPENER reports "no opener"); popup tab then closes cleanly |
+| App shutdown with tabs open | Debug instance exited cleanly, no leftover processes |
+
+Known remaining gaps (accepted for M1): `popup_features` dimensions are
+ignored; CURRENT_TAB/SINGLETON/SWITCH_TO_TAB/SAVE_TO_DISK dispositions
+are cancelled (no current-tab navigation fallback — ordinary same-tab
+link clicks do not route through this callback); named-window reuse
+relies on Chromium's internal handling (verified above).

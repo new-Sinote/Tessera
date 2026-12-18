@@ -297,6 +297,34 @@ impl TesseraApp {
         let _ = ctx;
     }
 
+    /// Adopt a CEF-created popup browser as a tab in the opener tab's Space.
+    /// Called on the winit thread from the engine's popup wake event.
+    pub(crate) fn handle_open_popup_tab(
+        &mut self,
+        ctx: &Context,
+        tab_id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+    ) {
+        self.session
+            .open_popup_tab(tab_id, opener_tab_id, url, activate);
+        self.refresh_omnibox_from_tab();
+        if activate {
+            self.focus_omnibox = false;
+        }
+        ctx.request_repaint();
+    }
+
+    /// Close a tab whose page closed itself (`window.close()` on a popup).
+    /// Called on the winit thread from the engine's page-closed wake event.
+    pub(crate) fn handle_page_closed_tab(&mut self, ctx: &Context, tab_id: u64) {
+        if self.session.close_tab_by_id(tab_id).is_some() {
+            self.refresh_omnibox_from_tab();
+        }
+        ctx.request_repaint();
+    }
+
     pub(super) fn close_active_tab(&mut self, ctx: &Context) {
         let index = self.session.active_space().active_tab;
         self.close_tab_at(ctx, index);

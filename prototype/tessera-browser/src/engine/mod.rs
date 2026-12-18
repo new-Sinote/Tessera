@@ -129,6 +129,24 @@ impl UiWaker {
     pub fn shortcut(&self, shortcut: ShellShortcut) {
         self.send(UserEvent::EngineShortcut(shortcut));
     }
+
+    /// Tell the shell to adopt a CEF-created popup browser as a new tab.
+    /// Called from CEF's UI thread inside `on_before_popup`.
+    pub fn open_popup_tab(&self, tab_id: u64, opener_tab_id: u64, url: String, activate: bool) {
+        self.send(UserEvent::OpenPopupTab {
+            tab_id,
+            opener_tab_id,
+            url,
+            activate,
+        });
+    }
+
+    /// Tell the shell a page closed its own tab (popup `window.close()`).
+    /// Called from CEF's UI thread inside `on_before_close` when the shell
+    /// did not initiate the close.
+    pub fn page_closed_tab(&self, tab_id: u64) {
+        self.send(UserEvent::PageClosedTab(tab_id));
+    }
 }
 
 /// Shell-level keyboard shortcuts forwarded by the native engine while the
