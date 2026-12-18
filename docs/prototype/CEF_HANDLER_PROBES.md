@@ -470,3 +470,10 @@ aborts downloads on browser destruction (server saw the connection
 abort, no terminal callback ever fires), so `on_before_close` also
 deletes still-reserved files for the closing tab — re-verified live
 (slow download + Ctrl+W leaves no reserved file behind).
+
+Independent-review fixes applied before commit: the gate is a pure
+predicate (`open_urlfrom_tab_action`, unit-tested matrix) where a
+refused new-tab intent cancels (1) instead of proceeding in the source
+tab; the waker send result is checked with registration rollback;
+download registry keys are (tab, id) and deletions verify the file's
+creation-time identity so a user-replaced file is never unlinked.
