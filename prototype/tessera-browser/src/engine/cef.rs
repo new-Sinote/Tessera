@@ -71,6 +71,9 @@ static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
 /// Total `do_close` calls received; shutdown waits for one per closing tab
 /// before destroying the parent window (see `CefEngine::shutdown`).
 static DO_CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Set once app shutdown begins. Mid-run tab closes destroy their CEF child
+/// HWND in `do_close`; during shutdown the parent-destruction path owns it.
+static ENGINE_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     // CEF wrapper objects are not safe to move between threads; the map is
@@ -558,17 +561,38 @@ wrap_life_span_handler! {
             self.waker.engine_wake();
         }
 
-        fn do_close(&self, _browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+        fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
             // Returning 1 tells CEF the app completes browser teardown itself.
             // The default 0 would make CEF send WM_CLOSE to the top-level
             // winit parent and wait for it to be destroyed, which never
             // happens while the main thread is blocked in shutdown, so
-            // on_before_close would never fire. The shell destroys the
-            // top-level parent window during shutdown (see `shutdown`), which
+            // on_before_close would never fire. During app shutdown the shell
+            // destroys the top-level parent window (see `shutdown`), which
             // destroys the CEF child windows and drives on_before_close.
-            // Mid-run tab closes rely on the same path at exit: their CEF
-            // browser stays alive (hidden) until then.
+            // For a mid-run tab close the parent stays alive, so the app's
+            // share of the contract is destroying this browser's child HWND
+            // here; without it the orphaned HWND stays painted over the
+            // shell forever. The winit main thread keeps pumping messages
+            // mid-run, so cross-thread destroy notifications to the parent
+            // are serviced (unlike in shutdown, where it is blocked).
             DO_CLOSE_COUNT.fetch_add(1, Ordering::AcqRel);
+            if !ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+                if let Some(browser) = browser {
+                    if let Some(host) = browser.host() {
+                        let hwnd = host.window_handle().0 as isize;
+                        if hwnd != 0 {
+                            // SAFETY: `hwnd` is the live windowed browser
+                            // child HWND reported by CEF for this browser;
+                            // do_close runs on the CEF UI thread that owns
+                            // it, and CEF expects the app to tear the browser
+                            // window down when do_close returns true.
+                            unsafe {
+                                let _ = DestroyWindow(hwnd as *mut core::ffi::c_void);
+                            }
+                        }
+                    }
+                }
+            }
             1
         }
 
@@ -674,6 +698,22 @@ wrap_task! {
                 return;
             };
             if let Some(host) = browser.host() {
+                if !ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+                    let hwnd = host.window_handle().0 as isize;
+                    if hwnd != 0 {
+                        // Hide first: `do_close` returning 1 makes the app
+                        // responsible for teardown, and until it completes the
+                        // child HWND would otherwise stay painted over the shell
+                        // (the tab is already gone from the shell's tab strip).
+                        // SAFETY: `hwnd` is the live CEF child HWND for this
+                        // browser; this task runs on CEF's UI thread, which owns
+                        // the window, and SW_HIDE only hides it.
+                        unsafe {
+                            let _ = ShowWindow(hwnd as *mut core::ffi::c_void, SW_HIDE);
+                        }
+                        host.was_hidden(1);
+                    }
+                }
                 host.close_browser(1);
             }
         }
@@ -915,6 +955,7 @@ impl CefEngine {
             return;
         }
         self.shutting_down = true;
+        ENGINE_SHUTTING_DOWN.store(true, Ordering::Release);
         self.active_tab = None;
         let tabs = std::mem::take(&mut self.tabs);
         let do_close_base = DO_CLOSE_COUNT.load(Ordering::Acquire);

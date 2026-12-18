@@ -45,12 +45,18 @@ user direction.
 - A CEF browser is kept alive (hidden) when switching a tab to an internal
   `tessera://` page; previously dropping/closing it is what appeared to hang
   the harness at Shot 07.
+- Page-initiated navigations (link clicks) are pulled into the session by
+  sync; reconcile only navigates back when the *session* URL itself changed
+  (`last_session_url` tracking + `should_navigate_to_session`). Before this,
+  every link click bounced back to the original page within ~0.5s.
 - Clean shutdown sequence `[verified]`: `do_close` returns 1 (app owns
   teardown); shutdown waits for `do_close` to fire for every closing tab,
   then destroys the top-level winit parent window (`DestroyWindow`), which
   destroys the CEF child windows and drives `on_before_close`; only then is
-  `cef::shutdown()` called from the main thread. Mid-run tab closes leave
-  their CEF browser alive (hidden) until this exit path runs.
+  `cef::shutdown()` called from the main thread. Mid-run tab closes hide the
+  child HWND in `CloseTabTask` and destroy it in `do_close` (gated off during
+  app shutdown, where parent destruction owns teardown); a closed tab's page
+  no longer stays painted over the shell.
 
 ## Known prototype limits
 
