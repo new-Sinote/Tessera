@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>popup-echo</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #10202a;
+    color: #f4f7fa;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { position: absolute; left: 40px; top: 8px; margin: 0; font-size: 32px; }
+  button {
+    display: block;
+    position: absolute; left: 40px; width: 320px; height: 64px;
+    background: #20ccb1; color: #07151a; border: 0; border-radius: 6px;
+    font-size: 22px; font-weight: 700; text-align: center;
+    cursor: pointer; font-family: inherit;
+  }
+  #status {
+    position: absolute; left: 40px; top: 310px; width: 640px; min-height: 40px;
+    background: #0a1620; color: #f4f7fa; border: 1px solid #2a4a5a; border-radius: 6px;
+    font-family: monospace; font-size: 18px; padding: 12px;
+  }
+</style>
+</head>
+<body>
+  <h1>Popup Echo Page</h1>
+  <button id="btn-ping" style="top: 70px;" onclick="pingOpener();">PING-OPENER</button>
+  <button id="btn-close" style="top: 160px;" onclick="window.close();">CLOSE-SELF</button>
+  <div id="status"></div>
+  <script>
+    var statusEl = document.getElementById('status');
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+    function hasOpener() {
+      return !!(window.opener && !window.opener.closed);
+    }
+    function pingOpener() {
+      if (hasOpener()) {
+        window.opener.postMessage('POPUP_ECHO:ping-from-popup', '*');
+        setStatus('sent ping-from-popup');
+      } else {
+        setStatus('no opener');
+      }
+    }
+    window.addEventListener('load', function() {
+      if (hasOpener()) {
+        window.opener.postMessage('POPUP_ECHO:popup-loaded', '*');
+        setStatus('sent popup-loaded');
+      } else {
+        setStatus('no opener');
+      }
+    });
+  </script>
+</body>
+</html>

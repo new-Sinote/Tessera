@@ -75,6 +75,15 @@ static DO_CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// HWND in `do_close`; during shutdown the parent-destruction path owns it.
 static ENGINE_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
+/// Temporary popup-probe logging switch (`TESSERA_POPUP_PROBE=1`). Logs
+/// `on_before_popup` parameters and popup `on_after_created` outcomes to
+/// stderr; behavior is unchanged (always returns 0 = CEF default).
+static POPUP_PROBE: OnceLock<bool> = OnceLock::new();
+
+fn popup_probe_enabled() -> bool {
+    *POPUP_PROBE.get_or_init(|| std::env::var_os("TESSERA_POPUP_PROBE").is_some())
+}
+
 thread_local! {
     // CEF wrapper objects are not safe to move between threads; the map is
     // only touched from CEF's UI thread (tasks and callbacks).
@@ -518,6 +527,54 @@ wrap_life_span_handler! {
     }
 
     impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+            popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if popup_probe_enabled() {
+                eprintln!(
+                    "POPUP_PROBE before_popup tab={} popup_id={popup_id} url={} name={} gesture={user_gesture} features={} no_js_access={}",
+                    self.tab_id,
+                    target_url.map(CefString::to_string).unwrap_or_default(),
+                    target_frame_name
+                        .map(CefString::to_string)
+                        .unwrap_or_default(),
+                    if popup_features.is_some() {
+                        "some"
+                    } else {
+                        "none"
+                    },
+                    no_javascript_access.map(|v| *v).unwrap_or(-1),
+                );
+            }
+            0
+        }
+
+        fn on_before_popup_aborted(
+            &self,
+            _browser: Option<&mut Browser>,
+            popup_id: ::std::os::raw::c_int,
+        ) {
+            if popup_probe_enabled() {
+                eprintln!(
+                    "POPUP_PROBE aborted tab={} popup_id={popup_id}",
+                    self.tab_id
+                );
+            }
+        }
+
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             let Some(browser) = browser else {
                 return;
@@ -542,6 +599,14 @@ wrap_life_span_handler! {
             });
             if inserted {
                 OPEN_BROWSERS.fetch_add(1, Ordering::AcqRel);
+            }
+            if popup_probe_enabled() {
+                eprintln!(
+                    "POPUP_PROBE after_created tab={} identifier={} is_popup={} inserted_new={inserted}",
+                    self.tab_id,
+                    browser.identifier(),
+                    browser.is_popup()
+                );
             }
             let pending_navigation = {
                 let mut state = lock_state(&self.shared);

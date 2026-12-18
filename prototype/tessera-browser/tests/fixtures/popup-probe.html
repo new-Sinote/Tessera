@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>popup-probe</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #10202a;
+    color: #f4f7fa;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { position: absolute; left: 40px; top: 8px; margin: 0; font-size: 32px; }
+  button, a.btn {
+    display: block;
+    position: absolute; left: 40px; width: 320px; height: 64px;
+    background: #20ccb1; color: #07151a; border: 0; border-radius: 6px;
+    font-size: 22px; font-weight: 700; text-align: center;
+    text-decoration: none; line-height: 64px; cursor: pointer;
+    font-family: inherit;
+    box-sizing: border-box;
+  }
+  #log {
+    position: absolute; left: 40px; top: 430px; width: 640px; min-height: 120px;
+    background: #0a1620; color: #f4f7fa; border: 1px solid #2a4a5a; border-radius: 6px;
+    font-family: monospace; font-size: 16px; padding: 12px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <h1>Popup Probe</h1>
+  <button id="btn-open-blank" style="top: 70px;" onclick="logClick('OPEN-BLANK'); window.open('/popup-echo.html', '_blank');">OPEN-BLANK</button>
+  <a id="link-blank" class="btn" style="top: 160px;" href="/popup-echo.html" target="_blank" onclick="logClick('LINK-BLANK');">LINK-BLANK</a>
+  <button id="btn-open-named" style="top: 250px;" onclick="logClick('OPEN-NAMED'); window.open('/popup-echo.html', 'probe-win');">OPEN-NAMED</button>
+  <button id="btn-open-delayed" style="top: 340px;" onclick="logClick('OPEN-DELAYED'); setTimeout(function() { window.open('/popup-echo.html', '_blank'); }, 6000);">OPEN-DELAYED</button>
+  <div id="log"></div>
+  <script>
+    var logEl = document.getElementById('log');
+    function appendLog(line) {
+      logEl.textContent += line + '\n';
+    }
+    function logClick(name) {
+      appendLog('clicked ' + name + ' at ' + new Date().toISOString());
+    }
+    window.addEventListener('message', function(event) {
+      if (typeof event.data === 'string' && event.data.indexOf('POPUP_ECHO:') === 0) {
+        document.title = event.data;
+        appendLog(event.data);
+      }
+    });
+    window.addEventListener('load', function() {
+      appendLog('ready');
+    });
+  </script>
+</body>
+</html>
