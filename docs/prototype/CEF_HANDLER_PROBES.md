@@ -496,6 +496,44 @@ captions now say it per-row. Live-verified: page load, tab switch to
 Settings and back, and tab close all hide/show/reveal cleanly with no
 orphaned child HWND; clean exit.
 
+## Post-M1 hardening Task 2: browser-creation retry reliability (2026-12-19)
+
+Audit-first design (repository-researcher traced every write to
+`SharedState.error`/`create_posted`): a synchronous create failure set
+`error` but left `create_posted=true`, and both the `create_browser`
+early-return and the reconcile gate keyed off the shared load-`error`
+slot — so no user action (reload, new URL, tab switch) could ever retry
+creation; the tab wedged on "Starting CEF..." forever.
+
+Fix: a dedicated `create_error` field, separate from load `error`.
+`create_browser` no longer early-returns on load errors; synchronous
+failure and missing-browser/host successes-nowhere paths set
+`create_error` and reset `create_posted=false`; the reconcile gate is
+the pure predicate `should_create_browser(create_posted, created,
+has_create_error)` (unit-tested matrix incl. retry-after-clear).
+`create_error` clears only on explicit user actions — navigate branch,
+reload — and on successful `on_after_created` (which now also clears
+stale load `error`) and `on_before_close`, giving at most one retry per
+user action with no per-frame loop. `on_load_error` gained the same
+`!closed && tab_url_matches` guard as `set_tab_error`. Paint shows
+"Could not create page: …" for create errors ahead of load errors.
+
+Live-verified: normal creation/load unchanged; load-error page
+(ERR_UNSAFE_PORT) renders; recovery navigation and reload paths behave
+identically to the pre-fix release binary (discriminating test: the
+shipped `bin/` exe shows the same post-error-page navigation
+non-recovery — a pre-existing Chromium-frame behavior unrelated to
+this change, recorded here so it is not mistaken for a regression).
+A synchronous CEF create failure itself could not be forced live;
+retry eligibility is covered by the predicate tests and the
+reset-on-failure code paths. Review fix: the host-`None`
+`on_after_created` path registers the (hostless) browser as created
+instead of flipping it retry-eligible — flipping would let reconcile
+build a second browser beside the orphan, whose later
+`on_before_close` would evict the live entry and corrupt the shutdown
+count. The synchronous-failure stamp is also guarded by `!created`,
+and `on_load_error` treats an empty failed URL like an absent one.
+
 ## M1 Task 10: Sandbox spike — feature+flag flip is NOT sufficient (2026-12-19)
 
 Spike per `docs/research/CEF_INTEGRATION.md` §8.1: enabled cef's

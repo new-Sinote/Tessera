@@ -183,6 +183,10 @@ struct SharedState {
     last_seen_url: Option<String>,
     title: Option<String>,
     error: Option<String>,
+    /// Browser-creation failure, kept separate from load `error` so a
+    /// transient create failure cannot wedge the tab (the reconcile
+    /// create gate keys off this field, never the load error).
+    create_error: Option<String>,
     hwnd: Option<isize>,
     created: bool,
     create_posted: bool,
@@ -217,6 +221,7 @@ impl Default for SharedState {
             last_seen_url: None,
             title: None,
             error: None,
+            create_error: None,
             hwnd: None,
             created: false,
             create_posted: false,
@@ -235,6 +240,22 @@ impl Default for SharedState {
             last_session_url: None,
         }
     }
+}
+
+/// Should reconcile post a browser-creation task for this tab?
+///
+/// Pure predicate over the creation state machine: creation may be
+/// queued only when no attempt is in flight (`create_posted`), no
+/// browser exists yet (`created`), and the last attempt did not fail
+/// (`has_create_error`). A failed attempt clears `create_posted` and
+/// sets `create_error`; only explicit user actions (reload, session
+/// URL change) — or browser teardown via `on_before_close` — clear
+/// `create_error`, yielding at most one retry per user action with no
+/// per-frame retry loop possible. (A create task CEF accepts but never
+/// calls back for leaves `create_posted` set; that pre-existing wedge
+/// is indistinguishable from an in-flight attempt and is not retried.)
+fn should_create_browser(create_posted: bool, created: bool, has_create_error: bool) -> bool {
+    !create_posted && !created && !has_create_error
 }
 
 /// Should reconcile post a navigation to the session URL?
@@ -2026,7 +2047,7 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             error_code: Errorcode,
             error_text: Option<&CefString>,
-            _failed_url: Option<&CefString>,
+            failed_url: Option<&CefString>,
         ) {
             if frame.is_some_and(|frame| frame.is_main() == 0) {
                 return;
@@ -2039,8 +2060,17 @@ wrap_load_handler! {
                 .map(CefString::to_string)
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or_else(|| format!("Load failed ({})", code as i32));
+            let failed_url_text = failed_url.map(CefString::to_string);
             let mut state = lock_state(&self.shared);
-            if state.error.as_deref() != Some(message.as_str()) {
+            // Same guard as set_tab_error: never stamp a load error onto a
+            // shell-closed tab or a different navigation's page.
+            let applies = !state.closed
+                && failed_url_text
+                    .as_deref()
+                    .filter(|url| !url.is_empty())
+                    .map(|url| tab_url_matches(&state, url))
+                    .unwrap_or(true);
+            if applies && state.error.as_deref() != Some(message.as_str()) {
                 state.error = Some(message);
                 drop(state);
                 self.waker.engine_wake();
@@ -2242,9 +2272,42 @@ wrap_life_span_handler! {
             // opener before-close) — do it before any early return below.
             lock_popup_pending().retain(|_, (popup_tab, _)| *popup_tab != self.tab_id);
             let Some(browser) = browser else {
+                // No browser will arrive for this attempt: record a
+                // creation failure (bounded retry on next user action).
+                {
+                    let mut state = lock_state(&self.shared);
+                    state.create_error =
+                        Some("CEF did not provide a browser for creation".to_owned());
+                    state.create_posted = false;
+                }
+                self.waker.engine_wake();
                 return;
             };
             let Some(host) = browser.host() else {
+                // A browser object exists but has no host (contract-
+                // violating CEF path). Register it anyway and treat the
+                // tab as created: resetting create_posted here would let
+                // reconcile build a second browser beside this orphan,
+                // whose eventual on_before_close would then evict the
+                // live entry and corrupt the shutdown count. With the
+                // browser registered, reload/navigation proceed through
+                // the existing Browser/Frame APIs and teardown is normal.
+                let inserted = BROWSERS.with(|browsers| {
+                    browsers
+                        .borrow_mut()
+                        .insert(self.tab_id, browser.clone())
+                        .is_none()
+                });
+                if inserted {
+                    OPEN_BROWSERS.fetch_add(1, Ordering::AcqRel);
+                }
+                {
+                    let mut state = lock_state(&self.shared);
+                    state.created = true;
+                    state.create_error = None;
+                    state.error = None;
+                }
+                self.waker.engine_wake();
                 return;
             };
             let hwnd = host.window_handle().0 as isize;
@@ -2277,6 +2340,9 @@ wrap_life_span_handler! {
                 let mut state = lock_state(&self.shared);
                 state.created = true;
                 state.hwnd = Some(hwnd);
+                // A fresh browser supersedes any stale failure state.
+                state.create_error = None;
+                state.error = None;
                 state
                     .expected_url
                     .clone()
@@ -2375,6 +2441,7 @@ wrap_life_span_handler! {
                 state.page_focus = false;
                 state.programmatic_focus = false;
                 state.dialog_suspended = false;
+                state.create_error = None;
                 if self_closed_popup {
                     state.closed = true;
                     state.create_posted = true;
@@ -2631,7 +2698,9 @@ fn create_browser(
 ) {
     {
         let state = lock_state(shared);
-        if state.closed || state.created || state.hwnd.is_some() || state.error.is_some() {
+        // Load errors must not block (re)creation of a not-yet-created
+        // browser; creation failures live in create_error instead.
+        if state.closed || state.created || state.hwnd.is_some() {
             return;
         }
     }
@@ -2672,7 +2741,16 @@ fn create_browser(
     );
     if result == 0 {
         let mut state = lock_state(shared);
-        state.error = Some("CEF could not create the browser view".to_owned());
+        // Defensive: if a callback ever raced ahead of this return and a
+        // browser was created, do not stamp a creation error over it.
+        if state.created {
+            return;
+        }
+        state.create_error = Some("CEF could not create the browser view".to_owned());
+        // No browser will ever arrive to clear the in-flight marker;
+        // reset it (the create_error gate still prevents an automatic
+        // retry loop until a user action clears the error).
+        state.create_posted = false;
         drop(state);
         waker.engine_wake();
     }
@@ -3030,6 +3108,7 @@ impl CefEngine {
                             if navigate {
                                 state.expected_url = Some(url.to_owned());
                                 state.error = None;
+                                state.create_error = None;
                                 state.last_seen_url = state.current_url.clone();
                                 true
                             } else {
@@ -3050,7 +3129,11 @@ impl CefEngine {
                 if let Some(tab) = self.tabs.get(&tab_id) {
                     let needs_create = {
                         let state = lock_state(&tab.shared);
-                        !state.create_posted && !state.created && state.error.is_none()
+                        should_create_browser(
+                            state.create_posted,
+                            state.created,
+                            state.create_error.is_some(),
+                        )
                     };
                     if needs_create {
                         let initial_bounds = state_bounds_or_default(tab);
@@ -3072,7 +3155,9 @@ impl CefEngine {
                         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
                             let mut state = lock_state(&tab.shared);
                             state.create_posted = false;
-                            state.error = Some("CEF could not queue browser creation".to_owned());
+                            state.create_error =
+                                Some("CEF could not queue browser creation".to_owned());
+                            changed = true;
                         }
                     }
                 }
@@ -3214,6 +3299,7 @@ impl CefEngine {
             {
                 let mut state = lock_state(&tab.shared);
                 state.error = None;
+                state.create_error = None;
                 state.reset_scroll_on_load = true;
             }
             let mut task = ReloadTask::new(tab_id);
@@ -3269,11 +3355,23 @@ impl CefEngine {
         }
         self.request_ready_applies();
 
-        let (created, error) = {
+        let (created, error, create_error) = {
             let state = lock_state(&shared);
-            (state.created, state.error.clone())
+            (
+                state.created,
+                state.error.clone(),
+                state.create_error.clone(),
+            )
         };
-        if let Some(reason) = error {
+        if let Some(reason) = create_error {
+            painter.text(
+                content_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("Could not create page: {reason}"),
+                FontId::proportional(18.0),
+                Color32::from_rgb(170, 170, 170),
+            );
+        } else if let Some(reason) = error {
             painter.text(
                 content_rect.center(),
                 Align2::CENTER_CENTER,
@@ -3458,13 +3556,33 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        cert_error_message, open_urlfrom_tab_action, sanitize_download_name,
+        cert_error_message, open_urlfrom_tab_action, sanitize_download_name, should_create_browser,
         should_navigate_to_session, unique_download_path, OpenUrlAction,
     };
 
     const A: &str = "https://www.youtube.com/";
     const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
     const C: &str = "https://github.com/new-Sinote/continue";
+
+    #[test]
+    fn create_browser_gate_blocks_only_inflight_existing_or_failed() {
+        // Fresh tab: creation eligible.
+        assert!(should_create_browser(false, false, false));
+        // Attempt already queued/in flight: no duplicate.
+        assert!(!should_create_browser(true, false, false));
+        // Browser exists: never recreate.
+        assert!(!should_create_browser(false, true, false));
+        assert!(!should_create_browser(true, true, false));
+        // Last attempt failed: blocked until a user action clears the
+        // error (reload/navigation also resets create_posted via the
+        // failure setters) — that combination is eligible again, giving
+        // exactly one bounded retry. Remaining matrix cells are false.
+        assert!(!should_create_browser(false, false, true));
+        assert!(!should_create_browser(true, false, true));
+        assert!(!should_create_browser(false, true, true));
+        assert!(!should_create_browser(true, true, true));
+        assert!(should_create_browser(false, false, false));
+    }
 
     #[test]
     fn open_urlfrom_tab_gate_matrix() {
