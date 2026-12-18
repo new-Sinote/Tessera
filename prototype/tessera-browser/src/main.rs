@@ -72,6 +72,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(io::Error::other(message).into());
     }
 
+    // Single-instance gate: helpers already exited via preflight above,
+    // so only a real second launch reaches this. A secondary instance
+    // activates the existing window and exits before CEF initialization
+    // (never a second CEF singleton against the shared profile). The
+    // guard binding lives until main returns (process lifetime).
+    let _instance_guard = match crate::platform::single_instance::acquire() {
+        Ok(crate::platform::single_instance::AcquireOutcome::Primary(guard)) => guard,
+        Ok(crate::platform::single_instance::AcquireOutcome::Secondary) => {
+            if !crate::platform::single_instance::activate_existing_instance() {
+                eprintln!("tessera: another instance is already running");
+            }
+            return Ok(());
+        }
+        Err(message) => return Err(io::Error::other(message).into()),
+    };
+
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let waker = UiWaker::new(event_loop.create_proxy(), Arc::new(AtomicBool::new(false)));
     let mut app = App::Initial { waker };

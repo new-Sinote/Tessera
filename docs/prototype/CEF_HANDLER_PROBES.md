@@ -534,6 +534,52 @@ build a second browser beside the orphan, whose later
 count. The synchronous-failure stamp is also guarded by `!created`,
 and `on_load_error` treats an empty failed URL like an absent one.
 
+## Post-M1 hardening Task 3: single-instance protection (2026-12-19)
+
+Research-derived (`IMPLEMENTATION_OPPORTUNITIES` #7, `CEF_PRIVACY_SECURITY`
+§7). Design from specialist investigation of the pinned windows-sys 0.61
+and CEF 158 bindings: a named session mutex is the gate —
+`CreateMutexW(null, FALSE, "Local\\Tessera.SingleInstance")` with
+`GetLastError()` captured immediately after; `ERROR_ALREADY_EXISTS`
+means a live instance owns it, a null handle is a genuine failure
+(startup aborts rather than running unsingletoned). Existence-only
+detection (no ownership wait) means `WAIT_ABANDONED` cannot occur and a
+crashed primary leaves no stale lock. The guard is an RAII handle held
+by a named binding in `main()` for the process lifetime, acquired
+after CEF helper preflight (helpers bypass entirely) and before any
+CEF initialization or profile access — a second launch therefore
+never initializes a second CEF singleton against the shared
+`root_cache_path`. Deviation from the hybrid recommendation: window
+activation uses hardened `EnumWindows` matching by executable image
+path (`QueryFullProcessImageNameW`, immune to the dynamic tab-title
+window text) instead of CEF's `on_already_running_app_relaunch`
+transport, avoiding the initialize-before-window startup restructure;
+the CEF callback remains unwired documentation for a future
+packaging pass. New windows-sys features (same crate, no new
+dependency): `Win32_System_Threading`, `Win32_Security`. Raw calls
+live in `platform/single_instance.rs` (`#![allow(unsafe_code)]` with
+per-block SAFETY comments); `main.rs` stays deny-unsafe.
+
+**Live-verified:** instance A launches normally; instance B (same
+profile) exits within seconds with no window and no CEF startup errors
+while A stays alive and responsive; after A closes cleanly, a fresh
+instance C launches and loads pages normally; no leftover processes.
+Mutex squatting by another local user and elevated/non-elevated
+instance mixes remain documented residual risks.
+
+Independent-review fixes applied before commit: activation matching
+was narrower than the session-wide mutex (exact exe-path only) — now
+two-tier (exact normalized path, then exe file name + Tessera title
+suffix) with a title gate in both tiers so CEF's invisible helper
+windows cannot win matching; console windows are skipped by class;
+the image-query buffer grows on `ERROR_INSUFFICIENT_BUFFER` with
+clamped slicing; `SetLastError(0)` precedes creation; missed
+foreground rights fall back to taskbar flashing; a same-process
+double-acquire unit test covers the gate (skips gracefully when a
+real instance is running). Re-verified live after fixes: minimized
+primary restored by a same-path second launch and by a cross-path
+copy launch (both secondaries exit silently, primary stays alive).
+
 ## M1 Task 10: Sandbox spike — feature+flag flip is NOT sufficient (2026-12-19)
 
 Spike per `docs/research/CEF_INTEGRATION.md` §8.1: enabled cef's

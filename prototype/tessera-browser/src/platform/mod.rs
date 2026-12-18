@@ -1,6 +1,8 @@
 //! Platform services boundary. Windows-specific path resolution lives here so
 //! the rest of the shell stays portable.
 
+pub mod single_instance;
+
 use directories::BaseDirs;
 use std::path::PathBuf;
 
