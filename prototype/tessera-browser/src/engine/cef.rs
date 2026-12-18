@@ -1369,14 +1369,89 @@ fn request_probe_enabled() -> bool {
 }
 
 /// What a certificate error code means for the user-facing message. The
-/// numeric code is CEF's `cef_errorcode_t`; only the blocked-connection
-/// fact is user-actionable in M1 (there is no bypass UI — see handler).
-fn cert_error_message(code: i32, request_url: &str) -> String {
+/// numeric code is CEF's `cef_errorcode_t`; `details` carries the
+/// presented certificate's subject/issuer/expiry when CEF provides
+/// them (informational only — it never implies the cert was validated).
+fn cert_error_message(code: i32, request_url: &str, details: Option<&str>) -> String {
     let host = Url::parse(request_url)
         .ok()
         .and_then(|url| url.host_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "unknown host".to_owned());
-    format!("Certificate error ({code}): connection blocked for {host}")
+    let suffix = details
+        .filter(|text| !text.is_empty())
+        .map(|text| format!(" ({text})"))
+        .unwrap_or_default();
+    format!("Certificate error ({code}): connection blocked for {host}{suffix}")
+}
+
+/// Convert a CEF basetime (microseconds since the Windows epoch) to a
+/// UTC calendar date. Calls the sys-level conversion directly: the
+/// safe wrapper (`time_from_basetime`) clones its out-param, converts
+/// the clone, and never copies back — the caller's struct stays zeroed
+/// (verified live against the pinned bindings).
+fn basetime_ymd(value: Basetime) -> Option<(i32, i32, i32)> {
+    if value.val <= 0 {
+        return None;
+    }
+    let mut time = cef::sys::_cef_time_t {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day_of_month: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        millisecond: 0,
+    };
+    // SAFETY: `time` is a live, exclusively owned struct passed by
+    // mutable pointer for the duration of the call; `value` is converted
+    // by value. The C function writes only through the out pointer.
+    let rc = unsafe { cef::sys::cef_time_from_basetime(value.into(), &mut time) };
+    if rc == 0 {
+        return None;
+    }
+    if time.year <= 0 || !(1..=12).contains(&time.month) || !(1..=31).contains(&time.day_of_month) {
+        return None;
+    }
+    Some((time.year, time.month, time.day_of_month))
+}
+
+/// Trim a cert-derived name and flatten control characters (incl.
+/// newlines) to spaces so it is safe for single-line display/logging.
+fn clean_cert_name(raw: String) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Extract human-readable details from the presented certificate, if
+/// any. Every absent/empty field is skipped; `None` when nothing
+/// usable was provided.
+fn cert_details(ssl_info: Option<&Sslinfo>) -> Option<String> {
+    let cert = ssl_info.and_then(|info| info.x509_certificate())?;
+    let mut parts = Vec::new();
+    if let Some(subject) = cert.subject() {
+        let name = clean_cert_name(userfree_to_string(&subject.display_name()));
+        if !name.is_empty() {
+            parts.push(format!("subject: {name}"));
+        }
+    }
+    if let Some(issuer) = cert.issuer() {
+        let name = clean_cert_name(userfree_to_string(&issuer.display_name()));
+        if !name.is_empty() {
+            parts.push(format!("issuer: {name}"));
+        }
+    }
+    if let Some((year, month, day)) = basetime_ymd(cert.valid_expiry()) {
+        parts.push(format!("expires: {year:04}-{month:02}-{day:02}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
 }
 
 /// Does `url` belong to the page this tab is currently showing/loading?
@@ -1469,7 +1544,7 @@ wrap_request_handler! {
             _browser: Option<&mut Browser>,
             cert_error: Errorcode,
             request_url: Option<&CefString>,
-            _ssl_info: Option<&mut Sslinfo>,
+            ssl_info: Option<&mut Sslinfo>,
             callback: Option<&mut Callback>,
         ) -> ::std::os::raw::c_int {
             // Policy: Tessera never continues a bad-cert request — return 1
@@ -1486,16 +1561,18 @@ wrap_request_handler! {
             // Proceed path at all.
             let url = request_url.map(CefString::to_string).unwrap_or_default();
             let code = cef::sys::cef_errorcode_t::from(cert_error) as i32;
+            let details = cert_details(ssl_info.as_deref());
             if request_probe_enabled() {
                 eprintln!(
-                    "REQUEST_PROBE certificate_error tab={} code={code}",
-                    self.tab_id
+                    "REQUEST_PROBE certificate_error tab={} code={code} details={}",
+                    self.tab_id,
+                    details.as_deref().unwrap_or("")
                 );
             }
             set_tab_error(
                 &self.shared,
                 &url,
-                cert_error_message(code, &url),
+                cert_error_message(code, &url, details.as_deref()),
             );
             if let Some(callback) = callback {
                 callback.cancel();
@@ -3556,8 +3633,8 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        cert_error_message, open_urlfrom_tab_action, sanitize_download_name, should_create_browser,
-        should_navigate_to_session, unique_download_path, OpenUrlAction,
+        basetime_ymd, cert_error_message, open_urlfrom_tab_action, sanitize_download_name,
+        should_create_browser, should_navigate_to_session, unique_download_path, OpenUrlAction,
     };
 
     const A: &str = "https://www.youtube.com/";
@@ -3676,13 +3753,49 @@ mod tests {
     #[test]
     fn cert_error_message_names_host_and_blocked_connection() {
         assert_eq!(
-            cert_error_message(-201, "https://127.0.0.1:8766/dialog-probe.html"),
+            cert_error_message(-201, "https://127.0.0.1:8766/dialog-probe.html", None),
             "Certificate error (-201): connection blocked for 127.0.0.1"
         );
         assert_eq!(
-            cert_error_message(-300, "not a url"),
+            cert_error_message(-300, "not a url", None),
             "Certificate error (-300): connection blocked for unknown host"
         );
+        assert_eq!(
+            cert_error_message(
+                -201,
+                "https://127.0.0.1:8766/dialog-probe.html",
+                Some("subject: CN=127.0.0.1; issuer: CN=127.0.0.1; expires: 2026-12-21"),
+            ),
+            "Certificate error (-201): connection blocked for 127.0.0.1 \
+             (subject: CN=127.0.0.1; issuer: CN=127.0.0.1; expires: 2026-12-21)"
+        );
+        // Empty details are omitted entirely.
+        assert_eq!(
+            cert_error_message(-201, "https://example.com/", Some("")),
+            "Certificate error (-201): connection blocked for example.com"
+        );
+    }
+
+    #[test]
+    fn basetime_ymd_converts_windows_epoch_microseconds() {
+        use super::Basetime;
+        // Unix epoch 1970-01-01T00:00Z in Windows-epoch microseconds.
+        assert_eq!(
+            basetime_ymd(Basetime {
+                val: 11_644_473_600_000_000
+            }),
+            Some((1970, 1, 1))
+        );
+        // Leap day 2000-02-29T00:00Z (unix 951782400 + windows offset).
+        assert_eq!(
+            basetime_ymd(Basetime {
+                val: 12_596_256_000_000_000
+            }),
+            Some((2000, 2, 29))
+        );
+        // Zero/negative are treated as unavailable, not 1601-01-01.
+        assert_eq!(basetime_ymd(Basetime { val: 0 }), None);
+        assert_eq!(basetime_ymd(Basetime { val: -1 }), None);
     }
 
     #[test]

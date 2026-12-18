@@ -580,6 +580,30 @@ real instance is running). Re-verified live after fixes: minimized
 primary restored by a same-path second launch and by a cross-path
 copy launch (both secondaries exit silently, primary stays alive).
 
+## Post-M1 hardening Task 4: certificate details from ssl_info (2026-12-19)
+
+`on_certificate_error` previously discarded `_ssl_info` and reported
+only the numeric code. It now extracts the presented certificate via
+the pinned bindings (`Sslinfo::x509_certificate` →
+`X509Certificate::subject/issuer` display names via
+`X509CertPrincipal::display_name`, expiry via `valid_expiry`) and
+includes `subject: …; issuer: …; expires: YYYY-MM-DD` in the error
+message and probe log. Absent/empty fields are skipped; nothing about
+displaying details implies validation (the request is still canceled
+by Tessera exactly as in Task 4 of M1).
+
+Binding trap found live: the safe wrapper `time_from_basetime`
+clones its out-param, converts the clone, and never copies back — the
+caller's `Time` stays zeroed while returning success (verified:
+rc=1, fields 0). `basetime_ymd` therefore calls the sys-level
+`cef_time_from_basetime` directly (SAFETY-commented). The raw expiry
+value itself was correct all along.
+
+**Live-verified:** self-signed local HTTPS → probe line
+`details=subject: 127.0.0.1; issuer: 127.0.0.1; expires: 2026-12-20`
+(matching the generated cert's real expiry instant in UTC); valid-cert
+load (example.com) unaffected with no handler invocation.
+
 ## M1 Task 10: Sandbox spike — feature+flag flip is NOT sufficient (2026-12-19)
 
 Spike per `docs/research/CEF_INTEGRATION.md` §8.1: enabled cef's
