@@ -11,6 +11,7 @@
 
 - After the research and knowledge base in `docs/knowledge-base/` are complete — or when the user gives the Phase 2 goal and says `Continue` — execute Phase 2 per `docs/PHASE_2_PROTOTYPE.md`: plan, build, launch-test on Windows, screenshot, document, and save the first Rust browser prototype.
 - Do not wait for permission to start Phase 2 once its preconditions are met. Incorporate any additional goal the user provides with `Continue`. Follow the Phase 2 prototype, verification, documentation, and shutdown rules in `docs/PHASE_2_PROTOTYPE.md`.
+- **Engine superseded (2026-12-18):** CEF is now the only web engine; Servo was removed entirely at the user's direction. Where `docs/PHASE_2_PROTOTYPE.md` or the mission below says "never substitute CEF for Servo," that engine clause is superseded — the rest of the Phase 2 rules stand. Read `CONTEXT.md` first for current state.
 
 ## Skills
 
@@ -56,7 +57,7 @@ Fix everything they report. If a command cannot run, say so and why; never claim
 The standing goal for this repository is one continuous mission, preserved verbatim in spirit:
 
 1. **Phase 1 - Knowledge base first.** Complete, verify, and save the sourced, AI-readable knowledge base for the new Servo + Rust Windows browser under `docs/knowledge-base/` (core docs, competitor research, decisions/ADRs). Every important claim must be cited and evidence-labelled; never fabricate benchmarks, APIs, or compatibility.
-2. **Phase 2 - Prototype second.** Immediately after the KB is complete, execute `docs/PHASE_2_PROTOTYPE.md`: review the KB, write the development plan, build the actual Windows Rust browser-shell prototype (custom title bar, tabs, address bar, navigation, sidebar, new-tab page, settings, Servo-ready content area), build and launch it, verify the UI and clean exit, save source/config/executable/screenshot/final report, and document blockers honestly. Never silently substitute Chromium/WebView2/CEF for Servo.
+2. **Phase 2 - Prototype second.** Immediately after the KB is complete, execute `docs/PHASE_2_PROTOTYPE.md`: review the KB, write the development plan, build the actual Windows Rust browser-shell prototype (custom title bar, tabs, address bar, navigation, sidebar, new-tab page, settings, Servo-ready content area), build and launch it, verify the UI and clean exit, save source/config/executable/screenshot/final report, and document blockers honestly. Never silently substitute Chromium/WebView2/CEF for Servo. *(Engine clause superseded 2026-12-18: CEF is the chosen engine — see `CONTEXT.md`.)*
 3. **Finish.** When both phases are complete and verified, close test processes, confirm all work is saved, and gracefully shut down Windows. Do not stop for permission between phases. If usage runs out, resume the same mission on the next opportunity without repeating finished work. If genuine user intervention is required, notify the user and stop only the affected operation.
 
 This goal persists across turns and sessions until both phases are complete.
