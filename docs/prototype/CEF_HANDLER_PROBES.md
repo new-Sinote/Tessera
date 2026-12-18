@@ -477,3 +477,31 @@ refused new-tab intent cancels (1) instead of proceeding in the source
 tab; the waker send result is checked with registration rollback;
 download registry keys are (tab, id) and deletions verify the file's
 creation-time identity so a user-replaced file is never unlinked.
+
+## M1 Task 10: Sandbox spike — feature+flag flip is NOT sufficient (2026-12-19)
+
+Spike per `docs/research/CEF_INTEGRATION.md` §8.1: enabled cef's
+`sandbox` feature (`default-features = false, features = ["sandbox"]`,
+which defines `USE_SANDBOX` for the cef-dll-sys wrapper build) and set
+`no_sandbox = 0`. The wrapper rebuilt successfully (~2 min, VS-bundled
+cmake on PATH) and the app launched and loaded pages normally in an
+isolated profile.
+
+**Decisive negative result:** every child process command line still
+carried `--no-sandbox` (gpu-process, network/storage utility processes,
+all renderers — inspected via Win32_Process in the running instance).
+Without the bootstrap.exe launch path (client DLL loaded by CEF's
+prebuilt bootstrap, forwarding `sandbox_info` — the `bundle-cef-app`
+layout since M138), Chromium detects no sandbox token and disables the
+sandbox regardless of the embedder setting. The windowed single-exe
+architecture (helpers re-executed from the same binary via
+`execute_process`) is therefore incompatible with sandboxed children
+as-is.
+
+**Decision:** spike reverted (feature off, `no_sandbox = 1` restored —
+shipped behavior unchanged). Enabling the sandbox for real is a
+packaging restructure: split the app into a client DLL plus
+`bootstrap.exe` entry (cef-rs `bundle-cef-app` builds that pair),
+re-verify every handler/flow under it, and only then remove
+`no_sandbox`. Recorded for M6/R2; do not claim sandbox coverage until
+child command lines show no `--no-sandbox`.
