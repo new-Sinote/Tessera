@@ -439,3 +439,34 @@ not automated.
 files) — no type filtering, since nothing misbehaved. The handler
 makes that an explicit, logged decision rather than an unwired
 default. Revisit only if a concrete harmful drag case appears.
+
+## M1 Task 9: OnOpenURLFromTab (ctrl/middle-click) + download reservation cleanup (2026-12-19)
+
+Research-derived (`docs/research/CEF_INTEGRATION.md` §1 #2): ctrl+click
+and middle-click intents do not reach `on_before_popup`; without
+`OnOpenURLFromTab` they silently navigated the current tab (probed in
+Task 1). Implemented on the existing `CefRequestHandler`: dispositions
+3–6 with a user gesture allocate a tab id, register popup shared state
+(`create_posted=false` — the shell create path builds the browser after
+adoption, unlike CEF-created popups), notify the shell to adopt the tab
+in the opener's Space (background for disposition 4, foreground
+otherwise), and return 1 to cancel the same-tab navigation. All other
+dispositions, non-gesture calls, empty URLs, and shutdown return 0
+(proceed in source). Shared registration factored into
+`register_popup_shared_state` used by both paths.
+
+**Live-verified:** ctrl+click and middle-click on the probe
+`target=_blank` link both logged `disposition=4 gesture=1`, left the
+source tab untouched, and produced two background tabs that loaded the
+echo page on activation.
+
+Download reservation cleanup (`CEF_INTEGRATION` §8.4): reserved paths
+are tracked by download id (owning tab + path). Terminal
+canceled/interrupted updates delete the reserved file; completed
+downloads keep theirs. **Live-verified** with a throttled local server:
+killing the server mid-download fired `interrupted=true` and removed
+the reserved file. Tab-close path probed separately: CEF silently
+aborts downloads on browser destruction (server saw the connection
+abort, no terminal callback ever fires), so `on_before_close` also
+deletes still-reserved files for the closing tab — re-verified live
+(slow download + Ctrl+W leaves no reserved file behind).

@@ -134,13 +134,20 @@ impl UiWaker {
 
     /// Tell the shell to adopt a CEF-created popup browser as a new tab.
     /// Called from CEF's UI thread inside `on_before_popup`.
-    pub fn open_popup_tab(&self, tab_id: u64, opener_tab_id: u64, url: String, activate: bool) {
+    /// Returns false when the event loop is already gone.
+    pub fn open_popup_tab(
+        &self,
+        tab_id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+    ) -> bool {
         self.send(UserEvent::OpenPopupTab {
             tab_id,
             opener_tab_id,
             url,
             activate,
-        });
+        })
     }
 
     /// Tell the shell a page closed its own tab (popup `window.close()`).

@@ -148,6 +148,28 @@ fn cleanup_popups_of_opener(opener_tab_id: u64) {
     }
 }
 
+/// Register the shared state for a soon-to-be-adopted popup tab and return
+/// it. `create_posted` is true when CEF itself is creating the browser
+/// right now (`on_before_popup`, so reconcile must not queue a second
+/// creation) and false when the shell's normal create path will create
+/// it after adoption (`on_open_urlfrom_tab`).
+fn register_popup_shared_state(
+    popup_tab_id: u64,
+    popup_url: &str,
+    opener_bounds: Option<(i32, i32, i32, i32)>,
+    create_posted: bool,
+) -> Arc<Mutex<SharedState>> {
+    let shared = Arc::new(Mutex::new(SharedState {
+        expected_url: Some(popup_url.to_owned()),
+        last_session_url: Some(popup_url.to_owned()),
+        create_posted,
+        bounds: opener_bounds,
+        ..SharedState::default()
+    }));
+    lock_popup_shared_states().insert(popup_tab_id, Arc::clone(&shared));
+    shared
+}
+
 thread_local! {
     // CEF wrapper objects are not safe to move between threads; the map is
     // only touched from CEF's UI thread (tasks and callbacks).
@@ -832,6 +854,67 @@ fn unique_download_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf
     }
 }
 
+/// Reserved download paths by CEF download id: (owning tab, path).
+/// Reservation creates the target file before CEF writes (atomicity), so
+/// an unfinished download would otherwise leave a 0-byte or partial file
+/// behind: terminal updates remove the entry (canceled/interrupted also
+/// delete the file), and browser close deletes any still-reserved files
+/// for the tab — CEF silently abandons downloads on browser destruction
+/// without a terminal update (probed live: connection aborted, no
+/// canceled/interrupted callback).
+/// Keyed by (owning tab, CEF download id) so a cancel on one tab can
+/// never delete another tab's reserved file even if CEF ids collide.
+/// The stored creation time is the file identity check before deletion:
+/// a path the user replaced after reservation must not be unlinked.
+/// Value: (path, creation time at reservation).
+type ReservedDownloadKey = (u64, u32);
+type ReservedDownloads = HashMap<ReservedDownloadKey, (std::path::PathBuf, std::time::SystemTime)>;
+
+static DOWNLOAD_RESERVED: OnceLock<Mutex<ReservedDownloads>> = OnceLock::new();
+
+fn lock_download_reserved() -> std::sync::MutexGuard<'static, ReservedDownloads> {
+    let reserved = DOWNLOAD_RESERVED.get_or_init(|| Mutex::new(HashMap::new()));
+    match reserved.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Remove every reserved path belonging to a tab (browser closing),
+/// returning (path, creation time) pairs for identity-checked deletion.
+fn take_download_reserved_for_tab(tab_id: u64) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
+    let mut reserved = lock_download_reserved();
+    let keys: Vec<(u64, u32)> = reserved
+        .keys()
+        .copied()
+        .filter(|(owner, _)| *owner == tab_id)
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| reserved.remove(&key))
+        .collect()
+}
+
+/// Delete a reserved download file only if it is still the file that was
+/// reserved (same creation time). Best-effort: failures are logged under
+/// the probe flag, never fatal.
+fn remove_reserved_file(path: &std::path::Path, created: std::time::SystemTime) {
+    let unchanged = std::fs::metadata(path)
+        .and_then(|meta| meta.created())
+        .map(|current| current == created)
+        .unwrap_or(false);
+    if !unchanged {
+        return;
+    }
+    if let Err(error) = std::fs::remove_file(path) {
+        if download_probe_enabled() {
+            eprintln!(
+                "DOWNLOAD_PROBE cannot delete reserved file {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// M1 download destination: the user's Downloads folder. A settings
 /// override arrives with the M4 downloads UI.
 fn default_download_dir() -> std::path::PathBuf {
@@ -882,7 +965,7 @@ wrap_download_handler! {
         fn on_before_download(
             &self,
             _browser: Option<&mut Browser>,
-            _download_item: Option<&mut DownloadItem>,
+            download_item: Option<&mut DownloadItem>,
             suggested_name: Option<&CefString>,
             callback: Option<&mut BeforeDownloadCallback>,
         ) -> ::std::os::raw::c_int {
@@ -908,6 +991,15 @@ wrap_download_handler! {
                 return 0;
             }
             let path = unique_download_path(&dir, &name);
+            if let Some(item) = download_item {
+                let id = item.id();
+                if id != 0 && item.is_valid() != 0 {
+                    let created = std::fs::metadata(&path)
+                        .and_then(|meta| meta.created())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    lock_download_reserved().insert((self.tab_id, id), (path.clone(), created));
+                }
+            }
             if download_probe_enabled() {
                 eprintln!(
                     "DOWNLOAD_PROBE before_download tab={} suggested={suggested:?} saved_as={}",
@@ -940,6 +1032,19 @@ wrap_download_handler! {
                     item.received_bytes(),
                     item.total_bytes(),
                 );
+            }
+            // Note: a first `interrupted` is treated as terminal here.
+            // If CEF ever reports resumable interruptions, the M4
+            // downloads UI must revisit deleting the partial file.
+            if complete {
+                lock_download_reserved().remove(&(self.tab_id, item.id()));
+            }
+            if canceled || interrupted {
+                if let Some((reserved_path, created)) =
+                    lock_download_reserved().remove(&(self.tab_id, item.id()))
+                {
+                    remove_reserved_file(&reserved_path, created);
+                }
             }
             if complete || canceled || interrupted {
                 self.waker.engine_wake();
@@ -1199,6 +1304,32 @@ wrap_permission_handler! {
     }
 }
 
+/// What `on_open_urlfrom_tab` should do for one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenUrlAction {
+    /// Not a new-tab intent: let the source browser navigate.
+    ProceedSource,
+    /// Intercept into a managed tab (and cancel the source navigation).
+    Intercept,
+    /// New-tab intent we refuse: cancel, never yank the source tab.
+    CancelOnly,
+}
+
+fn open_urlfrom_tab_action(
+    disposition: i32,
+    user_gesture: bool,
+    url_empty: bool,
+    shutting_down: bool,
+) -> OpenUrlAction {
+    if !(3..=6).contains(&disposition) {
+        return OpenUrlAction::ProceedSource;
+    }
+    if shutting_down || !user_gesture || url_empty {
+        return OpenUrlAction::CancelOnly;
+    }
+    OpenUrlAction::Intercept
+}
+
 /// Temporary request-probe logging switch (`TESSERA_REQUEST_PROBE=1`).
 static REQUEST_PROBE: OnceLock<bool> = OnceLock::new();
 
@@ -1255,6 +1386,57 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            // Ctrl/middle-click intents arrive here (not on_before_popup):
+            // route new-tab dispositions into managed tabs and cancel the
+            // same-tab navigation. Everything else proceeds in the source
+            // browser exactly as before.
+            let url = target_url.map(CefString::to_string).unwrap_or_default();
+            let disposition = target_disposition.get_raw();
+            if request_probe_enabled() {
+                eprintln!(
+                    "REQUEST_PROBE open_urlfrom_tab tab={} disposition={disposition} gesture={user_gesture} url={url}",
+                    self.tab_id
+                );
+            }
+            match open_urlfrom_tab_action(
+                disposition,
+                user_gesture != 0,
+                url.is_empty(),
+                ENGINE_SHUTTING_DOWN.load(Ordering::Acquire),
+            ) {
+                // Not a new-tab intent: proceed in the source browser.
+                OpenUrlAction::ProceedSource => 0,
+                // New-tab intent we refuse (no gesture/shutdown/empty):
+                // cancel rather than yank the current tab to the URL.
+                OpenUrlAction::CancelOnly => 1,
+                OpenUrlAction::Intercept => {
+                    let popup_tab_id = crate::core::allocate_tab_id();
+                    let opener_bounds = lock_state(&self.shared).bounds;
+                    // No CEF-created browser here: the shell create path
+                    // builds it after adoption (create_posted=false).
+                    register_popup_shared_state(popup_tab_id, &url, opener_bounds, false);
+                    let activate = disposition != 4; // not NEW_BACKGROUND_TAB
+                    if !self
+                        .waker
+                        .open_popup_tab(popup_tab_id, self.tab_id, url, activate)
+                    {
+                        // Shell loop gone: roll back the registration so
+                        // it cannot leak; the navigation is still canceled.
+                        cleanup_popup_registration(popup_tab_id);
+                    }
+                    1
+                }
+            }
+        }
+
         fn on_certificate_error(
             &self,
             _browser: Option<&mut Browser>,
@@ -1993,17 +2175,10 @@ wrap_life_span_handler! {
                 url
             };
             let opener_bounds = lock_state(&self.shared).bounds;
-            let popup_state = SharedState {
-                expected_url: Some(popup_url.clone()),
-                last_session_url: Some(popup_url.clone()),
-                // CEF is creating this browser now; reconcile must not queue
-                // a second creation for the adopted tab.
-                create_posted: true,
-                bounds: opener_bounds,
-                ..SharedState::default()
-            };
-            let popup_shared = Arc::new(Mutex::new(popup_state));
-            lock_popup_shared_states().insert(popup_tab_id, Arc::clone(&popup_shared));
+            // CEF is creating this browser now; reconcile must not queue
+            // a second creation for the adopted tab.
+            let popup_shared =
+                register_popup_shared_state(popup_tab_id, &popup_url, opener_bounds, true);
             lock_popup_pending().insert(popup_id, (popup_tab_id, self.tab_id));
             // CEF creates the popup browser (preserving window.opener and
             // postMessage) using this dedicated client with its own state —
@@ -2174,6 +2349,12 @@ wrap_life_span_handler! {
             }
             for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
                 self.waker.context_menu_cancelled(request_id);
+            }
+            // Unfinished downloads die with the browser without any
+            // terminal update (probed); delete their reserved files.
+            // Completed downloads already removed their entries.
+            for (reserved_path, created) in take_download_reserved_for_tab(self.tab_id) {
+                remove_reserved_file(&reserved_path, created);
             }
             let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
             if removed.is_some() {
@@ -2774,9 +2955,18 @@ impl CefEngine {
                 .map(|(id, shared)| (*id, Arc::clone(shared)))
                 .collect()
         };
+        // Also sweep shell-created (on_open_urlfrom_tab) registrations
+        // whose tab is gone: they are indistinguishable from a fresh
+        // adoption state, so sweeping one a frame early is harmless —
+        // reconcile's fresh-state fallback recreates equivalent state.
+        // CEF-created popup registrations (create_posted=true) awaiting
+        // adoption are preserved.
         let tombstoned: Vec<u64> = candidates
             .into_iter()
-            .filter(|(_, shared)| lock_state(shared).closed)
+            .filter(|(_, shared)| {
+                let state = lock_state(shared);
+                state.closed || !state.create_posted
+            })
             .map(|(id, _)| id)
             .collect();
         if !tombstoned.is_empty() {
@@ -3264,13 +3454,49 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        cert_error_message, sanitize_download_name, should_navigate_to_session,
-        unique_download_path,
+        cert_error_message, open_urlfrom_tab_action, sanitize_download_name,
+        should_navigate_to_session, unique_download_path, OpenUrlAction,
     };
 
     const A: &str = "https://www.youtube.com/";
     const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
     const C: &str = "https://github.com/new-Sinote/continue";
+
+    #[test]
+    fn open_urlfrom_tab_gate_matrix() {
+        // New-tab dispositions with gesture intercept.
+        for disposition in [3, 4, 5, 6] {
+            assert_eq!(
+                open_urlfrom_tab_action(disposition, true, false, false),
+                OpenUrlAction::Intercept,
+                "disposition {disposition}"
+            );
+            // Refused interceptions cancel instead of proceeding in-tab.
+            assert_eq!(
+                open_urlfrom_tab_action(disposition, false, false, false),
+                OpenUrlAction::CancelOnly,
+                "no gesture disposition {disposition}"
+            );
+            assert_eq!(
+                open_urlfrom_tab_action(disposition, true, true, false),
+                OpenUrlAction::CancelOnly,
+                "empty url disposition {disposition}"
+            );
+            assert_eq!(
+                open_urlfrom_tab_action(disposition, true, false, true),
+                OpenUrlAction::CancelOnly,
+                "shutdown disposition {disposition}"
+            );
+        }
+        // Non-new-tab dispositions always proceed in the source browser.
+        for disposition in [0, 1, 2, 7, 8, 9, 10, 11, 12] {
+            assert_eq!(
+                open_urlfrom_tab_action(disposition, true, false, false),
+                OpenUrlAction::ProceedSource,
+                "disposition {disposition}"
+            );
+        }
+    }
 
     #[test]
     fn download_name_sanitization_strips_paths_and_invalid_chars() {
