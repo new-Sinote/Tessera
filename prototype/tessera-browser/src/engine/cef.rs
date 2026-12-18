@@ -418,6 +418,224 @@ wrap_client! {
                 self.waker.clone(),
             ))
         }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(CefDownloadHandler::new(self.tab_id, self.waker.clone()))
+        }
+    }
+}
+
+/// Temporary download-probe logging switch (`TESSERA_DOWNLOAD_PROBE=1`).
+static DOWNLOAD_PROBE: OnceLock<bool> = OnceLock::new();
+
+fn download_probe_enabled() -> bool {
+    *DOWNLOAD_PROBE.get_or_init(|| {
+        std::env::var("TESSERA_DOWNLOAD_PROBE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// Reduce a server/page-suggested download name to a safe file name:
+/// strip any directory components, replace Windows-invalid characters,
+/// trim edge dots/spaces, and fall back to `download` when nothing usable
+/// remains. The suggested name is attacker-controlled input — it must
+/// never be able to escape the download directory.
+fn sanitize_download_name(suggested: &str) -> String {
+    let base = suggested.rsplit(['/', '\\']).next().unwrap_or(suggested);
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            // Windows-invalid chars, C0 controls, and bidi/format
+            // characters (U+202A..202E, U+2066..2069, U+200E/F) that could
+            // visually disguise the real extension.
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || (ch as u32) < 32
+                || ('\u{202a}'..='\u{202e}').contains(&ch)
+                || ('\u{2066}'..='\u{2069}').contains(&ch)
+                || ch == '\u{200e}'
+                || ch == '\u{200f}'
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed: String = cleaned
+        .trim()
+        .trim_matches('.')
+        .chars()
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .trim_matches('.')
+        .to_owned();
+    if trimmed.is_empty() {
+        return "download".to_owned();
+    }
+    // Windows reserved device names (CON, NUL.txt, COM1, …) are not
+    // regular files; prefix them so the download lands as a real file.
+    let stem_end = trimmed.find('.').unwrap_or(trimmed.len());
+    let stem = &trimmed[..stem_end];
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name)) {
+        format!("_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
+/// Reserve a non-existing path for `name` inside `dir`, appending
+/// ` (1)`, ` (2)`, … before the extension on collision. Reservation is
+/// atomic (`create_new`): the empty file is created here so concurrent
+/// same-name downloads cannot receive the same destination, and a
+/// pre-planted symlink at the candidate path fails the reservation
+/// instead of being followed. CEF then writes into the reserved file.
+/// The name itself (already sanitized) cannot escape `dir`; the symlink
+/// case is a local-filesystem precondition only.
+fn unique_download_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let try_reserve = |candidate: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(candidate)
+            .is_ok()
+    };
+    let candidate = dir.join(name);
+    if try_reserve(&candidate) {
+        return candidate;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    };
+    let mut suffix = 1_u64;
+    loop {
+        let numbered = dir.join(format!("{stem} ({suffix}){ext}"));
+        if try_reserve(&numbered) {
+            return numbered;
+        }
+        suffix += 1;
+    }
+}
+
+/// M1 download destination: the user's Downloads folder. A settings
+/// override arrives with the M4 downloads UI.
+fn default_download_dir() -> std::path::PathBuf {
+    match std::env::var_os("USERPROFILE") {
+        Some(profile) => std::path::PathBuf::from(profile).join("Downloads"),
+        None => std::env::temp_dir().join("Downloads"),
+    }
+}
+
+wrap_download_handler! {
+    struct CefDownloadHandler {
+        tab_id: u64,
+        waker: UiWaker,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            url: Option<&CefString>,
+            request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            // M1 policy: proceed for every download Chromium initiates.
+            // Scheme/type gating (e.g. warning on executables) relies on
+            // Chromium's upstream policy for now and is revisited with
+            // the M4 downloads UI before downloads are a shipped feature.
+            if download_probe_enabled() {
+                let host = url
+                    .map(CefString::to_string)
+                    .and_then(|text| {
+                        Url::parse(&text)
+                            .ok()
+                            .and_then(|parsed| parsed.host_str().map(ToOwned::to_owned))
+                    })
+                    .unwrap_or_else(|| "unknown host".to_owned());
+                eprintln!(
+                    "DOWNLOAD_PROBE can_download tab={} host={} method={}",
+                    self.tab_id,
+                    host,
+                    request_method
+                        .map(CefString::to_string)
+                        .unwrap_or_default(),
+                );
+            }
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                // Nothing to continue with; Alloy default handling cancels.
+                return 0;
+            };
+            let suggested = suggested_name
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            let name = sanitize_download_name(&suggested);
+            let dir = default_download_dir();
+            if std::fs::create_dir_all(&dir).is_err() {
+                if download_probe_enabled() {
+                    eprintln!(
+                        "DOWNLOAD_PROBE before_download tab={} cannot create download dir {}",
+                        self.tab_id,
+                        dir.display()
+                    );
+                }
+                // Alloy default handling for return 0 is cancel — the
+                // honest outcome for an unwritable destination.
+                return 0;
+            }
+            let path = unique_download_path(&dir, &name);
+            if download_probe_enabled() {
+                eprintln!(
+                    "DOWNLOAD_PROBE before_download tab={} suggested={suggested:?} saved_as={}",
+                    self.tab_id,
+                    path.display()
+                );
+            }
+            let path_text = path.to_string_lossy().into_owned();
+            callback.cont(Some(&CefString::from(path_text.as_str())), 0);
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            _callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else {
+                return;
+            };
+            let complete = item.is_complete() != 0;
+            let canceled = item.is_canceled() != 0;
+            let interrupted = item.is_interrupted() != 0;
+            if download_probe_enabled() {
+                eprintln!(
+                    "DOWNLOAD_PROBE updated tab={} id={} received={} total={} complete={complete} canceled={canceled} interrupted={interrupted}",
+                    self.tab_id,
+                    item.id(),
+                    item.received_bytes(),
+                    item.total_bytes(),
+                );
+            }
+            if complete || canceled || interrupted {
+                self.waker.engine_wake();
+            }
+        }
     }
 }
 
@@ -2678,11 +2896,67 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{cert_error_message, should_navigate_to_session};
+    use super::{
+        cert_error_message, sanitize_download_name, should_navigate_to_session,
+        unique_download_path,
+    };
 
     const A: &str = "https://www.youtube.com/";
     const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
     const C: &str = "https://github.com/new-Sinote/continue";
+
+    #[test]
+    fn download_name_sanitization_strips_paths_and_invalid_chars() {
+        assert_eq!(sanitize_download_name("probe-file.txt"), "probe-file.txt");
+        assert_eq!(
+            sanitize_download_name("../../evil-probe.txt"),
+            "evil-probe.txt"
+        );
+        assert_eq!(sanitize_download_name("..\\..\\evil.txt"), "evil.txt");
+        assert_eq!(sanitize_download_name("C:\\Users\\x\\file.txt"), "file.txt");
+        assert_eq!(sanitize_download_name("rep:ort?.txt"), "rep_ort_.txt");
+        assert_eq!(sanitize_download_name("a<b>c|d\"e.txt"), "a_b_c_d_e.txt");
+        assert_eq!(sanitize_download_name(""), "download");
+        assert_eq!(sanitize_download_name("..."), "download");
+        assert_eq!(
+            sanitize_download_name("  spaced name.txt  "),
+            "spaced name.txt"
+        );
+        assert_eq!(sanitize_download_name("trailing/"), "download");
+        // Windows reserved device names get a leading underscore.
+        assert_eq!(sanitize_download_name("CON"), "_CON");
+        assert_eq!(sanitize_download_name("con.txt"), "_con.txt");
+        assert_eq!(sanitize_download_name("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize_download_name("COM1.dat"), "_COM1.dat");
+        assert_eq!(sanitize_download_name("console.txt"), "console.txt");
+        // Bidi override cannot disguise the extension.
+        assert_eq!(
+            sanitize_download_name("report\u{202e}txt.exe"),
+            "report_txt.exe"
+        );
+    }
+
+    #[test]
+    fn unique_download_path_numbers_collisions() {
+        let dir =
+            std::env::temp_dir().join(format!("tessera-download-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Reservation is atomic: each call creates its file, so the next
+        // call for the same name must number upward.
+        let first = unique_download_path(&dir, "probe.txt");
+        assert_eq!(first, dir.join("probe.txt"));
+        assert!(first.exists(), "reservation creates the file");
+        assert_eq!(
+            unique_download_path(&dir, "probe.txt"),
+            dir.join("probe (1).txt")
+        );
+        assert_eq!(
+            unique_download_path(&dir, "probe.txt"),
+            dir.join("probe (2).txt")
+        );
+        assert_eq!(unique_download_path(&dir, "README"), dir.join("README"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cert_error_message_names_host_and_blocked_connection() {

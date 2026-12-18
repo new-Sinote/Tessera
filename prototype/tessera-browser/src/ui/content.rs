@@ -326,8 +326,8 @@ impl TesseraApp {
                     InternalPage::Downloads => self.placeholder_page(
                         ui,
                         "Downloads",
-                        "Downloads are not implemented yet.",
-                        "Nothing has been downloaded, and links that request a file download are not saved yet.",
+                        "Files downloaded from web pages are saved in your Downloads folder.",
+                        "A downloads library is not implemented yet, so downloaded files are not listed here.",
                     ),
                 }
             },
@@ -1058,7 +1058,7 @@ impl TesseraApp {
                         ui.available_width(),
                     );
                     ui.add_space(6.0);
-                    let limits = "Prototype limits: CEF runs with its Windows sandbox disabled (no sandbox bootstrap is configured), native shell menus, dialogs and file pickers are not implemented, page content is not exposed to screen readers (AccessKit version mismatch), and memory saver, content blocking, extensions and downloads are not implemented.".to_owned();
+                    let limits = "Prototype limits: CEF runs with its Windows sandbox disabled (no sandbox bootstrap is configured), native shell menus, dialogs and file pickers are not implemented, page content is not exposed to screen readers (AccessKit version mismatch), and memory saver, content blocking and extensions are not implemented. Downloads save to your Downloads folder; a downloads library arrives later.".to_owned();
                     paragraph(
                         ui,
                         &limits,
@@ -1287,7 +1287,7 @@ impl TesseraApp {
                                     "CEF runs with its Windows sandbox disabled in this prototype; the sandbox bootstrap is not configured.".to_owned(),
                                     "Native browser overlays are owned by the CEF child window and cannot be covered by egui overlays, tooltips or menus.".to_owned(),
                                     "Page content is not exposed to the shell's screen readers (AccessKit version mismatch between egui and the engine).".to_owned(),
-                                    "Memory saver, content blocking, extensions and downloads are not wired yet.".to_owned(),
+                                    "Memory saver, content blocking and extensions are not wired yet. Downloads save to your Downloads folder.".to_owned(),
                                 ];
                                 for line in &limits {
                                     bullet(ui, &p, line);

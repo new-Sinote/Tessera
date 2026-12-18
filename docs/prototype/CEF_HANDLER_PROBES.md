@@ -328,3 +328,36 @@ Allow; presentable-entry selection (first entry for the active tab) in
 both queues so a background tab's prompt cannot hide a foreground one.
 Sequence re-verified live after the refactor (media deny/re-prompt/
 allow, JS alert regression).
+
+## M1 Task 6: DownloadHandler — sanitized save to Downloads (2026-12-18)
+
+Fixture: `download-probe.html` (blob downloads with normal, traversal,
+and bad-character names). Sys-doc semantics used: Alloy's default
+`on_before_download` handling is *cancel*, so without a handler every
+download silently fails; `can_download` 1=proceed; `cont(path, 0)`
+continues to an explicit path with no Save-As dialog. Probe log behind
+`TESSERA_DOWNLOAD_PROBE=1`.
+
+**Implementation:** `can_download` always proceeds (scheme/type gating
+relies on Chromium policy in M1; revisit with M4 UI). `on_before_download`
+sanitizes the suggested name (strip path components, replace
+Windows-invalid/control/bidi-format characters, trim edge dots/spaces,
+120-char cap, `download` fallback, `_` prefix for reserved device names
+like CON/NUL.txt/COM1), reserves a collision-free path atomically with
+`create_new` (` (1)`, ` (2)`, … — also defeats pre-planted symlink
+candidates), and continues with `show_dialog=0` into
+`%USERPROFILE%\Downloads` (settings override deferred to M4). Directory
+creation failure cancels the download instead of handing CEF an
+unwritable path. `on_download_updated` logs progress behind the probe
+flag and wakes the shell only on terminal states (no M1 UI consumer;
+the M4 downloads library will read state).
+
+**Live-verified:** blob download → `Downloads\probe-file.txt` with
+correct content and `complete=true` in updated logs; second click →
+`probe-file (1).txt`; traversal and bad-char names arrived from
+Chromium already partly sanitized (`_.._evil-probe.txt`,
+`rep_ort_.txt`) and landed inside Downloads — no parent-directory
+escape (our sanitizer is the second, unit-tested layer). Post-review
+re-verification after atomic reservation: content still lands
+correctly. Stale "downloads not implemented" shell copy updated in the
+same commit. Test files cleaned up after each run.

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>download-probe</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #10202a;
+    color: #f4f7fa;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { position: absolute; left: 40px; top: 8px; margin: 0; font-size: 32px; }
+  button {
+    display: block;
+    position: absolute; left: 40px; width: 320px; height: 64px;
+    background: #20ccb1; color: #07151a; border: 0; border-radius: 6px;
+    font-size: 22px; font-weight: 700; text-align: center;
+    line-height: 64px; cursor: pointer;
+    font-family: inherit;
+    box-sizing: border-box;
+  }
+  #log {
+    position: absolute; left: 40px; top: 430px; width: 640px; min-height: 120px;
+    background: #0a1620; color: #f4f7fa; border: 1px solid #2a4a5a; border-radius: 6px;
+    font-family: monospace; font-size: 16px; padding: 12px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <h1>Download Probe</h1>
+  <button id="btn-blob" style="top: 70px;" onclick="doDownload('probe-file.txt');">BLOB-DOWNLOAD</button>
+  <button id="btn-traversal" style="top: 160px;" onclick="doDownload('../../evil-probe.txt');">TRAVERSAL-NAME</button>
+  <button id="btn-badchars" style="top: 250px;" onclick="doDownload('rep:ort?.txt');">BAD-CHARS</button>
+  <div id="log"></div>
+  <script>
+    var logEl = document.getElementById('log');
+    function appendLog(line) {
+      logEl.textContent += line + '\n';
+    }
+    function doDownload(name) {
+      appendLog('downloading as ' + name);
+      document.title = 'DOWNLOAD_STARTED';
+      var blob = new Blob(['hello download probe\n'], { type: 'text/plain' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function() { URL.revokeObjectURL(url); }, 4000);
+    }
+    window.addEventListener('load', function() {
+      appendLog('ready');
+    });
+  </script>
+</body>
+</html>
