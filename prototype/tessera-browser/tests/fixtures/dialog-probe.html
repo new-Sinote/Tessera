@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>dialog-probe</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #10202a;
+    color: #f4f7fa;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { position: absolute; left: 40px; top: 8px; margin: 0; font-size: 32px; }
+  button {
+    display: block;
+    position: absolute; left: 40px; width: 320px; height: 64px;
+    background: #20ccb1; color: #07151a; border: 0; border-radius: 6px;
+    font-size: 22px; font-weight: 700; text-align: center;
+    line-height: 64px; cursor: pointer;
+    font-family: inherit;
+    box-sizing: border-box;
+  }
+  input[type="file"] {
+    position: absolute; left: 40px; top: 430px; width: 320px;
+    font-size: 18px; color: #f4f7fa;
+  }
+  #log {
+    position: absolute; left: 40px; top: 500px; width: 640px; min-height: 120px;
+    background: #0a1620; color: #f4f7fa; border: 1px solid #2a4a5a; border-radius: 6px;
+    font-family: monospace; font-size: 16px; padding: 12px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <h1>Dialog Probe</h1>
+  <button id="btn-alert" style="top: 70px;" onclick="doAlert();">ALERT</button>
+  <button id="btn-confirm" style="top: 160px;" onclick="doConfirm();">CONFIRM</button>
+  <button id="btn-prompt" style="top: 250px;" onclick="doPrompt();">PROMPT</button>
+  <button id="btn-unload" style="top: 340px;" onclick="armUnload();">ARM-UNLOAD-NAV</button>
+  <input type="file" id="file-input">
+  <div id="log"></div>
+  <script>
+    var logEl = document.getElementById('log');
+    function appendLog(line) {
+      logEl.textContent += line + '\n';
+    }
+    function setResult(title, line) {
+      document.title = title;
+      appendLog(line);
+    }
+    function doAlert() {
+      appendLog('calling alert');
+      alert('Probe alert message');
+      setResult('ALERT_DONE', 'alert returned');
+    }
+    function doConfirm() {
+      appendLog('calling confirm');
+      var r = confirm('Probe confirm message');
+      setResult('CONFIRM_' + r, 'confirm returned ' + r);
+    }
+    function doPrompt() {
+      appendLog('calling prompt');
+      var r = prompt('Probe prompt message', 'default-text');
+      setResult('PROMPT_' + r, 'prompt returned ' + r);
+    }
+    function armUnload() {
+      appendLog('arming beforeunload, navigating in 300ms');
+      window.onbeforeunload = function(event) {
+        event.preventDefault();
+        event.returnValue = 'Leave this page?';
+        appendLog('beforeunload fired');
+        return 'Leave this page?';
+      };
+      setTimeout(function() { window.location.href = '/popup-echo.html'; }, 300);
+    }
+    document.getElementById('file-input').addEventListener('change', function(event) {
+      var f = event.target.files[0];
+      setResult('FILE_DONE', 'file selected ' + (f ? f.name : '(none)'));
+    });
+    window.addEventListener('load', function() {
+      appendLog('ready');
+    });
+  </script>
+</body>
+</html>

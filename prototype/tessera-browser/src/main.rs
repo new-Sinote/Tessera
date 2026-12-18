@@ -52,6 +52,8 @@ pub enum UserEvent {
         activate: bool,
     },
     PageClosedTab(u64),
+    JsDialog(crate::engine::JsDialogEvent),
+    JsDialogCancelled(u64),
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -107,6 +109,8 @@ impl ApplicationHandler<UserEvent> for App {
                 activate,
             } => runtime.on_open_popup_tab(tab_id, opener_tab_id, url, activate),
             UserEvent::PageClosedTab(tab_id) => runtime.on_page_closed_tab(tab_id),
+            UserEvent::JsDialog(event) => runtime.on_js_dialog(event),
+            UserEvent::JsDialogCancelled(request_id) => runtime.on_js_dialog_cancelled(request_id),
         }
     }
 
@@ -225,6 +229,17 @@ impl Runtime {
 
     fn on_page_closed_tab(&mut self, tab_id: u64) {
         self.app.handle_page_closed_tab(&self.egui.egui_ctx, tab_id);
+        self.window.request_redraw();
+    }
+
+    fn on_js_dialog(&mut self, event: crate::engine::JsDialogEvent) {
+        self.app.handle_js_dialog(&self.egui.egui_ctx, event);
+        self.window.request_redraw();
+    }
+
+    fn on_js_dialog_cancelled(&mut self, request_id: u64) {
+        self.app
+            .handle_js_dialog_cancelled(&self.egui.egui_ctx, request_id);
         self.window.request_redraw();
     }
 

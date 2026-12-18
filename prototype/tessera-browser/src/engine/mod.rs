@@ -108,14 +108,16 @@ impl UiWaker {
         }
     }
 
-    fn send(&self, event: UserEvent) {
+    fn send(&self, event: UserEvent) -> bool {
         let result = match self.proxy.lock() {
             Ok(proxy) => proxy.send_event(event),
             Err(poisoned) => poisoned.into_inner().send_event(event),
         };
-        if result.is_err() && !self.shutting_down.load(Ordering::Acquire) {
+        let sent = result.is_ok();
+        if !sent && !self.shutting_down.load(Ordering::Acquire) {
             eprintln!("tessera: failed to wake event loop");
         }
+        sent
     }
 
     pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
@@ -147,6 +149,41 @@ impl UiWaker {
     pub fn page_closed_tab(&self, tab_id: u64) {
         self.send(UserEvent::PageClosedTab(tab_id));
     }
+
+    /// Hand a custom JS dialog request to the shell. Called from CEF's UI
+    /// thread inside `on_jsdialog`/`on_before_unload_dialog` (returns 1).
+    /// Returns false when the event loop is already gone, so the caller
+    /// can roll back the registration instead of stranding the dialog.
+    pub fn js_dialog(&self, event: JsDialogEvent) -> bool {
+        self.send(UserEvent::JsDialog(event))
+    }
+
+    /// Tell the shell CEF cancelled a pending JS dialog (tab navigation /
+    /// dialog-state reset) so its prompt UI can be dismissed.
+    pub fn js_dialog_cancelled(&self, request_id: u64) {
+        self.send(UserEvent::JsDialogCancelled(request_id));
+    }
+}
+
+/// Which kind of page dialog the shell should present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsDialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+    BeforeUnload { is_reload: bool },
+}
+
+/// A JS dialog request handed from CEF's UI thread to the shell UI thread.
+/// Plain `Send` data; the CEF callback itself stays engine-side.
+#[derive(Debug, Clone)]
+pub struct JsDialogEvent {
+    pub request_id: u64,
+    pub tab_id: u64,
+    pub kind: JsDialogKind,
+    pub message: String,
+    pub default_text: String,
+    pub origin: String,
 }
 
 /// Shell-level keyboard shortcuts forwarded by the native engine while the
@@ -269,6 +306,19 @@ impl Engine {
         self.inner.reload_tab(tab_id);
     }
 
+    /// Answer a pending custom JS dialog. Called on the winit thread; the
+    /// CEF callback continuation runs on CEF's UI thread via a posted task.
+    pub fn answer_js_dialog(
+        &mut self,
+        request_id: u64,
+        tab_id: u64,
+        success: bool,
+        user_input: Option<String>,
+    ) {
+        self.inner
+            .answer_js_dialog(request_id, tab_id, success, user_input);
+    }
+
     pub fn paint_active_content(&mut self, ui: &mut Ui, content_rect: egui::Rect) {
         self.inner.paint_active_content(ui, content_rect);
     }
@@ -279,6 +329,17 @@ impl Engine {
 
     pub fn sync_focus_from_egui(&mut self, ctx: &egui::Context) {
         self.inner.sync_focus_from_egui(ctx);
+    }
+
+    /// Move OS keyboard focus to the shell window (see CEF impl). Called on
+    /// the winit thread when a JS dialog opens.
+    pub fn focus_shell(&self) {
+        self.inner.focus_shell();
+    }
+
+    /// Hand keyboard ownership back to the page after a prompt dialog.
+    pub fn restore_page_focus(&mut self) {
+        self.inner.restore_page_focus();
     }
 
     /// Route a winit window event; returns true when the page content area

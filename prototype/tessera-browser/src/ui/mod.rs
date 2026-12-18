@@ -11,10 +11,11 @@ use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{
     parse_omnibox, shell_url_for_target, NavigationTarget, Session, NEWTAB_URL, SETTINGS_URL,
 };
-use crate::engine::Engine;
+use crate::engine::{Engine, JsDialogEvent, JsDialogKind};
 use crate::platform::{self, PlatformInfo};
 use crate::theme::{self, Metrics, Palette};
 use egui::{self, Context, CornerRadius, Key, Modifiers, Sense, Stroke, Ui};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// Stable egui id of the omnibox text field (shared with the toolbar and with
@@ -58,6 +59,20 @@ pub enum ToastKind {
     Error,
 }
 
+/// A pending custom JS dialog presented by the shell. The engine holds the
+/// CEF callback; answering pops the front request and continues it.
+#[derive(Debug, Clone)]
+pub struct JsDialogRequest {
+    pub(super) request_id: u64,
+    pub(super) tab_id: u64,
+    pub(super) kind: JsDialogKind,
+    pub(super) message: String,
+    pub(super) origin: String,
+    pub(super) prompt_text: String,
+    pub(super) prompt_focused: bool,
+    pub(super) focus_given: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub message: String,
@@ -85,6 +100,7 @@ pub struct TesseraApp {
     /// gaining focus (click or Ctrl+L): the next text entry replaces the URL.
     pub(super) omnibox_select_all: bool,
     pub(super) newtab_query: String,
+    pub(super) js_dialogs: VecDeque<JsDialogRequest>,
     pub(super) toast: Option<Toast>,
     pub(super) save_state: SaveState,
     pub(super) save_error: Option<String>,
@@ -137,6 +153,7 @@ impl TesseraApp {
             focus_omnibox: false,
             omnibox_select_all: false,
             newtab_query: String::new(),
+            js_dialogs: VecDeque::new(),
             toast: None,
             save_state: SaveState::Idle,
             save_error: None,
@@ -323,6 +340,269 @@ impl TesseraApp {
             self.refresh_omnibox_from_tab();
         }
         ctx.request_repaint();
+    }
+
+    /// Queue a custom JS dialog request from the engine. The CEF child
+    /// HWND is suspended engine-side while any dialog is pending, so the
+    /// egui window painted by `paint_js_dialog` is not covered by the page.
+    pub(crate) fn handle_js_dialog(&mut self, ctx: &Context, event: JsDialogEvent) {
+        self.js_dialogs.push_back(JsDialogRequest {
+            request_id: event.request_id,
+            tab_id: event.tab_id,
+            kind: event.kind,
+            message: event.message,
+            origin: event.origin,
+            prompt_text: event.default_text,
+            prompt_focused: false,
+            focus_given: false,
+        });
+        // The CEF child held OS focus; hand it to the shell so prompt
+        // typing and Enter/Esc reach egui while the child is hidden — but
+        // only when this dialog belongs to the tab being viewed. A
+        // background tab's dialog waits silently for its tab to activate.
+        if self
+            .session
+            .active_tab()
+            .is_some_and(|tab| tab.id == event.tab_id)
+        {
+            self.engine.focus_shell();
+            if let Some(front) = self.js_dialogs.back_mut() {
+                front.focus_given = true;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// CEF cancelled a pending dialog (navigation/reset/close): dismiss it
+    /// without answering — the engine already completed its callback.
+    pub(crate) fn handle_js_dialog_cancelled(&mut self, ctx: &Context, request_id: u64) {
+        let removed_prompt = self
+            .js_dialogs
+            .iter()
+            .any(|req| req.request_id == request_id && matches!(req.kind, JsDialogKind::Prompt));
+        self.js_dialogs.retain(|req| req.request_id != request_id);
+        if removed_prompt {
+            ctx.memory_mut(|memory| {
+                memory.surrender_focus(egui::Id::unique(("tessera_jsdialog_prompt", request_id)));
+            });
+            self.engine.restore_page_focus();
+        }
+    }
+
+    fn answer_front_js_dialog(&mut self, ctx: &Context, expected_id: u64, success: bool) {
+        let Some(req) = self.js_dialogs.pop_front() else {
+            return;
+        };
+        if req.request_id != expected_id {
+            // Queue changed under us this frame; put it back untouched.
+            self.js_dialogs.push_front(req);
+            return;
+        }
+        let user_input = if success && matches!(req.kind, JsDialogKind::Prompt) {
+            // Surrender egui focus and hand keyboard ownership back to the
+            // page explicitly, or typing after the prompt goes nowhere.
+            ctx.memory_mut(|memory| {
+                memory.surrender_focus(egui::Id::unique((
+                    "tessera_jsdialog_prompt",
+                    req.request_id,
+                )));
+            });
+            self.engine.restore_page_focus();
+            Some(req.prompt_text)
+        } else {
+            None
+        };
+        self.engine
+            .answer_js_dialog(req.request_id, req.tab_id, success, user_input);
+    }
+
+    /// Modal keyboard precedence at frame start: while a dialog for the
+    /// active tab is up, Enter/Esc answer it (consumed, so the toolbar's
+    /// own Enter handling and shell shortcuts cannot also fire), and shell
+    /// shortcuts are suppressed until it is answered. Returns true when a
+    /// dialog is currently modal.
+    fn consume_dialog_keys(&mut self, ctx: &Context) -> bool {
+        let valid_tabs: Vec<u64> = self
+            .session
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+            .collect();
+        self.js_dialogs
+            .retain(|req| valid_tabs.contains(&req.tab_id));
+        let Some(front) = self.js_dialogs.front().cloned() else {
+            return false;
+        };
+        let active_id = self.session.active_tab().map(|tab| tab.id);
+        if Some(front.tab_id) != active_id {
+            return false;
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.answer_front_js_dialog(ctx, front.request_id, true);
+        } else if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            let success = matches!(front.kind, JsDialogKind::Alert);
+            self.answer_front_js_dialog(ctx, front.request_id, success);
+        }
+        true
+    }
+
+    fn paint_js_dialog(&mut self, ctx: &Context) {
+        // Tab closed while its dialog was pending: drop the prompt. The
+        // engine drops its callback in on_before_close/reset as well.
+        let valid_tabs: Vec<u64> = self
+            .session
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+            .collect();
+        self.js_dialogs
+            .retain(|req| valid_tabs.contains(&req.tab_id));
+        let Some(mut req) = self.js_dialogs.front().cloned() else {
+            return;
+        };
+        // Only present the dialog for the tab being viewed. A background
+        // tab's dialog stays queued (its JS remains blocked, as in other
+        // browsers) until the user activates that tab — it must not steal
+        // focus or queue-jump a foreground dialog.
+        let active_id = self.session.active_tab().map(|tab| tab.id);
+        if Some(req.tab_id) != active_id {
+            return;
+        }
+        if !req.focus_given {
+            self.engine.focus_shell();
+            req.focus_given = true;
+        }
+        let palette = self.palette.clone();
+        let mut answer: Option<bool> = None;
+        // Enter/Esc are consumed at frame start (consume_dialog_keys);
+        // only button clicks answer from here.
+        let heading = match req.kind {
+            JsDialogKind::Alert => "Message",
+            JsDialogKind::Confirm => "Confirm",
+            JsDialogKind::Prompt => "Prompt",
+            JsDialogKind::BeforeUnload { .. } => "Leave page",
+        };
+        egui::Window::new(heading)
+            .id(egui::Id::unique(("tessera_jsdialog", req.request_id)))
+            .title_bar(true)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                if !req.origin.is_empty() {
+                    let shown =
+                        widgets::ellipsize(ui.painter(), &req.origin, theme::font(11.5), 340.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::new(340.0, 18.0), Sense::hover());
+                    ui.painter().text(
+                        rect.min,
+                        egui::Align2::LEFT_TOP,
+                        shown,
+                        theme::font(11.5),
+                        palette.text_secondary,
+                    );
+                    ui.add_space(4.0);
+                }
+                if !req.message.is_empty() {
+                    // Cap page-controlled message length so a hostile page
+                    // cannot grow the window past the viewport.
+                    let shown_message: String = if req.message.chars().count() > 2000 {
+                        let truncated: String = req.message.chars().take(2000).collect();
+                        format!("{truncated}…")
+                    } else {
+                        req.message.clone()
+                    };
+                    widgets::paragraph(
+                        ui,
+                        &shown_message,
+                        theme::font(13.0),
+                        palette.text_primary,
+                        340.0,
+                    );
+                    ui.add_space(10.0);
+                }
+                if matches!(req.kind, JsDialogKind::Prompt) {
+                    let out = egui::TextEdit::singleline(&mut req.prompt_text)
+                        .id(egui::Id::unique((
+                            "tessera_jsdialog_prompt",
+                            req.request_id,
+                        )))
+                        .font(theme::font(13.0))
+                        .text_color(palette.text_primary)
+                        .background_color(palette.surface)
+                        .desired_width(340.0)
+                        .show(ui);
+                    if !req.prompt_focused {
+                        out.response.request_focus();
+                        req.prompt_focused = true;
+                    }
+                    ui.add_space(14.0);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let confirm_label = match req.kind {
+                        JsDialogKind::BeforeUnload { is_reload: true } => "Reload",
+                        JsDialogKind::BeforeUnload { is_reload: false } => "Leave page",
+                        _ => "OK",
+                    };
+                    if widgets::button(
+                        ui,
+                        &palette,
+                        confirm_label,
+                        None,
+                        widgets::ButtonKind::Primary,
+                    )
+                    .clicked()
+                    {
+                        answer = Some(true);
+                    }
+                    if !matches!(req.kind, JsDialogKind::Alert) {
+                        ui.add_space(10.0);
+                        let cancel_label = match req.kind {
+                            JsDialogKind::BeforeUnload { .. } => "Stay",
+                            _ => "Cancel",
+                        };
+                        if widgets::button(
+                            ui,
+                            &palette,
+                            cancel_label,
+                            None,
+                            widgets::ButtonKind::Secondary,
+                        )
+                        .clicked()
+                        {
+                            answer = Some(false);
+                        }
+                    }
+                });
+            });
+        // Write edited prompt text/focus back unless this frame answered.
+        match answer {
+            Some(success) => {
+                if let Some(front) = self.js_dialogs.front_mut() {
+                    if front.request_id == req.request_id {
+                        front.prompt_text = req.prompt_text;
+                    }
+                }
+                self.answer_front_js_dialog(ctx, req.request_id, success);
+            }
+            None => {
+                if let Some(front) = self.js_dialogs.front_mut() {
+                    if front.request_id == req.request_id {
+                        front.prompt_text = req.prompt_text;
+                        front.prompt_focused = req.prompt_focused;
+                        front.focus_given = req.focus_given;
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn close_active_tab(&mut self, ctx: &Context) {
@@ -554,7 +834,12 @@ impl TesseraApp {
         if self.sync_engine_to_session() {
             ctx.request_repaint();
         }
-        self.handle_shortcuts(&ctx);
+        // While a JS dialog for the active tab is modal, its Enter/Esc
+        // are consumed here and shell shortcuts stay out of the way.
+        let dialog_modal = self.consume_dialog_keys(&ctx);
+        if !dialog_modal {
+            self.handle_shortcuts(&ctx);
+        }
         self.sync_omnibox(&ctx);
 
         let palette = self.palette.clone();
@@ -601,6 +886,7 @@ impl TesseraApp {
         );
 
         self.paint_toast(&ctx);
+        self.paint_js_dialog(&ctx);
 
         // Reconcile once more so UI commands from this frame (tab switches,
         // navigations, Space changes) take effect before IME/cursor sync.

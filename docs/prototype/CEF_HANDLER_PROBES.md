@@ -1,4 +1,4 @@
-# CEF Handler Probes — M1 Task 1: Popup Behaviour
+# CEF Handler Probes — M1 (popup, dialogs, …)
 
 **Date:** 2026-12-18 · **Build:** debug, CEF 158.1.1 (bindings
 `cef-158.1.1+158.0.7`), probe logging enabled via `TESSERA_POPUP_PROBE=1`
@@ -167,3 +167,65 @@ ignored; CURRENT_TAB/SINGLETON/SWITCH_TO_TAB/SAVE_TO_DISK dispositions
 are cancelled (no current-tab navigation fallback — ordinary same-tab
 link clicks do not route through this callback); named-window reuse
 relies on Chromium's internal handling (verified above).
+
+## M1 Task 3: JS dialogs + file dialog (probed 2026-12-18)
+
+Fixture: `tests/fixtures/dialog-probe.html` (ALERT / CONFIRM / PROMPT /
+ARM-UNLOAD-NAV buttons writing results into `document.title`, plus a file
+input). Probe method: logging-only handlers returning 0 behind
+`TESSERA_DIALOG_PROBE=1`, then the custom implementation.
+
+**CEF defaults observed:** `alert`/`confirm`/`prompt` show Chromium's
+Views dialog in-page ("127.0.0.1:8765 says", correct results: confirm
+true on Enter, prompt returns the default text). `on_before_unload`
+shows a separate native top-level "Leave site?" window (Enter=leave,
+Esc=stay). The file dialog (mode `FILE_DIALOG_OPEN`, default path the
+user profile dir, filters present) is the native Windows picker;
+Esc cancels with no `change` event. All defaults *function*, but none
+is Tessera UI, the unload dialog is a loose top-level window, and a
+custom dialog gives correct cancellation/lifecycle control without
+blocking the CEF UI thread — so JS dialogs were implemented custom and
+the file picker default explicitly accepted.
+
+**Implementation:** `CefJsDialogHandler::on_jsdialog` /
+`on_before_unload_dialog` store the callback clone in a registry keyed
+by a fresh request id, set `SharedState.dialog_suspended` (child HWND
+hidden + page focus suppressed so the hidden child cannot retake OS
+focus), wake the shell, and return 1. The shell paints a centered egui
+window (origin line, message, prompt field for `prompt()`, Enter=OK,
+Esc=cancel; Leave/Stay for unload) and answers via a posted CEF
+UI-thread task that calls `callback.cont`. A second dialog for the same
+tab while one is pending is suppressed (`suppress_message=1`, return
+0). `on_reset_dialog_state` completes pending callbacks with
+`cont(0)` (bindings are silent on this obligation; completing as
+cancelled keeps renderer JS from hanging — verified live: omnibox
+navigation with a prompt open completes and loads the new page).
+`on_dialog_closed` drops any still-pending callback without `cont`.
+The registry entry is always removed before `cont` runs, so a
+continuation that synchronously re-enters a handler cannot deadlock.
+Focus: opening a dialog calls `focus_shell()` (winit-thread
+`SetFocus` on the parent) — without it, keystrokes went to the hidden
+child and Enter/Esc/prompt-typing never reached egui (MISTAKES 41).
+
+**Live-verified (managed build):** alert→Enter returns and JS continues
+(`ALERT_DONE`); confirm→Escape yields `CONFIRM_false`; prompt with
+pasted text yields `PROMPT_hello-probe`; beforeunload Escape stays on
+the page, Enter leaves to the echo page; prompt-open + omnibox
+navigation completes via reset; file input opens the native picker and
+Esc cancels cleanly; instance exits cleanly afterwards.
+
+**Accepted default:** file dialog returns 0 from an explicit
+`CefDialogHandler` (native Windows picker). Building a custom egui
+file picker is out of scope and strictly worse; revisit only if the
+native picker misbehaves.
+
+Independent-review fixes applied before commit: a stale answer task no
+longer clears a newer dialog's suspension (only the owning task clears);
+dialogs for background tabs are not presented (they stay queued until
+their tab activates); Enter/Esc are consumed at frame start so the
+toolbar/shortcuts cannot double-fire, and shell shortcuts are
+suppressed while modal; dismissing a prompt explicitly restores page
+keyboard ownership (`FocusState::on_dialog_dismissed`); the
+beforeunload fallback is a deliberate `cont(0)` stay, never CEF's
+native window; registration rolls back if the shell event loop is
+already gone. Full sequence re-verified live after the refactor.

@@ -82,6 +82,15 @@ impl FocusState {
         self.egui_focus = false;
     }
 
+    /// A shell JS dialog (prompt) that took egui focus was dismissed:
+    /// hand keyboard ownership explicitly back to the page, mirroring an
+    /// address-bar submit. Without this, typing after a `prompt()` goes
+    /// nowhere until the user clicks the page.
+    pub fn on_dialog_dismissed(&mut self) {
+        self.owner = FocusOwner::Page;
+        self.egui_focus = false;
+    }
+
     /// Switching tabs hides/unfocuses the old page and focuses the new one.
     pub fn on_tab_switch(&mut self) {
         self.owner = FocusOwner::Page;
@@ -169,6 +178,20 @@ mod tests {
         focus.on_tab_switch();
         assert_eq!(focus.owner(), FocusOwner::Page);
         assert!(!focus.egui_has_focus());
+        assert!(focus.page_has_keyboard());
+    }
+
+    #[test]
+    fn dialog_dismissed_restores_page_keyboard_after_prompt() {
+        let mut focus = FocusState::new();
+        focus.on_window_focus(true);
+        focus.on_page_click();
+        // prompt() takes egui focus...
+        focus.on_egui_focus(true);
+        assert!(!focus.page_has_keyboard());
+        // ...and dismissing it hands the keyboard back explicitly.
+        focus.on_dialog_dismissed();
+        assert_eq!(focus.owner(), FocusOwner::Page);
         assert!(focus.page_has_keyboard());
     }
 

@@ -26,7 +26,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,7 @@ use winit::window::Window;
 use super::focus::FocusState;
 use super::geometry::ViewportGeometry;
 use super::ActiveViewState;
-use super::{same_url, ShellShortcut, UiWaker};
+use super::{same_url, JsDialogEvent, JsDialogKind, ShellShortcut, UiWaker};
 
 const CEF_DISPLAY_VERSION: &str = "158.1.1";
 
@@ -175,6 +175,10 @@ struct SharedState {
     programmatic_focus: bool,
     focus_epoch: u64,
     reset_scroll_on_load: bool,
+    /// A custom JS dialog is open for this tab: the CEF child HWND is
+    /// hidden so the shell's egui dialog (which the native child would
+    /// cover) is visible and interactive.
+    dialog_suspended: bool,
     /// Session URL seen at the previous reconcile. Lets reconcile tell a
     /// shell-initiated navigation (session URL changed: omnibox, back/forward)
     /// apart from a page-initiated one (CEF `current_url` changed on a link
@@ -205,6 +209,7 @@ impl Default for SharedState {
             programmatic_focus: false,
             focus_epoch: 0,
             reset_scroll_on_load: false,
+            dialog_suspended: false,
             last_session_url: None,
         }
     }
@@ -383,6 +388,291 @@ wrap_client! {
                 Arc::clone(&self.shared),
                 self.waker.clone(),
             ))
+        }
+
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(CefJsDialogHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn dialog_handler(&self) -> Option<DialogHandler> {
+            Some(CefDialogHandler::new(self.tab_id))
+        }
+    }
+}
+
+/// Pending custom JS dialog callbacks: request_id -> (tab_id, callback).
+/// The callback is a refcounted CEF continuation (Clone + Send); it is
+/// executed exactly once — by the shell answer task, or cancelled with
+/// success=0 on dialog-state reset — and removed from the map first so a
+/// `cont` that synchronously re-enters a handler cannot deadlock on the
+/// registry lock.
+static JS_DIALOG_CALLBACKS: OnceLock<Mutex<HashMap<u64, (u64, JsdialogCallback)>>> =
+    OnceLock::new();
+static NEXT_JS_DIALOG_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+fn lock_js_dialog_callbacks(
+) -> std::sync::MutexGuard<'static, HashMap<u64, (u64, JsdialogCallback)>> {
+    let callbacks = JS_DIALOG_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
+    match callbacks.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Register a custom JS dialog: store the callback clone, suspend the
+/// tab's child HWND, and hand the request to the shell. Returns false when
+/// there is no callback to continue or a dialog is already pending for the
+/// tab (the caller then suppresses/falls back instead).
+fn begin_js_dialog(
+    tab_id: u64,
+    shared: &Arc<Mutex<SharedState>>,
+    waker: &UiWaker,
+    mut event: JsDialogEvent,
+    callback: Option<&mut JsdialogCallback>,
+) -> bool {
+    let Some(callback) = callback else {
+        return false;
+    };
+    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return false;
+    }
+    event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
+    {
+        // Single lock acquisition for check-then-insert. (CEF serializes
+        // these handlers on its UI thread, but one guard makes the
+        // invariant local instead of relying on that.)
+        let mut callbacks = lock_js_dialog_callbacks();
+        if callbacks.values().any(|(owner, _)| *owner == tab_id) {
+            return false;
+        }
+        callbacks.insert(event.request_id, (tab_id, callback.clone()));
+    }
+    lock_state(shared).dialog_suspended = true;
+    let request_id = event.request_id;
+    if !waker.js_dialog(event) {
+        // Event loop already gone: roll back so renderer JS is not left
+        // blocked on a dialog nobody will ever present or answer.
+        lock_js_dialog_callbacks().remove(&request_id);
+        lock_state(shared).dialog_suspended = false;
+        return false;
+    }
+    true
+}
+
+/// Remove every pending dialog callback for a tab (reset/close paths).
+/// Returns them with the lock already dropped by the caller taking the
+/// returned vec, so `cont` calls made afterwards cannot deadlock.
+fn take_js_dialogs_for_tab(tab_id: u64) -> Vec<(u64, JsdialogCallback)> {
+    let mut callbacks = lock_js_dialog_callbacks();
+    let ids: Vec<u64> = callbacks
+        .iter()
+        .filter(|(_, (owner, _))| *owner == tab_id)
+        .map(|(id, _)| *id)
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| callbacks.remove(&id).map(|(_, cb)| (id, cb)))
+        .collect()
+}
+
+/// Temporary dialog-probe logging switch (`TESSERA_DIALOG_PROBE=1`).
+static DIALOG_PROBE: OnceLock<bool> = OnceLock::new();
+
+fn dialog_probe_enabled() -> bool {
+    *DIALOG_PROBE.get_or_init(|| std::env::var_os("TESSERA_DIALOG_PROBE").is_some())
+}
+
+wrap_jsdialog_handler! {
+    struct CefJsDialogHandler {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            message_text: Option<&CefString>,
+            default_prompt_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            suppress_message: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let message = message_text.map(CefString::to_string).unwrap_or_default();
+            let default_text = default_prompt_text
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            let origin = origin_url.map(CefString::to_string).unwrap_or_default();
+            if dialog_probe_enabled() {
+                eprintln!(
+                    "DIALOG_PROBE jsdialog tab={} origin={} type={:?} message={} default={}",
+                    self.tab_id, origin, dialog_type, message, default_text,
+                );
+            }
+            // Custom dialog: register the callback and hand the request to
+            // the shell (return 1); the shell answers later and the CEF
+            // continuation runs from a posted UI-thread task — this handler
+            // never blocks waiting for the user. A second dialog for the
+            // same tab while one is pending is suppressed (the documented
+            // anti-spam path) instead of executed immediately.
+            let kind = match dialog_type.get_raw() {
+                1 => JsDialogKind::Confirm,
+                2 => JsDialogKind::Prompt,
+                _ => JsDialogKind::Alert,
+            };
+            if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire)
+                || !begin_js_dialog(
+                    self.tab_id,
+                    &self.shared,
+                    &self.waker,
+                    JsDialogEvent {
+                        request_id: 0,
+                        tab_id: self.tab_id,
+                        kind,
+                        message,
+                        default_text,
+                        origin,
+                    },
+                    callback,
+                )
+            {
+                if let Some(slot) = suppress_message {
+                    *slot = 1;
+                }
+                return 0;
+            }
+            1
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_text: Option<&CefString>,
+            is_reload: ::std::os::raw::c_int,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            let message = message_text.map(CefString::to_string).unwrap_or_default();
+            if dialog_probe_enabled() {
+                eprintln!(
+                    "DIALOG_PROBE before_unload tab={} is_reload={is_reload} message={}",
+                    self.tab_id, message,
+                );
+            }
+            if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+                // Stay, via our own continuation — never the native
+                // default window (it can stall shutdown teardown).
+                if let Some(callback) = callback {
+                    callback.cont(0, None);
+                }
+                return 1;
+            }
+            let kind = JsDialogKind::BeforeUnload {
+                is_reload: is_reload != 0,
+            };
+            // Clone for the fallback cont below; begin_js_dialog consumes
+            // the borrow. Cloning only bumps the CEF refcount.
+            let fallback = callback.as_deref().cloned();
+            if begin_js_dialog(
+                self.tab_id,
+                &self.shared,
+                &self.waker,
+                JsDialogEvent {
+                    request_id: 0,
+                    tab_id: self.tab_id,
+                    kind,
+                    message,
+                    default_text: String::new(),
+                    origin: String::new(),
+                },
+                callback,
+            ) {
+                1
+            } else {
+                // Never leak to CEF's native "Leave site?" default window:
+                // stay deliberately and controllably instead.
+                if let Some(callback) = fallback {
+                    callback.cont(0, None);
+                }
+                1
+            }
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            if dialog_probe_enabled() {
+                eprintln!("DIALOG_PROBE reset_dialog_state tab={}", self.tab_id);
+            }
+            // CEF cancels pending dialogs here (e.g. on navigation). The
+            // bindings do not say whether a stored custom callback must be
+            // executed; completing it with success=0 is the safe choice —
+            // the page JS unblocks as if the user cancelled (alert returns,
+            // confirm=false, prompt=null, unload stayed) instead of hanging
+            // the renderer on a callback nobody will ever answer.
+            let pending = take_js_dialogs_for_tab(self.tab_id);
+            lock_state(&self.shared).dialog_suspended = false;
+            for (request_id, callback) in pending {
+                callback.cont(0, None);
+                self.waker.js_dialog_cancelled(request_id);
+            }
+        }
+
+        fn on_dialog_closed(&self, _browser: Option<&mut Browser>) {
+            if dialog_probe_enabled() {
+                eprintln!("DIALOG_PROBE dialog_closed tab={}", self.tab_id);
+            }
+            // Normally this follows our own cont (registry already empty).
+            // If a callback is still pending, CEF closed the dialog itself:
+            // drop it without cont and let the shell dismiss its prompt.
+            let pending = take_js_dialogs_for_tab(self.tab_id);
+            if !pending.is_empty() {
+                lock_state(&self.shared).dialog_suspended = false;
+                for (request_id, _) in pending {
+                    self.waker.js_dialog_cancelled(request_id);
+                }
+            }
+        }
+    }
+}
+
+// File chooser policy (probed): CEF's default implementation shows the
+// native Windows picker, selection and cancel both behaved correctly in
+// live testing, and a custom egui picker would be strictly worse. The
+// handler therefore explicitly returns 0 (use default) — an accepted
+// default, logged behind `TESSERA_DIALOG_PROBE`, not an unwired gap.
+wrap_dialog_handler! {
+    struct CefDialogHandler {
+        tab_id: u64,
+    }
+
+    impl DialogHandler {
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            mode: FileDialogMode,
+            title: Option<&CefString>,
+            default_file_path: Option<&CefString>,
+            accept_filters: Option<&mut CefStringList>,
+            _accept_extensions: Option<&mut CefStringList>,
+            _accept_descriptions: Option<&mut CefStringList>,
+            _callback: Option<&mut FileDialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            if dialog_probe_enabled() {
+                eprintln!(
+                    "DIALOG_PROBE file_dialog tab={} mode={:?} title={} default_path={} filters_present={}",
+                    self.tab_id,
+                    mode,
+                    title.map(CefString::to_string).unwrap_or_default(),
+                    default_file_path
+                        .map(CefString::to_string)
+                        .unwrap_or_default(),
+                    accept_filters.is_some(),
+                );
+            }
+            0
         }
     }
 }
@@ -827,6 +1117,12 @@ wrap_life_span_handler! {
                 cleanup_popup_registration(self.tab_id);
             }
             cleanup_popups_of_opener(self.tab_id);
+            // A dialog pending on a closing tab can never be answered;
+            // drop its callback (renderer is going away) and dismiss the
+            // shell prompt.
+            for (request_id, _) in take_js_dialogs_for_tab(self.tab_id) {
+                self.waker.js_dialog_cancelled(request_id);
+            }
             let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
             if removed.is_some() {
                 OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel);
@@ -839,6 +1135,7 @@ wrap_life_span_handler! {
                 state.want_focus = false;
                 state.page_focus = false;
                 state.programmatic_focus = false;
+                state.dialog_suspended = false;
                 if self_closed_popup {
                     state.closed = true;
                     state.create_posted = true;
@@ -958,6 +1255,45 @@ wrap_task! {
                 }
                 host.close_browser(1);
             }
+        }
+    }
+}
+
+wrap_task! {
+    struct JsDialogAnswerTask {
+        request_id: u64,
+        tab_id: u64,
+        shared: Option<Arc<Mutex<SharedState>>>,
+        success: ::std::os::raw::c_int,
+        user_input: Option<String>,
+        waker: UiWaker,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            // Remove first (lock dropped) so a cont that synchronously
+            // re-enters a dialog handler cannot deadlock on the registry.
+            // Only the task that actually owned the callback may clear the
+            // suspension: a stale answer task (its dialog was reset while
+            // it sat in the queue) must not unsuspend a newer dialog that
+            // began in the meantime (review C1).
+            let removed = lock_js_dialog_callbacks().remove(&self.request_id);
+            let owned = removed
+                .as_ref()
+                .is_some_and(|(owner_tab, _)| *owner_tab == self.tab_id);
+            if owned {
+                if let Some(shared) = &self.shared {
+                    lock_state(shared).dialog_suspended = false;
+                }
+            }
+            if let Some((_, callback)) = removed {
+                let input = self.user_input.as_deref().map(CefString::from);
+                callback.cont(self.success, input.as_ref());
+            }
+            if let Some(shared) = &self.shared {
+                apply_tab_window(self.tab_id, shared);
+            }
+            self.waker.engine_wake();
         }
     }
 }
@@ -1411,10 +1747,12 @@ impl CefEngine {
             }
         }
 
-        // Desired visibility applies only to the active web tab.
+        // Desired visibility applies only to the active web tab, and not
+        // while its custom JS dialog is open (the child HWND would cover
+        // the shell's dialog).
         for (id, tab) in &self.tabs {
-            let desired_visible = is_web && Some(*id) == active_id;
             let mut state = lock_state(&tab.shared);
+            let desired_visible = is_web && Some(*id) == active_id && !state.dialog_suspended;
             if state.visible != desired_visible {
                 state.visible = desired_visible;
                 changed = true;
@@ -1474,6 +1812,33 @@ impl CefEngine {
             title,
             pending,
         })
+    }
+
+    /// Answer a pending custom JS dialog from the shell. The CEF callback
+    /// continuation runs on CEF's UI thread via a posted task.
+    pub fn answer_js_dialog(
+        &mut self,
+        request_id: u64,
+        tab_id: u64,
+        success: bool,
+        user_input: Option<String>,
+    ) {
+        let shared = self.tabs.get(&tab_id).map(|tab| Arc::clone(&tab.shared));
+        let mut task = JsDialogAnswerTask::new(
+            request_id,
+            tab_id,
+            shared,
+            i32::from(success),
+            user_input,
+            self.waker.clone(),
+        );
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            // Could not queue the continuation (engine closing): leave the
+            // registration in place. Removing it here would drop a CEF
+            // callback wrapper on the winit thread, and at shutdown the
+            // renderer goes away with the process anyway.
+        }
+        self.window.request_redraw();
     }
 
     pub fn reload_tab(&mut self, tab_id: u64) {
@@ -1569,6 +1934,25 @@ impl CefEngine {
         }
     }
 
+    /// Move OS keyboard focus to the winit parent window. Called on the
+    /// winit thread when a custom JS dialog opens: the CEF child still
+    /// holds focus while it is being hidden for the dialog, and keystrokes
+    /// (prompt typing, Enter/Esc) must reach egui, not the hidden child.
+    pub fn focus_shell(&self) {
+        focus_parent_window(self.parent_hwnd);
+    }
+
+    /// Explicitly hand keyboard ownership back to the page after a shell
+    /// dialog (prompt) that took egui focus is dismissed.
+    pub fn restore_page_focus(&mut self) {
+        let mut focus = self.focus;
+        focus.on_dialog_dismissed();
+        if self.focus != focus {
+            self.focus = focus;
+            self.apply_page_focus();
+        }
+    }
+
     pub fn sync_focus_from_egui(&mut self, ctx: &egui::Context) {
         if self.handle_focus_epoch(ctx) {
             self.window.request_redraw();
@@ -1653,8 +2037,11 @@ impl CefEngine {
         let page_keyboard = self.focus.page_has_keyboard();
         let mut changed = false;
         for (id, tab) in &self.tabs {
-            let desired = Some(*id) == active_id && page_keyboard;
             let mut state = lock_state(&tab.shared);
+            // A tab with a custom JS dialog open must not (re)take OS
+            // focus: its child is hidden and keystrokes belong to the
+            // shell's dialog (prompt typing, Enter/Esc).
+            let desired = Some(*id) == active_id && page_keyboard && !state.dialog_suspended;
             if state.want_focus != desired {
                 state.want_focus = desired;
                 changed = true;
