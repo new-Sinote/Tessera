@@ -1,0 +1,5 @@
+#!/bin/sh
+# Windows shim: Git Bash resolves python3 to the Microsoft Store stub
+# (C:\Users\Me\AppData\Local\Microsoft\WindowsApps\python3), which fails.
+# Point python3 at the real Python 3.12 install instead.
+exec "/c/Users/Me/AppData/Local/Programs/Python/Python312/python.exe" "$@"
