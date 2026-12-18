@@ -423,6 +423,10 @@ wrap_client! {
             Some(CefDownloadHandler::new(self.tab_id, self.waker.clone()))
         }
 
+        fn drag_handler(&self) -> Option<DragHandler> {
+            Some(CefDragHandler::new(self.tab_id))
+        }
+
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(CefContextMenuHandler::new(
                 self.tab_id,
@@ -672,6 +676,60 @@ wrap_context_menu_handler! {
                 self.waker.context_menu_cancelled(request_id);
             }
             refresh_tab_suspension(self.tab_id, &self.shared);
+        }
+    }
+}
+
+/// Temporary drag-probe logging switch (`TESSERA_DRAG_PROBE=1`). The
+/// handler is logging-only in the probe phase: it returns 0 (allow the
+/// drag, CEF default) and records what entered the browser.
+static DRAG_PROBE: OnceLock<bool> = OnceLock::new();
+
+fn drag_probe_enabled() -> bool {
+    *DRAG_PROBE.get_or_init(|| {
+        std::env::var("TESSERA_DRAG_PROBE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    })
+}
+
+// Drag policy: allow every drag type into web content (links, text
+// fragments, OS files) — probed live for internal link/text drags; no
+// type filtering in M1. The handler exists to make that an explicit
+// decision (and to log via TESSERA_DRAG_PROBE), not a missing getter.
+wrap_drag_handler! {
+    struct CefDragHandler {
+        tab_id: u64,
+    }
+
+    impl DragHandler {
+        fn on_drag_enter(
+            &self,
+            _browser: Option<&mut Browser>,
+            drag_data: Option<&mut DragData>,
+            mask: DragOperationsMask,
+        ) -> ::std::os::raw::c_int {
+            if drag_probe_enabled() {
+                let (is_link, is_file, is_fragment, link, file) = match drag_data {
+                    Some(data) => (
+                        data.is_link() != 0,
+                        data.is_file() != 0,
+                        data.is_fragment() != 0,
+                        userfree_to_string(&data.link_url()),
+                        userfree_to_string(&data.file_name()),
+                    ),
+                    None => (false, false, false, String::new(), String::new()),
+                };
+                // Note: get_file_name covers files dragged OUT of the
+                // browser; inbound OS files arrive via get_file_names(),
+                // which the safe CefStringList wrapper cannot read back.
+                // is_file still distinguishes the case in logs.
+                eprintln!(
+                    "DRAG_PROBE drag_enter tab={} mask={mask:?} link={is_link} file={is_file} fragment={is_fragment} link_url={link} file_name={file}",
+                    self.tab_id
+                );
+            }
+            0
         }
     }
 }

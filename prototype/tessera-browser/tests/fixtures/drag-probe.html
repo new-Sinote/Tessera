@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>drag-probe</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #10202a;
+    color: #f4f7fa;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { position: absolute; left: 40px; top: 8px; margin: 0; font-size: 32px; }
+  a.btn, button {
+    display: block;
+    position: absolute; left: 40px; width: 320px; height: 64px;
+    background: #20ccb1; color: #07151a; border: 0; border-radius: 6px;
+    font-size: 22px; font-weight: 700; text-align: center;
+    text-decoration: none; line-height: 64px; cursor: pointer;
+    font-family: inherit;
+    box-sizing: border-box;
+  }
+  #dropzone {
+    position: absolute; left: 500px; top: 70px; width: 400px; height: 200px;
+    border: 2px dashed #2a4a5a; border-radius: 6px;
+    color: #858585; font-size: 20px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #log {
+    position: absolute; left: 40px; top: 430px; width: 640px; min-height: 120px;
+    background: #0a1620; color: #f4f7fa; border: 1px solid #2a4a5a; border-radius: 6px;
+    font-family: monospace; font-size: 16px; padding: 12px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <h1>Drag Probe</h1>
+  <a id="drag-link" class="btn" style="top: 70px;" href="/popup-echo.html" draggable="true">DRAG-LINK</a>
+  <button id="drag-text" style="top: 160px;" draggable="true">DRAG-TEXT-BUTTON</button>
+  <div id="dropzone">drop zone</div>
+  <div id="log"></div>
+  <script>
+    var logEl = document.getElementById('log');
+    function appendLog(line) {
+      logEl.textContent += line + '\n';
+    }
+    function setResult(title, line) {
+      document.title = title;
+      appendLog(line);
+    }
+    var zone = document.getElementById('dropzone');
+    zone.addEventListener('dragenter', function(e) {
+      appendLog('zone dragenter types=' + Array.from(e.dataTransfer.types).join(','));
+    });
+    zone.addEventListener('dragover', function(e) {
+      e.preventDefault();
+    });
+    zone.addEventListener('drop', function(e) {
+      e.preventDefault();
+      var files = Array.from(e.dataTransfer.files).map(function(f) { return f.name; }).join(',');
+      var text = e.dataTransfer.getData('text/plain');
+      var uri = e.dataTransfer.getData('text/uri-list');
+      setResult('DROP_DONE', 'drop types=' + Array.from(e.dataTransfer.types).join(',') + ' files=' + files + ' text=' + text + ' uri=' + uri);
+    });
+    document.getElementById('drag-text').addEventListener('dragstart', function(e) {
+      e.dataTransfer.setData('text/plain', 'dragged-text-payload');
+      appendLog('text dragstart');
+    });
+    window.addEventListener('load', function() {
+      appendLog('ready');
+    });
+  </script>
+</body>
+</html>

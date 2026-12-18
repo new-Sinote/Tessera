@@ -410,3 +410,32 @@ egui focus is surrendered/restored around the menu. Suppressed-menu
 dismissals are counted so CEF's id-less dismissed callback cannot drop
 a real pending menu. Re-verified live after fixes: View page source
 renders the source with the correct omnibox URL.
+
+## M1 Task 8: DragHandler probe — allow-all policy (2026-12-19)
+
+Fixture: `drag-probe.html` (draggable link + draggable text button +
+HTML5 drop zone logging types/files/payloads into the page log and
+title). Handler: logging-only behind `TESSERA_DRAG_PROBE=1`, returns 0
+(allow) for every drag type.
+
+**Live-verified (synthetic mouse drags, isolated profile):** link drag
+into the drop zone fired `on_drag_enter` once (`link=true`, mask=19,
+link URL correct) and the page `drop` event received
+`text/plain,text/uri-list,text/html` with the link URI;
+text-fragment drag fired `fragment=true` and dropped the exact
+`text/plain` payload. Internal drags therefore behave identically
+with the handler present and returning 0.
+
+**Not exercised live:** OS file drag from Explorer into the page —
+automation window management (Explorer buried under other full-screen
+windows despite topmost positioning) defeated the synthetic cross-window
+drag within its timebox; temp files cleaned up. The file branch takes
+the same `on_drag_enter` path (`is_file`/file_name logged under the
+probe flag) and the policy is allow-all, so no filtering decision
+depends on it. Dragging page content *out* to other apps was likewise
+not automated.
+
+**Policy:** allow all drag types into web content in M1 (links, text,
+files) — no type filtering, since nothing misbehaved. The handler
+makes that an explicit, logged decision rather than an unwired
+default. Revisit only if a concrete harmful drag case appears.
