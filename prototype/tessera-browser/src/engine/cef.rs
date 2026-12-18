@@ -99,6 +99,12 @@ struct SharedState {
     programmatic_focus: bool,
     focus_epoch: u64,
     reset_scroll_on_load: bool,
+    /// Session URL seen at the previous reconcile. Lets reconcile tell a
+    /// shell-initiated navigation (session URL changed: omnibox, back/forward)
+    /// apart from a page-initiated one (CEF `current_url` changed on a link
+    /// click) — the latter must be pulled into the session by sync, never
+    /// navigated back to the session URL.
+    last_session_url: Option<String>,
 }
 
 impl Default for SharedState {
@@ -123,7 +129,35 @@ impl Default for SharedState {
             programmatic_focus: false,
             focus_epoch: 0,
             reset_scroll_on_load: false,
+            last_session_url: None,
         }
+    }
+}
+
+/// Should reconcile post a navigation to the session URL?
+///
+/// Only a *shell-initiated* change qualifies: the session URL differs from
+/// the one seen at the previous reconcile. A mismatch caused by CEF moving
+/// on its own (link click, redirect) must not navigate — sync pulls the new
+/// URL into the session instead. Already-there and already-pending cases
+/// never navigate either.
+fn should_navigate_to_session(
+    session_url: &str,
+    expected_url: Option<&str>,
+    current_url: Option<&str>,
+    last_session_url: Option<&str>,
+) -> bool {
+    if current_url.is_some_and(|current| same_url(current, session_url)) {
+        return false;
+    }
+    if expected_url.is_some_and(|expected| same_url(expected, session_url)) {
+        return false;
+    }
+    match last_session_url {
+        // No baseline yet (tab just created): creation/`expected_url` owns
+        // the first load, so reconcile must not queue a duplicate navigation.
+        None => false,
+        Some(last) => !same_url(last, session_url),
     }
 }
 
@@ -973,6 +1007,7 @@ impl CefEngine {
                         {
                             let mut state = lock_state(&tab.shared);
                             state.expected_url = Some(parsed.to_string());
+                            state.last_session_url = Some(parsed.to_string());
                         }
                         self.tabs.insert(tab_id, tab);
                         changed = true;
@@ -982,15 +1017,14 @@ impl CefEngine {
                     if let Some(parsed) = parsed {
                         let should_navigate = {
                             let mut state = lock_state(&tab.shared);
-                            let pending_same = state
-                                .expected_url
-                                .as_deref()
-                                .is_some_and(|expected| same_url(expected, url));
-                            let current_same = state
-                                .current_url
-                                .as_deref()
-                                .is_some_and(|current| same_url(current, url));
-                            if !pending_same && !current_same {
+                            let navigate = should_navigate_to_session(
+                                url,
+                                state.expected_url.as_deref(),
+                                state.current_url.as_deref(),
+                                state.last_session_url.as_deref(),
+                            );
+                            state.last_session_url = Some(url.to_owned());
+                            if navigate {
                                 state.expected_url = Some(url.to_owned());
                                 state.error = None;
                                 state.last_seen_url = state.current_url.clone();
@@ -1329,4 +1363,56 @@ impl CefEngine {
 
 fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
     lock_state(&tab.shared).bounds.unwrap_or((0, 0, 800, 600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_navigate_to_session;
+
+    const A: &str = "https://www.youtube.com/";
+    const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
+    const C: &str = "https://github.com/new-Sinote/continue";
+
+    #[test]
+    fn page_initiated_navigation_does_not_navigate_back() {
+        // Link click: CEF moved to B, session still A, shell requested nothing.
+        assert!(!should_navigate_to_session(A, None, Some(B), Some(A)));
+    }
+
+    #[test]
+    fn shell_initiated_navigation_navigates() {
+        // Omnibox/back/forward: session changed A -> C, CEF still on A.
+        assert!(should_navigate_to_session(C, None, Some(A), Some(A)));
+        assert!(should_navigate_to_session(C, Some(A), Some(A), Some(A)));
+    }
+
+    #[test]
+    fn already_there_never_navigates() {
+        // Sync already pulled the page-initiated URL into the session.
+        assert!(!should_navigate_to_session(B, None, Some(B), Some(A)));
+        assert!(!should_navigate_to_session(A, None, Some(A), Some(A)));
+    }
+
+    #[test]
+    fn pending_shell_navigation_does_not_duplicate() {
+        assert!(!should_navigate_to_session(C, Some(C), Some(A), Some(A)));
+    }
+
+    #[test]
+    fn no_baseline_does_not_navigate() {
+        // Tab just created: creation/`expected_url` owns the first load.
+        assert!(!should_navigate_to_session(A, Some(A), None, None));
+        assert!(!should_navigate_to_session(A, None, None, None));
+    }
+
+    #[test]
+    fn redirect_does_not_navigate_back() {
+        // CEF redirected A -> A/www variant; session still A.
+        assert!(!should_navigate_to_session(
+            "https://example.com",
+            None,
+            Some("https://example.com/"),
+            Some("https://example.com"),
+        ));
+    }
 }
