@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>permission-probe</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #10202a;
+    color: #f4f7fa;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  h1 { position: absolute; left: 40px; top: 8px; margin: 0; font-size: 32px; }
+  button {
+    display: block;
+    position: absolute; left: 40px; width: 320px; height: 64px;
+    background: #20ccb1; color: #07151a; border: 0; border-radius: 6px;
+    font-size: 22px; font-weight: 700; text-align: center;
+    line-height: 64px; cursor: pointer;
+    font-family: inherit;
+    box-sizing: border-box;
+  }
+  #log {
+    position: absolute; left: 40px; top: 430px; width: 640px; min-height: 120px;
+    background: #0a1620; color: #f4f7fa; border: 1px solid #2a4a5a; border-radius: 6px;
+    font-family: monospace; font-size: 16px; padding: 12px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <h1>Permission Probe</h1>
+  <button id="btn-media" style="top: 70px;" onclick="doMedia();">MICROPHONE</button>
+  <button id="btn-notif" style="top: 160px;" onclick="doNotif();">NOTIFICATIONS</button>
+  <button id="btn-geo" style="top: 250px;" onclick="doGeo();">GEOLOCATION</button>
+  <div id="log"></div>
+  <script>
+    var logEl = document.getElementById('log');
+    function appendLog(line) {
+      logEl.textContent += line + '\n';
+    }
+    function setResult(title, line) {
+      document.title = title;
+      appendLog(line);
+    }
+    function doMedia() {
+      appendLog('calling getUserMedia(audio)');
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream) {
+        stream.getTracks().forEach(function(t) { t.stop(); });
+        setResult('MEDIA_OK', 'getUserMedia resolved');
+      }).catch(function(err) {
+        setResult('MEDIA_ERR_' + err.name, 'getUserMedia rejected ' + err.name);
+      });
+    }
+    function doNotif() {
+      appendLog('calling Notification.requestPermission');
+      Notification.requestPermission().then(function(result) {
+        setResult('NOTIF_' + result, 'Notification permission ' + result);
+      }).catch(function(err) {
+        setResult('NOTIF_ERR_' + err.name, 'Notification rejected ' + err.name);
+      });
+    }
+    function doGeo() {
+      appendLog('calling getCurrentPosition');
+      navigator.geolocation.getCurrentPosition(function(pos) {
+        setResult('GEO_OK', 'geolocation resolved');
+      }, function(err) {
+        setResult('GEO_ERR_' + err.code, 'geolocation error ' + err.code);
+      }, { timeout: 8000 });
+    }
+    window.addEventListener('load', function() {
+      appendLog('ready');
+    });
+  </script>
+</body>
+</html>

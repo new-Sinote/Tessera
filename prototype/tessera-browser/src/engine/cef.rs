@@ -401,6 +401,221 @@ wrap_client! {
         fn dialog_handler(&self) -> Option<DialogHandler> {
             Some(CefDialogHandler::new(self.tab_id))
         }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(CefRequestHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+    }
+}
+
+/// Temporary request-probe logging switch (`TESSERA_REQUEST_PROBE=1`).
+static REQUEST_PROBE: OnceLock<bool> = OnceLock::new();
+
+fn request_probe_enabled() -> bool {
+    *REQUEST_PROBE.get_or_init(|| {
+        std::env::var("TESSERA_REQUEST_PROBE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// What a certificate error code means for the user-facing message. The
+/// numeric code is CEF's `cef_errorcode_t`; only the blocked-connection
+/// fact is user-actionable in M1 (there is no bypass UI — see handler).
+fn cert_error_message(code: i32, request_url: &str) -> String {
+    let host = Url::parse(request_url)
+        .ok()
+        .and_then(|url| url.host_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "unknown host".to_owned());
+    format!("Certificate error ({code}): connection blocked for {host}")
+}
+
+/// Does `url` belong to the page this tab is currently showing/loading?
+/// Matches the full URL or just the origin (auth challenges arrive by
+/// origin). Guards the single-slot `SharedState.error` from cross-talk:
+/// a subresource/proxy failure on a healthy page, or a late IO-thread
+/// auth callback landing after a re-navigation, must not stamp its
+/// error onto the wrong page.
+fn tab_url_matches(state: &SharedState, url: &str) -> bool {
+    let candidates = [state.current_url.as_deref(), state.expected_url.as_deref()];
+    candidates.into_iter().flatten().any(|candidate| {
+        same_url(candidate, url)
+            || match (Url::parse(candidate), Url::parse(url)) {
+                (Ok(current), Ok(other)) => current.origin() == other.origin(),
+                _ => false,
+            }
+    })
+}
+
+/// Set the tab's shell error only when the failure belongs to this tab's
+/// current navigation and the tab was not closed by the shell.
+fn set_tab_error(shared: &Arc<Mutex<SharedState>>, url: &str, message: String) {
+    let mut state = lock_state(shared);
+    if !state.closed && tab_url_matches(&state, url) {
+        state.error = Some(message);
+    }
+}
+
+wrap_request_handler! {
+    struct CefRequestHandler {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl RequestHandler {
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            cert_error: Errorcode,
+            request_url: Option<&CefString>,
+            _ssl_info: Option<&mut Sslinfo>,
+            callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            // Policy: Tessera never continues a bad-cert request — return 1
+            // and execute the callback's cancel() ourselves (cont() would
+            // CONTINUE it; the C callback has separate cont/cancel entry
+            // points). Live-probed limitation (CEF 158.1.1 Alloy): neither
+            // this nor returning 0 removes Chromium's SSL interstitial —
+            // its Advanced → Proceed link still loads the page after an
+            // explicit, warned user click (verified for both paths). So
+            // the interstitial is the decision point, exactly as in
+            // Chrome: nothing auto-continues and Tessera never continues
+            // on its own. A hard block (remember denied hosts and cancel
+            // in on_before_browse) is an M6 option if product wants no
+            // Proceed path at all.
+            let url = request_url.map(CefString::to_string).unwrap_or_default();
+            let code = cef::sys::cef_errorcode_t::from(cert_error) as i32;
+            if request_probe_enabled() {
+                eprintln!(
+                    "REQUEST_PROBE certificate_error tab={} code={code}",
+                    self.tab_id
+                );
+            }
+            set_tab_error(
+                &self.shared,
+                &url,
+                cert_error_message(code, &url),
+            );
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            self.waker.engine_wake();
+            1
+        }
+
+        fn auth_credentials(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            is_proxy: ::std::os::raw::c_int,
+            host: Option<&CefString>,
+            port: ::std::os::raw::c_int,
+            realm: Option<&CefString>,
+            scheme: Option<&CefString>,
+            _callback: Option<&mut AuthCallback>,
+        ) -> ::std::os::raw::c_int {
+            // Policy: when CEF does consult this callback (proxy and
+            // subresource challenges), authentication is denied in M1
+            // (return 0 = cancel immediately, documented; no credentials
+            // are ever supplied implicitly). Live-probed caveat: main-frame
+            // basic auth in this Alloy build never reaches this handler —
+            // Chromium shows its own sign-in dialog (explicit user typing)
+            // and Cancel yields the 401 body. That Chromium default is
+            // accepted for main-frame auth in M1; a shell prompt that owns
+            // the flow end-to-end is M6 polish.
+            let host_text = host.map(CefString::to_string).unwrap_or_default();
+            let origin_text = origin_url.map(CefString::to_string).unwrap_or_default();
+            if request_probe_enabled() {
+                eprintln!(
+                    "REQUEST_PROBE auth_credentials tab={} origin={} is_proxy={is_proxy} host={} port={port} realm={} scheme={}",
+                    self.tab_id,
+                    origin_text,
+                    host_text,
+                    realm.map(CefString::to_string).unwrap_or_default(),
+                    scheme.map(CefString::to_string).unwrap_or_default(),
+                );
+            }
+            set_tab_error(
+                &self.shared,
+                &origin_text,
+                format!("Authentication required for {host_text} (sign-in is not available yet)"),
+            );
+            self.waker.engine_wake();
+            0
+        }
+
+        fn on_select_client_certificate(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_proxy: ::std::os::raw::c_int,
+            host: Option<&CefString>,
+            port: ::std::os::raw::c_int,
+            certificates: Option<&[Option<X509Certificate>]>,
+            _callback: Option<&mut SelectClientCertificateCallback>,
+        ) -> ::std::os::raw::c_int {
+            // Policy: present no client certificate in M1. Return 1 without
+            // calling Select — documented as "continue without using any
+            // certificate" — which also suppresses CEF's default selection
+            // dialog (returning 0 would show it when a list is offered).
+            if request_probe_enabled() {
+                eprintln!(
+                    "REQUEST_PROBE select_client_certificate tab={} is_proxy={is_proxy} host={} port={port} certs={}",
+                    self.tab_id,
+                    host.map(CefString::to_string).unwrap_or_default(),
+                    certificates.map(<[Option<X509Certificate>]>::len).unwrap_or(0),
+                );
+            }
+            1
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            // Surface renderer crashes as a load error instead of a frozen
+            // page. Only the error slot is touched: a renderer crash does
+            // not kill the browser or its HWND, and clearing created/hwnd
+            // here would wedge the tab permanently (nothing re-sets them
+            // except on_after_created, which will not fire again for this
+            // browser). Memory-eviction terminations are proactive reclaim,
+            // not crashes, and get no error. Shell-closed tabs are skipped
+            // entirely (on_before_close owns that path).
+            // TS_EVICTED_FOR_MEMORY == 6 in cef_termination_status_t; the
+            // safe wrapper's get_raw() yields the i32 discriminant.
+            let evicted = status.get_raw() == 6;
+            let detail = error_string
+                .map(CefString::to_string)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| format!("exit code {error_code}"));
+            if request_probe_enabled() {
+                eprintln!(
+                    "REQUEST_PROBE render_process_terminated tab={} status={status:?} detail={detail}",
+                    self.tab_id
+                );
+            }
+            // The renderer is gone: any pending JS dialog callback for
+            // this tab is dead — drop it and dismiss the shell prompt
+            // (same cleanup as on_before_close).
+            for (request_id, _) in take_js_dialogs_for_tab(self.tab_id) {
+                self.waker.js_dialog_cancelled(request_id);
+            }
+            {
+                let mut state = lock_state(&self.shared);
+                state.dialog_suspended = false;
+                if !state.closed && !evicted {
+                    state.error = Some(format!("Page crashed ({detail})"));
+                }
+            }
+            self.waker.engine_wake();
+        }
     }
 }
 
@@ -2089,11 +2304,23 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_navigate_to_session;
+    use super::{cert_error_message, should_navigate_to_session};
 
     const A: &str = "https://www.youtube.com/";
     const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
     const C: &str = "https://github.com/new-Sinote/continue";
+
+    #[test]
+    fn cert_error_message_names_host_and_blocked_connection() {
+        assert_eq!(
+            cert_error_message(-201, "https://127.0.0.1:8766/dialog-probe.html"),
+            "Certificate error (-201): connection blocked for 127.0.0.1"
+        );
+        assert_eq!(
+            cert_error_message(-300, "not a url"),
+            "Certificate error (-300): connection blocked for unknown host"
+        );
+    }
 
     #[test]
     fn page_initiated_navigation_does_not_navigate_back() {

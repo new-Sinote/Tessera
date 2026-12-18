@@ -229,3 +229,49 @@ keyboard ownership (`FocusState::on_dialog_dismissed`); the
 beforeunload fallback is a deliberate `cont(0)` stay, never CEF's
 native window; registration rolls back if the shell event loop is
 already gone. Full sequence re-verified live after the refactor.
+
+## M1 Task 4: RequestHandler — certificate errors, auth, client certs (2026-12-18)
+
+Sys-doc semantics used (cef-dll-sys `_cef_request_handler_t`): certificate
+error return 0 = cancel immediately (return 1 requires executing the
+callback to continue); auth return 0 = cancel immediately; client-cert
+return 1 *without* calling Select = continue without a certificate
+(return 0 would show CEF's default selection dialog). `ignore_certificate_errors`
+is never set.
+
+**Policy implemented** (`CefRequestHandler`, probe log behind
+`TESSERA_REQUEST_PROBE=1`): Tessera never continues a bad-cert request —
+return 1 and execute the callback's `cancel()` (the C callback's
+`cont()` would *continue* it; separate entry points), with
+`SharedState.error` set to `Certificate error (<code>): connection
+blocked for <host>` when the error belongs to the tab's current
+navigation. Auth credentials are denied when the callback is consulted
+(return 0 + error line; no credentials are ever supplied). Client
+certificates are never presented (return 1, Select never called).
+Renderer termination surfaces as `Page crashed (<detail>)` (memory
+evictions excluded) without touching browser/HWND lifetime state.
+
+**Live-verified:** local HTTPS server with a self-signed cert →
+handler fired (`code=-202`), TLS handshake aborted (server saw no HTTP
+request). Proceed-path probe (independent review Major 1): with the
+original return-0 the Chromium interstitial's Advanced → Proceed
+loaded the page; after switching to return-1 + `cancel()` the
+interstitial *and* its Proceed link still survive and Proceed still
+loads it (both paths verified live on CEF 158.1.1). The embedder
+callback therefore cannot remove Chromium's decision point in this
+build: nothing auto-continues and Tessera never continues on its own —
+Proceed requires deliberate clicks through Chromium's warned
+interstitial, exactly as in Chrome. Hard-blocking Proceed (remember
+denied hosts, cancel in `on_before_browse`) is recorded as an M6
+option. HTTP basic-auth fixture →
+Chromium's own sign-in dialog appeared and `auth_credentials` **never
+fired** (no probe line): in this Alloy build main-frame basic auth is
+handled by Chromium itself with explicit user-typed credentials — not
+a silent bypass by Tessera; Cancel yielded the 401 body. Our deny
+override therefore stands for any path CEF does consult (proxy/subresource
+auth), and the Chromium dialog is an accepted default for main-frame
+auth until M6 builds a shell prompt. Client-certificate selection and
+renderer termination were not exercised live (no local client-cert
+fixture; termination needs a crashed renderer) — both are deny-by-default
+documented paths covered by review. Normal http navigation regression
+checked in the same instance.
