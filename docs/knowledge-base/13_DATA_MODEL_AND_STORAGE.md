@@ -196,6 +196,7 @@ Final schema will evolve; every change requires a migration and tests. Sensitive
 ## Credentials and secrets (later)
 
 - **Password vault:** encrypted record store; key wrapped by Windows DPAPI per user (or Credential Manager); optional Windows Hello re-auth for reveal/copy/export. Records bind to origin (scheme + registrable domain); no autofill into cross-origin frames without user action. Use vetted crates (`argon2`, `chacha20poly1305`, `zeroize` from research) only after threat-model review; do not roll custom crypto. **[Recommendation]**
+- **Update (2026-12-20, R6 shipped — supersedes the binding above):** the vault binds records to the **exact origin** (scheme + host + non-default port, `core::vault::origin_of`), not the registrable domain; subdomains never match. See `17_CREDENTIAL_VAULT_THREAT_MODEL.md`. Status at `b655686`: DPAPI sealing + Hello gate + HTTP-auth fill implemented; in-page form autofill UI and capture-on-submit are not yet wired. **[Implemented, partial]**
 - **Passkeys/WebAuthn credentials:** prefer platform authenticator/Windows Hello and roaming security keys; any browser-held credential material goes through reviewed platform APIs. **[Open]**
 - **Cookies:** managed by Servo's cookie store; if persistent cookie encryption is needed, bind to OS protection. **[Open]**
 - **Tokens for optional sync/update services:** stored in OS credential storage, never in logs or plain settings. **[Policy]**

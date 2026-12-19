@@ -1,7 +1,8 @@
 # Tessera — AI Context (read this first)
 
 Single-file handoff for any AI/human picking up this repo. Last updated
-2026-12-18 (HEAD `bb1e16a`). If older docs (`docs/PHASE_2_PROTOTYPE.md`,
+2026-12-20 (HEAD `b655686`, R0–R6 through step 10 complete; performance
+validation + R7 intentionally deferred). If older docs (`docs/PHASE_2_PROTOTYPE.md`,
 knowledge-base ADRs) conflict with this file on the engine choice, **this file
 and `docs/prototype/ENGINE_COMPARISON.md` win**: on 2026-12-18 the user
 directed "remove everything Servo, change it to CEF," superseding the original
@@ -38,7 +39,16 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
 - **Internal pages** (`tessera://newtab|settings|engine|bookmarks|history|
   downloads|engine-pending`) are always egui-drawn, never sent to the engine.
   Settings persist to `%APPDATA%\Tessera\settings.json` (schema v2, atomic
-  write); memory-saver/privacy toggles are stored policy only, no effect.
+  write). Memory-saver is enforced (R4a discard/auto-archive). Privacy
+  toggles are enforced (R3/R6: adblock, third-party cookies, HTTPS-first,
+  fingerprinting reduction).
+- **Profile DB** (`%APPDATA%\Tessera\profile.db`, schema v4): visits/FTS5,
+  bookmarks, downloads, permissions, session blob (+rotated backups,
+  archive, meta/crash marker), sealed DPAPI credentials. Spaces are
+  isolated (R4d): non-legacy Spaces get per-Space CEF request contexts
+  and Space-scoped permission keys; Studio keeps the legacy global
+  context. Split view (R4b) works and persists. DevTools/CDP is
+  env-gated (`TESSERA_DEVTOOLS=1`).
 - **Web engine: CEF only.** `cef 158.1.1` crate (CEF 158.0.7 binaries), one
   windowed native child HWND per web tab inside the content rect,
   `multi_threaded_message_loop=1`, helper processes are the same exe
@@ -51,7 +61,9 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
   `TESSERA_DISABLE_GPU=1`). `--engine` accepts only `cef`/`chromium`/
   omitted; `servo` and `webview2` fail with explicit removal errors
   (never silent substitution).
-- **Delivered bundle:** `docs/prototype/bin/tessera_browser.exe`
+- **Delivered bundle:** `docs/prototype/bin/tessera_browser.exe` (refreshed
+  2026-12-20 at R6; rebuild with `cargo build --release` +
+  `bundle-sandbox.ps1 -Release`, then copy `target/bundled-release/*` here)
   (CEF bootstrap) + `tessera_browser.dll` client + CEF runtime files
   (~443 MB total; `libcef.dll` alone is 302 MB, over GitHub's limit —
   all of `bin/` runtime artifacts are gitignored; rebuild with
@@ -120,7 +132,7 @@ Gate after any code change, from `prototype/tessera-browser` (VS env loaded):
 ```sh
 cargo fmt --check
 cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline        # 79 tests at last count
+cargo test --offline        # 102 tests at last count (2026-12-20)
 cargo build --offline --release
 ```
 
@@ -153,6 +165,13 @@ running user instance). Never claim untested results; never weaken tests.
    closed-tab orphan HWND (`bb1e16a`), clean CEF shutdown sequence (entries
    30-39 in `MISTAKES.md` are the detailed trap log — read before touching
    `cef.rs`).
+5. **R0–R6 (2026-12-19/20):** safety/data/engine/daily-driver foundation
+   (R0 `618b69a`–R3), tab lifecycle + split view + session hardening +
+   per-Space isolation (R4 `9641ceb`–`a70d48a`), env-gated DevTools and
+   the R6 vault/privacy stack through step 10 (`b655686`). Deferred by
+   owner direction: performance validation (before R7) and R7 production
+   packaging. Known partials: no WebAuthn authenticator, no in-page form
+   autofill UI/capture flow, no CDP test client, OSR previews unbuilt.
 
 ## Traps (hard-won; see MISTAKES 30-39)
 
@@ -176,11 +195,14 @@ running user instance). Never claim untested results; never weaken tests.
   clean path is usual but racy in release — pre-existing).
 - **Known limits:** plain-binary builds (`--no-default-features`) run
   unsandboxed — use the bundled layout for sandboxing; GPU path
-  verified on the dev machine only; no `on_before_popup` handling
-  (genuine `window.open` flows untested); no AccessKit page tree; tab title
-  can lag the page title after link navigations (cosmetic); IME/150% scaling
-  untested; no extensions/media yet (storage/downloads now exist, R1);
-  plain-binary builds are unsandboxed — prefer the bundled layout.
+  verified on the dev machine only; popups are managed tabs (verified
+  in M1 probes); no AccessKit page tree; tab title can lag the page
+  title after link navigations (cosmetic); IME/150% scaling untested;
+  no extensions/media yet; no WebAuthn authenticator or in-page form
+  autofill (vault reaches HTTP-auth only); DevTools window rendering
+  unproven (no `devtools_resources.pak` in the CEF distribution);
+  Space rename would orphan that Space's context/permissions (Spaces
+  are keyed by name; no rename UI exists).
 
 ## Repo map
 
@@ -199,15 +221,11 @@ running user instance). Never claim untested results; never weaken tests.
 
 ## How to continue
 
-Roadmap stages live in `README.md` and `docs/knowledge-base/15_ROADMAP_AND_
-MILESTONES.md` (storage/session foundation, then browser functionality,
-privacy enforcement, measured memory-saver/tab lifecycle, bounded extension
-runtime, media/DevTools/accessibility, installer/signing — **no setup/
-installer file exists yet**, only the portable `bin/` copy). Sensible first
-engineering steps: `on_before_popup` handling + a popup-flow test (e.g.
-Roblox “Google” button), title-sync lag, shutdown race (message-pumping wait
-loop?), enabling the CEF sandbox properly, re-testing without
-`--disable-gpu`, and benchmarks only if the user re-asks (method in
-`ENGINE_COMPARISON.md`). Conventions: smallest complete change; explain every
-`unsafe` with `// SAFETY:`; no runtime `unwrap`/`expect` (two documented
-exceptions: glutin config-picker closure, tests); commit + push per change.
+R0–R6 are complete (`docs/research/IMPLEMENTATION_ROADMAP.md`); next by
+plan is performance validation (1-vs-10-tab baseline, owner-gated), then
+R7 production (installer/MSIX, signing, updater, CI). Sensible engineering
+steps before that: WebAuthn authenticator wiring, in-page autofill UI +
+capture-on-submit, CDP-driven E2E client, title-sync lag. Conventions:
+smallest complete change; explain every `unsafe` with `// SAFETY:`; no
+runtime `unwrap`/`expect` (two documented exceptions: glutin
+config-picker closure, tests); commit + push per change.
