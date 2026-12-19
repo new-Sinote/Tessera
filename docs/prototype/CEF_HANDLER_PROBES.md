@@ -757,3 +757,33 @@ make a genuinely wedged browser hang shutdown forever
 the safer finite bound. Re-run the harness after any future
 shutdown-path change; investigate first if `FALLBACK-exit`,
 `BAD-exit`, or `TIMEOUT` ever appears.
+
+## R0 #3: download safety policy (2026-12-19)
+
+Pure predicate `download_policy(url, sanitized_name)`:
+- **Block** — non-download schemes (`javascript:`, `mailto:`,
+  custom app schemes, empty) refused in `can_download` (return 0).
+  Allowed: `http`, `https`, `blob`, `data`, `file`.
+- **SaveAs** — executable/script extensions (exe, msi, bat/cmd,
+  ps1, vbs/js family, jar, dll/sys, lnk, hta, inf, msc, ~28 total,
+  case-insensitive, final extension) route to the native Save-As
+  dialog via `callback.cont(path, show_dialog=1)`. No reservation
+  file is created and nothing is written until the user confirms a
+  destination; canceling the dialog cancels the download.
+- **AutoSave** — everything else keeps the M1 behavior (sanitized,
+  atomically reserved unique name in Downloads).
+
+Unit tests cover the scheme/extension matrix incl. uppercase and
+double extensions. **Live-verified:** `safe.txt` auto-saved
+(complete=true, 28 bytes in Downloads); `fake.exe` produced the
+Save-As dialog prefilled with `fake.exe` (probe `policy=save-as`),
+Esc-cancel → `canceled=true` and no file written; blob `.txt`
+download regression passed (auto-save, complete=true).
+
+Residuals, honestly: policy is name/scheme-based only (no MIME or
+content sniffing; extensionless downloads auto-save); CEF did not
+stamp a Mark-of-the-Web `Zone.Identifier` stream on the saved test
+file, so MOTW protection is absent — the Save-As gate is the
+mitigation for executables, and a Downloads UI (R3) should revisit
+both. The dialog ignores our suggested directory (opens at the
+profile folder) but honors the file name.

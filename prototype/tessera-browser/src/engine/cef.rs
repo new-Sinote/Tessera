@@ -847,6 +847,90 @@ fn sanitize_download_name(suggested: &str) -> String {
     }
 }
 
+/// R0 #3 download policy outcome for one download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadPolicy {
+    /// Ordinary types auto-save to the Downloads folder as before.
+    AutoSave,
+    /// Executable/script types never auto-save: the user must pick a
+    /// destination in the native Save-As dialog first.
+    SaveAs,
+    /// Schemes that can never legitimately be downloads are refused.
+    Block,
+}
+
+/// Schemes from which downloads may proceed. Everything else
+/// (`javascript:`, `mailto:`, custom app schemes, …) is refused in
+/// `can_download` before Chromium starts a transfer.
+fn download_scheme_allowed(url: &str) -> bool {
+    matches!(
+        url_scheme(url).as_str(),
+        "http" | "https" | "blob" | "data" | "file"
+    )
+}
+
+/// Executable/script extensions that must not auto-save silently.
+/// Matched on the sanitized suggested name's final extension.
+fn download_extension_risky(name: &str) -> bool {
+    let Some(index) = name.rfind('.') else {
+        return false;
+    };
+    if index == 0 {
+        return false;
+    }
+    let ext = &name[index + 1..];
+    [
+        "exe",
+        "msi",
+        "msp",
+        "msix",
+        "msixbundle",
+        "appx",
+        "appxbundle",
+        "appref-ms",
+        "bat",
+        "cmd",
+        "com",
+        "scr",
+        "pif",
+        "ps1",
+        "psm1",
+        "vbs",
+        "vbe",
+        "js",
+        "jse",
+        "wsf",
+        "wsh",
+        "jar",
+        "dll",
+        "drv",
+        "sys",
+        "reg",
+        "lnk",
+        "hta",
+        "cpl",
+        "inf",
+        "msc",
+        "gadget",
+        "application",
+        "shb",
+    ]
+    .iter()
+    .any(|risky| ext.eq_ignore_ascii_case(risky))
+}
+
+/// Pure policy decision: scheme gate first, then risky-extension
+/// routing. `name` must already be sanitized.
+fn download_policy(url: &str, name: &str) -> DownloadPolicy {
+    if !download_scheme_allowed(url) {
+        return DownloadPolicy::Block;
+    }
+    if download_extension_risky(name) {
+        return DownloadPolicy::SaveAs;
+    }
+    DownloadPolicy::AutoSave
+}
+
 /// Reserve a non-existing path for `name` inside `dir`, appending
 /// ` (1)`, ` (2)`, … before the extension on collision. Reservation is
 /// atomic (`create_new`): the empty file is created here so concurrent
@@ -964,21 +1048,17 @@ wrap_download_handler! {
             url: Option<&CefString>,
             request_method: Option<&CefString>,
         ) -> ::std::os::raw::c_int {
-            // M1 policy: proceed for every download Chromium initiates.
-            // Scheme/type gating (e.g. warning on executables) relies on
-            // Chromium's upstream policy for now and is revisited with
-            // the M4 downloads UI before downloads are a shipped feature.
+            // R0 #3 policy (scheme half): refuse non-download schemes
+            // outright; extension routing happens in on_before_download.
+            let url_text = url.map(CefString::to_string).unwrap_or_default();
+            let allowed = download_scheme_allowed(&url_text);
             if download_probe_enabled() {
-                let host = url
-                    .map(CefString::to_string)
-                    .and_then(|text| {
-                        Url::parse(&text)
-                            .ok()
-                            .and_then(|parsed| parsed.host_str().map(ToOwned::to_owned))
-                    })
+                let host = Url::parse(&url_text)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(ToOwned::to_owned))
                     .unwrap_or_else(|| "unknown host".to_owned());
                 eprintln!(
-                    "DOWNLOAD_PROBE can_download tab={} host={} method={}",
+                    "DOWNLOAD_PROBE can_download tab={} host={} method={} allowed={allowed}",
                     self.tab_id,
                     host,
                     request_method
@@ -986,7 +1066,7 @@ wrap_download_handler! {
                         .unwrap_or_default(),
                 );
             }
-            1
+            if allowed { 1 } else { 0 }
         }
 
         fn on_before_download(
@@ -1004,6 +1084,53 @@ wrap_download_handler! {
                 .map(CefString::to_string)
                 .unwrap_or_default();
             let name = sanitize_download_name(&suggested);
+            let item_url = download_item
+                .as_ref()
+                .map(|item| userfree_to_string(&item.url()))
+                .unwrap_or_default();
+            // R0 #3 policy (extension half): risky types route to the
+            // native Save-As dialog instead of silently auto-saving.
+            match download_policy(&item_url, &name) {
+                DownloadPolicy::Block => {
+                    if download_probe_enabled() {
+                        eprintln!(
+                            "DOWNLOAD_PROBE before_download tab={} suggested={suggested:?} policy=block url={item_url}",
+                            self.tab_id
+                        );
+                    }
+                    // Alloy default for return 0 is cancel.
+                    return 0;
+                }
+                DownloadPolicy::SaveAs => {
+                    let dir = default_download_dir();
+                    if std::fs::create_dir_all(&dir).is_err() {
+                        if download_probe_enabled() {
+                            eprintln!(
+                                "DOWNLOAD_PROBE before_download tab={} policy=save-as cannot create download dir {}",
+                                self.tab_id,
+                                dir.display()
+                            );
+                        }
+                        return 0;
+                    }
+                    if download_probe_enabled() {
+                        eprintln!(
+                            "DOWNLOAD_PROBE before_download tab={} suggested={suggested:?} policy=save-as url={item_url}",
+                            self.tab_id
+                        );
+                    }
+                    // Suggest the default Downloads path; the dialog
+                    // owns the final choice (and any overwrite prompt).
+                    // No reservation file is created: nothing is
+                    // written until the user confirms, and canceling
+                    // the dialog cancels the download.
+                    let suggested_path = dir.join(&name);
+                    let path_text = suggested_path.to_string_lossy().into_owned();
+                    callback.cont(Some(&CefString::from(path_text.as_str())), 1);
+                    return 1;
+                }
+                DownloadPolicy::AutoSave => {}
+            }
             let dir = default_download_dir();
             if std::fs::create_dir_all(&dir).is_err() {
                 if download_probe_enabled() {
@@ -3739,9 +3866,9 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        basetime_ymd, before_browse_probe_line, cert_error_message, open_urlfrom_tab_action,
-        sanitize_download_name, should_create_browser, should_navigate_to_session,
-        unique_download_path, url_scheme, OpenUrlAction,
+        basetime_ymd, before_browse_probe_line, cert_error_message, download_policy,
+        open_urlfrom_tab_action, sanitize_download_name, should_create_browser,
+        should_navigate_to_session, unique_download_path, url_scheme, OpenUrlAction,
     };
 
     const A: &str = "https://www.youtube.com/";
@@ -3766,6 +3893,89 @@ mod tests {
         assert!(!should_create_browser(false, true, true));
         assert!(!should_create_browser(true, true, true));
         assert!(should_create_browser(false, false, false));
+    }
+
+    #[test]
+    fn download_policy_gates_schemes_and_risky_extensions() {
+        use super::DownloadPolicy::{AutoSave, Block, SaveAs};
+        // Ordinary types from ordinary schemes auto-save.
+        assert_eq!(
+            download_policy("https://example.com/report.pdf", "report.pdf"),
+            AutoSave
+        );
+        assert_eq!(
+            download_policy("blob:https://example.com/1234", "notes.txt"),
+            AutoSave
+        );
+        assert_eq!(
+            download_policy("https://example.com/feed", "download"),
+            AutoSave
+        );
+        // Executables/scripts route to Save-As regardless of case or
+        // a benign-looking earlier extension.
+        assert_eq!(
+            download_policy("https://example.com/setup.exe", "setup.exe"),
+            SaveAs
+        );
+        assert_eq!(
+            download_policy("https://example.com/SETUP.EXE", "SETUP.EXE"),
+            SaveAs
+        );
+        assert_eq!(
+            download_policy("https://example.com/a.txt.exe", "a.txt.exe"),
+            SaveAs
+        );
+        assert_eq!(
+            download_policy("https://example.com/run.ps1", "run.ps1"),
+            SaveAs
+        );
+        // Non-download schemes are blocked even for ordinary names.
+        assert_eq!(download_policy("javascript:alert(1)", "x.txt"), Block);
+        assert_eq!(download_policy("mailto:a@example.com", "x.txt"), Block);
+        assert_eq!(
+            download_policy("custom-scheme://host/x.txt", "x.txt"),
+            Block
+        );
+        assert_eq!(download_policy("", "x.txt"), Block);
+        // Scheme check wins over extension routing.
+        assert_eq!(download_policy("mailto:a@example.com", "x.exe"), Block);
+        // Uppercase scheme, data:/file: allowances, benign final ext.
+        assert_eq!(
+            download_policy("HTTPS://example.com/x.txt", "x.txt"),
+            AutoSave
+        );
+        assert_eq!(download_policy("data:text/plain,hi", "x.txt"), AutoSave);
+        assert_eq!(download_policy("file:///C:/x.txt", "x.txt"), AutoSave);
+        assert_eq!(
+            download_policy("https://example.com/a.exe.txt", "a.exe.txt"),
+            AutoSave
+        );
+        // Modern installer formats are risky too.
+        assert_eq!(
+            download_policy("https://example.com/a.msixbundle", "a.msixbundle"),
+            SaveAs
+        );
+        assert_eq!(
+            download_policy("https://example.com/a.appx", "a.appx"),
+            SaveAs
+        );
+        // Multibyte names and sanitize integration (trailing dot/space
+        // stripped before policy sees the name; leading dot = no ext).
+        assert_eq!(
+            download_policy(
+                "https://example.com/x",
+                &super::sanitize_download_name("résumé.PDF ")
+            ),
+            AutoSave
+        );
+        assert_eq!(
+            download_policy(
+                "https://example.com/x",
+                &super::sanitize_download_name("setup.exe.")
+            ),
+            SaveAs
+        );
+        assert_eq!(download_policy("https://example.com/x", ".exe"), AutoSave);
     }
 
     #[test]
