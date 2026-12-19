@@ -334,6 +334,30 @@ pub fn preflight() -> Option<i32> {
     }
 }
 
+/// Write `crash_reporter.cfg` beside the exe if missing (R2). Local
+/// storage only: no ServerURL, so crash dumps stay on this machine
+/// under `%LOCALAPPDATA%\Tessera\User Data` (AppName). Best-effort —
+/// a failure here must never block startup.
+fn write_crash_reporter_config() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let path = dir.join("crash_reporter.cfg");
+    if path.exists() {
+        return;
+    }
+    let config = format!(
+        "[Config]\nProductName=Tessera\nProductVersion={}\nAppName=Tessera\nMaxDatabaseSizeInMb=20\nMaxDatabaseAgeInDays=5\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if let Err(err) = std::fs::write(&path, config) {
+        eprintln!("tessera: crash_reporter.cfg write failed: {err}");
+    }
+}
+
 fn ensure_initialized() -> Result<(), String> {
     let result = INIT.get_or_init(|| {
         pin_api_version();
@@ -341,6 +365,7 @@ fn ensure_initialized() -> Result<(), String> {
         std::fs::create_dir_all(&cache_dir)
             .map_err(|error| format!("cannot create CEF cache directory: {error}"))?;
         let cache_path = cache_dir.to_string_lossy().into_owned();
+        write_crash_reporter_config();
 
         let settings = Settings {
             // Prototype only: the CEF sandbox bootstrap is not configured.
@@ -382,15 +407,19 @@ wrap_app! {
     struct CefHostApp;
 
     impl App {
-        /// Tessera's prototype uses CEF's software compositor: in the test
-        /// environment the CEF GPU helper process exits at startup with
-        /// `0x80000003` before its first frame. This is a documented
-        /// limitation; remove the switch where hardware GPU rendering works.
+        /// R2: hardware GPU is attempted by default. The software
+        /// compositor (`--disable-gpu`) is only forced when
+        /// `TESSERA_DISABLE_GPU=1` — the escape hatch for machines
+        /// where the GPU helper fails (historically `0x80000003` at
+        /// startup in the test environment; see probes doc).
         fn on_before_command_line_processing(
             &self,
             _process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
+            if std::env::var("TESSERA_DISABLE_GPU").as_deref() != Ok("1") {
+                return;
+            }
             if let Some(command_line) = command_line {
                 command_line.append_switch(Some(&CefString::from("disable-gpu")));
             }

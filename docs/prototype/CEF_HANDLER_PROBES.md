@@ -867,3 +867,33 @@ not). Closing the app while that modal dialog is open stalls
 shutdown until the dialog is dismissed, then exits cleanly
 (MISTAKES 49). Shortcuts follow the existing focus model: with the
 page focused they go to the page (MISTAKES 47).
+
+## R2: GPU attempt + crash reporting; sandbox NOT met (2026-12-19)
+
+- **GPU:** `--disable-gpu` is now appended only when
+  `TESSERA_DISABLE_GPU=1`. Live probe: without the flag the
+  `--type=gpu-process` child stays alive (no `--disable-gpu` on its
+  command line) and the restored example.com page renders correctly
+  at 175% zoom. The historical `0x80000003` GPU-helper failure does
+  not reproduce with CEF 158 on this machine; the env switch remains
+  as the documented fallback for machines where it does.
+- **Crash reporting:** `crash_reporter.cfg` is written beside the
+  exe at init when missing (`ProductName=Tessera`, `AppName=Tessera`,
+  20 MB / 5 day caps, **no ServerURL — dumps stay local** under
+  `%LOCALAPPDATA%\Tessera\User Data`). Live probe: a
+  `--type=crashpad-handler` child spawns on startup. A forced
+  renderer crash was not exercised (no safe in-app trigger; the
+  scheme allowlist blocks `chrome://crash`).
+- **Sandbox: criterion NOT met, deliberately deferred.** Proper
+  enablement needs the bundle-cef-app restructure (cef crate
+  `build_util::win`): convert the bin crate to a `cdylib` lib target
+  exporting the bootstrap entry, thread `windows_sandbox_info`
+  through `execute_process`/`initialize` (currently null), ship
+  CEF's `bootstrap.exe` as the app exe plus our DLL and manifest via
+  `bundle-cef-app`, then re-verify every handler flow. The bootstrap
+  entry contract is not documented in the shipped crate sources
+  (no examples), so blind restructuring risks breaking the whole
+  shell for unverifiable gain in this pass. `no_sandbox = 1` stays;
+  **do not enter real credentials** (unchanged warning). This is
+  the single unmet R2 exit criterion; everything else in R2
+  (find/zoom/print/scheme allowlist/GPU attempt/crash cfg) is done.
