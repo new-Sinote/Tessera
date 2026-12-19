@@ -8,8 +8,10 @@ mod toolbar;
 mod widgets;
 
 use crate::core::settings::{Settings, SettingsStore};
+use crate::core::storage::ProfileStore;
 use crate::core::{
-    parse_omnibox, shell_url_for_target, NavigationTarget, Session, NEWTAB_URL, SETTINGS_URL,
+    parse_omnibox, restore_session, serialize_session, shell_url_for_target, NavigationTarget,
+    Session, NEWTAB_URL, SETTINGS_URL,
 };
 use crate::engine::{
     media_permission_names, permission_names, ContextMenuEvent, Engine, JsDialogEvent,
@@ -25,6 +27,14 @@ use std::time::Duration;
 /// focus-aware omnibox synchronisation).
 pub(super) fn omnibox_id() -> egui::Id {
     egui::Id::unique("tessera_omnibox")
+}
+
+/// Current Unix time in milliseconds for profile-store timestamps.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// One row of the shell context menu. Returns true when clicked.
@@ -157,6 +167,14 @@ pub struct TesseraApp {
     pub(super) engine: Engine,
     pub(super) platform: PlatformInfo,
     pub(super) store: Option<SettingsStore>,
+    /// SQLite profile store (history/bookmarks/downloads/permissions/
+    /// session). Main-thread only; `None` when it could not be opened,
+    /// in which case the shell runs session-only like the prototype did.
+    pub(super) profile: Option<ProfileStore>,
+    /// Last (url, title) pair written to history, to avoid recording
+    /// the same commit twice (sync runs twice per frame).
+    pub(super) last_recorded_visit: Option<(String, String)>,
+    pub(super) history_query: String,
     pub(super) settings_path_display: String,
     pub(super) storage_notice: Option<String>,
     pub(super) palette: Palette,
@@ -214,12 +232,56 @@ impl TesseraApp {
         let metrics = Metrics::from_density(settings.appearance.density);
         theme::apply_style(ctx, &palette, settings.appearance.reduce_motion);
 
+        // Open the profile DB beside settings.json and restore the saved
+        // session when one exists. Any failure degrades to in-memory
+        // session-only operation with a storage notice (never wedges).
+        let (mut profile, mut storage_notice) = (None::<ProfileStore>, storage_notice);
+        let mut session = Session::starter();
+        match platform::profile_db_path() {
+            Ok(path) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match ProfileStore::open(&path) {
+                    Ok(mut store) => {
+                        if let Ok(Some(blob)) = store.load_session() {
+                            match restore_session(&blob) {
+                                Some(restored) => session = restored,
+                                None => {
+                                    // Preserve the only copy before the
+                                    // next save overwrites it, and say so.
+                                    eprintln!(
+                                        "tessera: saved session could not be restored; backed up to session_backup"
+                                    );
+                                    let _ = store.save_session_backup(&blob, now_ms());
+                                }
+                            }
+                        }
+                        profile = Some(store);
+                    }
+                    Err(err) => {
+                        if storage_notice.is_none() {
+                            storage_notice = Some(format!("Profile database unavailable: {err}"));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if storage_notice.is_none() {
+                    storage_notice = Some(err);
+                }
+            }
+        }
+
         let mut app = Self {
-            session: Session::starter(),
+            session,
             settings,
             engine,
             platform,
             store,
+            profile,
+            last_recorded_visit: None,
+            history_query: String::new(),
             settings_path_display,
             storage_notice,
             palette,
@@ -292,8 +354,11 @@ impl TesseraApp {
     }
 
     /// Apply the active webview's committed URL and title to the shell tab.
-    /// Returns true when shell state changed.
+    /// Returns true when shell state changed. A committed change also
+    /// records history and persists the session (both main-thread DB
+    /// writes); terminal download records are drained here too.
     fn sync_engine_to_session(&mut self) -> bool {
+        self.drain_download_records();
         if Engine::is_internal(self.session.active_url()) {
             return false;
         }
@@ -303,8 +368,63 @@ impl TesseraApp {
         let Some(url) = state.url.as_deref() else {
             return false;
         };
-        self.session
-            .sync_active_tab_from_engine(url, state.title.as_deref(), state.pending)
+        let changed =
+            self.session
+                .sync_active_tab_from_engine(url, state.title.as_deref(), state.pending);
+        if changed {
+            self.record_active_visit();
+            self.save_profile_session();
+        }
+        changed
+    }
+
+    /// Persist the current session blob (called on committed navigation
+    /// and from `Runtime::drop`). Failures are logged, never fatal.
+    pub(crate) fn save_profile_session(&mut self) {
+        if let Some(store) = &mut self.profile {
+            let blob = serialize_session(&self.session);
+            if let Err(err) = store.save_session(&blob, now_ms()) {
+                eprintln!("tessera: session save failed: {err}");
+            }
+        }
+    }
+
+    /// Record the active tab's committed URL in history once per URL
+    /// (keyed by URL alone: a later-arriving title for the same
+    /// navigation must not create a duplicate visit). The marker is
+    /// only set after a successful write so failures retry next sync.
+    fn record_active_visit(&mut self) {
+        let Some(tab) = self.session.active_tab() else {
+            return;
+        };
+        if self
+            .last_recorded_visit
+            .as_ref()
+            .is_some_and(|(url, _)| url == &tab.url)
+        {
+            return;
+        }
+        let pair = (tab.url.clone(), tab.title.clone());
+        if let Some(store) = &mut self.profile {
+            match store.record_visit(&pair.0, &pair.1, now_ms()) {
+                Ok(()) => self.last_recorded_visit = Some(pair),
+                Err(err) => eprintln!("tessera: history record failed: {err}"),
+            }
+        }
+    }
+
+    /// Move terminal download records from the engine queue into the DB.
+    fn drain_download_records(&mut self) {
+        let records = self.engine.take_download_records();
+        if records.is_empty() || self.profile.is_none() {
+            return;
+        }
+        let store = self.profile.as_mut().expect("checked above");
+        for record in &records {
+            if let Err(err) = store.record_download(record) {
+                eprintln!("tessera: download record failed: {err}");
+            }
+        }
     }
 
     fn now(&self, ctx: &Context) -> f64 {
@@ -393,6 +513,7 @@ impl TesseraApp {
         let _ = self.session.new_tab();
         self.refresh_omnibox_from_tab();
         self.focus_omnibox = focus_omnibox;
+        self.save_profile_session();
         let _ = ctx;
     }
 
@@ -478,6 +599,28 @@ impl TesseraApp {
         let key = (event.origin.clone(), event.media, event.permissions);
         if !event.origin.is_empty() {
             if let Some(allowed) = self.permission_decisions.get(&key).copied() {
+                self.engine.answer_permission_prompt(
+                    event.request_id,
+                    event.tab_id,
+                    allowed,
+                    event.permissions,
+                );
+                return;
+            }
+            // Persisted decision from a previous run (uniform bits only;
+            // mixed/undecided falls through to a prompt).
+            let kind = if event.media { 1 } else { 0 };
+            let stored = self
+                .profile
+                .as_ref()
+                .and_then(|store| {
+                    store
+                        .permission_decision(&event.origin, kind, event.permissions)
+                        .ok()
+                })
+                .flatten();
+            if let Some(allowed) = stored {
+                self.permission_decisions.insert(key, allowed);
                 self.engine.answer_permission_prompt(
                     event.request_id,
                     event.tab_id,
@@ -594,6 +737,14 @@ impl TesseraApp {
         if store_decision && !req.origin.is_empty() {
             self.permission_decisions
                 .insert((req.origin.clone(), req.media, req.permissions), allowed);
+            let kind = if req.media { 1 } else { 0 };
+            if let Some(store) = &mut self.profile {
+                if let Err(err) =
+                    store.record_permission(&req.origin, kind, req.permissions, allowed, now_ms())
+                {
+                    eprintln!("tessera: permission persist failed: {err}");
+                }
+            }
         }
         self.engine
             .answer_permission_prompt(req.request_id, req.tab_id, allowed, req.permissions);
@@ -1235,6 +1386,7 @@ impl TesseraApp {
         if let Some(title) = self.session.close_tab(index) {
             self.refresh_omnibox_from_tab();
             self.show_toast(ctx, format!("Closed \"{title}\""), ToastKind::Info);
+            self.save_profile_session();
         }
     }
 
@@ -1358,6 +1510,7 @@ impl TesseraApp {
             reload,
             back,
             forward,
+            toggle_bookmark,
         ) = ctx.input_mut(|input| {
             let prev = input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
             let next = input.consume_key(Modifiers::CTRL, Key::Tab);
@@ -1373,6 +1526,7 @@ impl TesseraApp {
                     || input.consume_key(Modifiers::NONE, Key::F5),
                 input.consume_key(Modifiers::ALT, Key::ArrowLeft),
                 input.consume_key(Modifiers::ALT, Key::ArrowRight),
+                input.consume_key(Modifiers::CTRL, Key::D),
             )
         });
 
@@ -1407,6 +1561,57 @@ impl TesseraApp {
         }
         if forward {
             self.go_forward();
+        }
+        if toggle_bookmark {
+            self.toggle_bookmark_active(ctx);
+        }
+    }
+
+    /// Ctrl+D: bookmark the active web tab, or remove its bookmark.
+    fn toggle_bookmark_active(&mut self, ctx: &Context) {
+        let Some(tab) = self.session.active_tab().cloned() else {
+            return;
+        };
+        if tab.url.starts_with("tessera://") || tab.url.is_empty() || tab.url == "about:blank" {
+            return;
+        }
+        let Some(store) = &mut self.profile else {
+            self.show_toast(
+                ctx,
+                "Bookmarks unavailable (profile database failed to open).",
+                ToastKind::Warning,
+            );
+            return;
+        };
+        let exists = store
+            .list_bookmarks()
+            .map(|list| {
+                list.iter()
+                    .any(|b| crate::engine::same_url(&b.url, &tab.url))
+            })
+            .unwrap_or(false);
+        let result = if exists {
+            store.remove_bookmark(&tab.url).map(|_| false)
+        } else {
+            store
+                .add_bookmark(&tab.url, &tab.title, now_ms())
+                .map(|_| true)
+        };
+        match result {
+            Ok(true) => self.show_toast(
+                ctx,
+                format!("Bookmarked \"{}\"", tab.title),
+                ToastKind::Info,
+            ),
+            Ok(false) => self.show_toast(
+                ctx,
+                format!("Removed bookmark \"{}\"", tab.title),
+                ToastKind::Info,
+            ),
+            Err(err) => {
+                eprintln!("tessera: bookmark toggle failed: {err}");
+                self.show_toast(ctx, "Bookmark could not be saved.", ToastKind::Warning);
+            }
         }
     }
 

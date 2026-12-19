@@ -1,9 +1,11 @@
 //! Pure browser-shell state: Spaces, tabs, navigation parsing and per-tab history.
 //!
-//! Nothing in this module performs I/O, network access, or rendering. Every
-//! state transition is deterministic and unit-tested.
+//! State transitions are deterministic and unit-tested. The `settings`
+//! and `storage` submodules are the I/O boundary: JSON settings and the
+//! SQLite profile store, both touched only on the main (UI) thread.
 
 pub mod settings;
+pub mod storage;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -772,6 +774,148 @@ impl Session {
     }
 }
 
+/// Serialize the session (Spaces, tabs, per-tab history, selection) to
+/// the JSON blob stored in the profile DB. Tab ids are process-local
+/// and intentionally not persisted; restore allocates fresh ones.
+pub fn serialize_session(session: &Session) -> String {
+    let spaces: Vec<serde_json::Value> = session
+        .spaces
+        .iter()
+        .map(|space| {
+            let color = match space.color {
+                SpaceColor::Amber => "amber",
+                SpaceColor::Teal => "teal",
+                SpaceColor::Violet => "violet",
+            };
+            serde_json::json!({
+                "name": space.name,
+                "color": color,
+                "description": space.description,
+                "active_tab": space.active_tab,
+                "tabs": space.tabs.iter().map(|tab| serde_json::json!({
+                    "url": tab.url,
+                    "title": tab.title,
+                    "history": tab.history,
+                    "history_index": tab.history_index,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "v": 1,
+        "active_space": session.active_space,
+        "spaces": spaces,
+    })
+    .to_string()
+}
+
+/// Inverse of `serialize_session`. Any structural problem (unparseable
+/// JSON, missing/oversized fields) yields `None` so the caller falls
+/// back to the starter session — a corrupt blob must never wedge or
+/// partially restore. Restored web tabs keep their URLs but get no
+/// browser until activated (engine reconcile creates it lazily).
+pub fn restore_session(blob: &str) -> Option<Session> {
+    if blob.len() > 1_000_000 {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_str(blob).ok()?;
+    if root.get("v")?.as_u64()? != 1 {
+        return None;
+    }
+    let spaces_json = root.get("spaces")?.as_array()?;
+    if spaces_json.is_empty() || spaces_json.len() > 64 {
+        return None;
+    }
+    let mut spaces = Vec::with_capacity(spaces_json.len());
+    for space_json in spaces_json {
+        let tabs_json = space_json.get("tabs")?.as_array()?;
+        if tabs_json.is_empty() || tabs_json.len() > 256 {
+            return None;
+        }
+        let mut tabs = Vec::with_capacity(tabs_json.len());
+        for tab_json in tabs_json {
+            let url = tab_json.get("url")?.as_str()?.to_owned();
+            if url.is_empty() {
+                return None;
+            }
+            let mut history: Vec<String> = tab_json
+                .get("history")
+                .and_then(|value| value.as_array())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| entry.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if history.is_empty() {
+                history = vec![url.clone()];
+            }
+            // Keep the most recent 256 entries (the live end) and shift
+            // the index by the same amount so position/URL stay aligned.
+            let dropped = history.len().saturating_sub(256);
+            if dropped > 0 {
+                history.drain(..dropped);
+            }
+            let history_index = tab_json
+                .get("history_index")
+                .and_then(|value| value.as_u64())
+                .map(|value| (value as usize).saturating_sub(dropped))
+                .unwrap_or(history.len() - 1)
+                .min(history.len() - 1);
+            let title = tab_json
+                .get("title")
+                .and_then(|value| value.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| title_for_url_with_engine(&url, "CEF"));
+            tabs.push(Tab {
+                id: allocate_tab_id(),
+                title,
+                url,
+                history,
+                history_index,
+                engine_name: "CEF",
+            });
+        }
+        let active_tab = space_json
+            .get("active_tab")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as usize)
+            .unwrap_or(0)
+            .min(tabs.len() - 1);
+        spaces.push(Space {
+            name: space_json
+                .get("name")
+                .and_then(|value| value.as_str())
+                .unwrap_or("Space")
+                .to_owned(),
+            color: match space_json.get("color").and_then(|value| value.as_str()) {
+                Some("teal") => SpaceColor::Teal,
+                Some("violet") => SpaceColor::Violet,
+                _ => SpaceColor::Amber,
+            },
+            description: space_json
+                .get("description")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            tabs,
+            active_tab,
+        });
+    }
+    let active_space = root
+        .get("active_space")
+        .and_then(|value| value.as_u64())
+        .map(|value| value as usize)
+        .unwrap_or(0)
+        .min(spaces.len() - 1);
+    Some(Session {
+        spaces,
+        active_space,
+        engine_name: "CEF",
+    })
+}
+
 /// Compare two URL strings by parsed value, falling back to exact text, so
 /// `https://example.com` and `https://example.com/` compare equal.
 fn same_url(a: &str, b: &str) -> bool {
@@ -804,6 +948,31 @@ mod tests {
     use super::*;
 
     const TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
+
+    #[test]
+    fn session_blob_round_trips_and_rejects_garbage() {
+        let session = Session::starter();
+        let blob = serialize_session(&session);
+        let restored = restore_session(&blob).expect("starter blob restores");
+        assert_eq!(restored.spaces.len(), session.spaces.len());
+        assert_eq!(restored.total_tabs(), session.total_tabs());
+        assert_eq!(restored.active_space, session.active_space);
+        for (before, after) in session.spaces.iter().zip(&restored.spaces) {
+            assert_eq!(before.name, after.name);
+            assert_eq!(before.color, after.color);
+            assert_eq!(before.active_tab, after.active_tab);
+            for (tab_before, tab_after) in before.tabs.iter().zip(&after.tabs) {
+                assert_eq!(tab_before.url, tab_after.url);
+                assert_eq!(tab_before.history, tab_after.history);
+                assert_eq!(tab_before.history_index, tab_after.history_index);
+                assert_ne!(tab_before.id, tab_after.id);
+            }
+        }
+        assert!(restore_session("not json").is_none());
+        assert!(restore_session("{}").is_none());
+        assert!(restore_session(r#"{"v":99,"spaces":[]}"#).is_none());
+        assert!(restore_session(r#"{"v":1,"spaces":[]}"#).is_none());
+    }
 
     #[test]
     fn starter_has_three_spaces_with_expected_tabs() {

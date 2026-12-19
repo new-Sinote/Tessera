@@ -41,6 +41,14 @@ pub fn settings_path() -> Result<PathBuf, String> {
     Ok(dirs.config_dir().join(APP_NAME).join("settings.json"))
 }
 
+/// Returns the full path of the SQLite profile database, beside the
+/// settings file: `%APPDATA%\Tessera\profile.db` on Windows.
+pub fn profile_db_path() -> Result<PathBuf, String> {
+    let dirs = BaseDirs::new()
+        .ok_or_else(|| "Could not resolve the user profile directory.".to_owned())?;
+    Ok(dirs.config_dir().join(APP_NAME).join("profile.db"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

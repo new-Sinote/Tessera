@@ -311,24 +311,9 @@ impl TesseraApp {
                     InternalPage::Settings => self.settings_page(ui),
                     InternalPage::Engine => self.engine_page(ui),
                     InternalPage::EnginePending(request) => self.pending_page(ui, &request),
-                    InternalPage::Bookmarks => self.placeholder_page(
-                        ui,
-                        "Bookmarks",
-                        "Saved pages will appear here once the library store is implemented.",
-                        "Nothing has been bookmarked yet, and no bookmark data is stored on disk.",
-                    ),
-                    InternalPage::History => self.placeholder_page(
-                        ui,
-                        "History",
-                        "Visited pages will appear here once history storage is implemented.",
-                        "Tessera does not keep a history library yet; only per-tab back/forward state lives in memory.",
-                    ),
-                    InternalPage::Downloads => self.placeholder_page(
-                        ui,
-                        "Downloads",
-                        "Files downloaded from web pages are saved in your Downloads folder.",
-                        "A downloads library is not implemented yet, so downloaded files are not listed here.",
-                    ),
+                    InternalPage::Bookmarks => self.bookmarks_page(ui),
+                    InternalPage::History => self.history_page(ui),
+                    InternalPage::Downloads => self.downloads_page(ui),
                 }
             },
         );
@@ -1481,6 +1466,280 @@ impl TesseraApp {
             Some("edit") => self.focus_omnibox = true,
             _ => {}
         }
+    }
+
+    // ----------------------------------------------------------------------
+    // Library pages (profile DB backed)
+    // ----------------------------------------------------------------------
+
+    fn navigate_to_url(&mut self, url: &str) {
+        self.session.navigate_active(url.to_owned());
+        self.refresh_omnibox_from_tab();
+        self.engine.on_address_submitted();
+    }
+
+    fn library_column(_ui: &Ui, width: f32) -> f32 {
+        (width - 64.0)
+            .clamp(320.0, 580.0)
+            .min((width - 32.0).max(220.0))
+    }
+
+    fn history_page(&mut self, ui: &mut Ui) {
+        let p = self.palette.clone();
+        let visits = match &self.profile {
+            Some(store) => {
+                if self.history_query.trim().is_empty() {
+                    store.recent_visits(100).unwrap_or_default()
+                } else {
+                    store
+                        .search_visits(&self.history_query, 100)
+                        .unwrap_or_default()
+                }
+            }
+            None => Vec::new(),
+        };
+        if self.profile.is_none() {
+            self.placeholder_page(
+                ui,
+                "History",
+                "History storage is unavailable.",
+                "The profile database could not be opened, so visited pages are not recorded.",
+            );
+            return;
+        }
+        if visits.is_empty() && self.history_query.trim().is_empty() {
+            self.placeholder_page(
+                ui,
+                "History",
+                "Visited pages will appear here.",
+                "History is stored in your profile database and survives restart.",
+            );
+            return;
+        }
+        let col_w = Self::library_column(ui, ui.available_width());
+        let mut clicked: Option<String> = None;
+        ScrollArea::vertical()
+            .id_salt("tessera_history_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(48.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            paragraph_centered(
+                                ui,
+                                "History",
+                                theme::semibold(28.0),
+                                p.text_primary,
+                                col_w,
+                            );
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.history_query)
+                                    .desired_width(col_w)
+                                    .hint_text("Search history"),
+                            );
+                            ui.add_space(16.0);
+                            if visits.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No matching visits.")
+                                        .font(theme::font(13.5))
+                                        .color(p.text_secondary),
+                                );
+                            }
+                            for visit in &visits {
+                                let label = if visit.title.is_empty() {
+                                    visit.url.clone()
+                                } else {
+                                    visit.title.clone()
+                                };
+                                if ui
+                                    .add(egui::Button::new(
+                                        egui::RichText::new(label).font(theme::font(14.0)),
+                                    ))
+                                    .clicked()
+                                {
+                                    clicked = Some(visit.url.clone());
+                                }
+                                ui.label(
+                                    egui::RichText::new(&visit.url)
+                                        .font(theme::font(12.0))
+                                        .color(p.text_secondary),
+                                );
+                                ui.add_space(10.0);
+                            }
+                        },
+                    );
+                });
+            });
+        if let Some(url) = clicked {
+            self.navigate_to_url(&url);
+        }
+    }
+
+    fn bookmarks_page(&mut self, ui: &mut Ui) {
+        let p = self.palette.clone();
+        let bookmarks = self
+            .profile
+            .as_ref()
+            .and_then(|store| store.list_bookmarks().ok())
+            .unwrap_or_default();
+        if self.profile.is_none() {
+            self.placeholder_page(
+                ui,
+                "Bookmarks",
+                "Bookmark storage is unavailable.",
+                "The profile database could not be opened, so bookmarks are not saved.",
+            );
+            return;
+        }
+        if bookmarks.is_empty() {
+            self.placeholder_page(
+                ui,
+                "Bookmarks",
+                "No bookmarks yet.",
+                "Press Ctrl+D on a page to bookmark it; bookmarks are stored in your profile database.",
+            );
+            return;
+        }
+        let col_w = Self::library_column(ui, ui.available_width());
+        let mut clicked: Option<String> = None;
+        let mut remove: Option<String> = None;
+        ScrollArea::vertical()
+            .id_salt("tessera_bookmarks_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(48.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            paragraph_centered(
+                                ui,
+                                "Bookmarks",
+                                theme::semibold(28.0),
+                                p.text_primary,
+                                col_w,
+                            );
+                            ui.add_space(16.0);
+                            for bookmark in &bookmarks {
+                                ui.horizontal(|ui| {
+                                    let label = if bookmark.title.is_empty() {
+                                        bookmark.url.clone()
+                                    } else {
+                                        bookmark.title.clone()
+                                    };
+                                    if ui
+                                        .add(egui::Button::new(
+                                            egui::RichText::new(label).font(theme::font(14.0)),
+                                        ))
+                                        .clicked()
+                                    {
+                                        clicked = Some(bookmark.url.clone());
+                                    }
+                                    if ui.button("Remove").clicked() {
+                                        remove = Some(bookmark.url.clone());
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new(&bookmark.url)
+                                        .font(theme::font(12.0))
+                                        .color(p.text_secondary),
+                                );
+                                ui.add_space(10.0);
+                            }
+                        },
+                    );
+                });
+            });
+        if let Some(url) = remove {
+            if let Some(store) = &mut self.profile {
+                let _ = store.remove_bookmark(&url);
+            }
+        }
+        if let Some(url) = clicked {
+            self.navigate_to_url(&url);
+        }
+    }
+
+    fn downloads_page(&mut self, ui: &mut Ui) {
+        let p = self.palette.clone();
+        let downloads = self
+            .profile
+            .as_ref()
+            .and_then(|store| store.list_downloads(100).ok())
+            .unwrap_or_default();
+        if self.profile.is_none() {
+            self.placeholder_page(
+                ui,
+                "Downloads",
+                "Download records are unavailable.",
+                "The profile database could not be opened, so downloads are not listed.",
+            );
+            return;
+        }
+        if downloads.is_empty() {
+            self.placeholder_page(
+                ui,
+                "Downloads",
+                "Files downloaded from web pages are saved in your Downloads folder.",
+                "Finished downloads will be listed here.",
+            );
+            return;
+        }
+        let col_w = Self::library_column(ui, ui.available_width());
+        ScrollArea::vertical()
+            .id_salt("tessera_downloads_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(48.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            paragraph_centered(
+                                ui,
+                                "Downloads",
+                                theme::semibold(28.0),
+                                p.text_primary,
+                                col_w,
+                            );
+                            ui.add_space(16.0);
+                            for download in &downloads {
+                                let name = std::path::Path::new(&download.path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| download.path.clone());
+                                ui.label(
+                                    egui::RichText::new(name)
+                                        .font(theme::semibold(14.0))
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {}",
+                                        download.state, download.path
+                                    ))
+                                    .font(theme::font(12.0))
+                                    .color(p.text_secondary),
+                                );
+                                if !download.path.is_empty() && ui.button("Open folder").clicked() {
+                                    let arg = format!("/select,{}", download.path);
+                                    let _ = std::process::Command::new("explorer").arg(arg).spawn();
+                                }
+                                ui.add_space(10.0);
+                            }
+                        },
+                    );
+                });
+            });
     }
 
     // ----------------------------------------------------------------------

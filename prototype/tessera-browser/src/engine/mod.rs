@@ -430,6 +430,12 @@ impl Engine {
         self.inner.sync_active_view()
     }
 
+    /// Drain terminal download records queued by CEF threads for the
+    /// shell to persist into the profile DB on the main thread.
+    pub fn take_download_records(&mut self) -> Vec<crate::core::storage::DownloadRecord> {
+        self.inner.take_download_records()
+    }
+
     pub fn reload_tab(&mut self, tab_id: u64) {
         self.inner.reload_tab(tab_id);
     }

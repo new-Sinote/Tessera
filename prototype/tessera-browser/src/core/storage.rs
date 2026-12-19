@@ -1,0 +1,599 @@
+//! SQLite profile store (`profile.db`): visits, bookmarks, downloads,
+//! persisted permission grants, and the saved session blob.
+//!
+//! Threading contract: every call runs on the main (UI) thread. CEF
+//! callbacks never touch this store directly — the shell records on
+//! their behalf from its frame loop.
+//!
+//! Schema versioning uses `PRAGMA user_version`; v1 is created in one
+//! transaction. A database from a newer version is refused rather than
+//! silently downgraded.
+
+use std::fmt;
+use std::path::Path;
+
+use rusqlite::{params, Connection};
+
+/// Current schema version written by this build.
+pub const SCHEMA_VERSION: i32 = 1;
+
+#[derive(Debug)]
+pub enum StorageError {
+    Db(rusqlite::Error),
+    UnsupportedVersion(i32),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageError::Db(err) => write!(f, "profile database error: {err}"),
+            StorageError::UnsupportedVersion(version) => {
+                write!(
+                    f,
+                    "profile database schema v{version} is newer than supported v{SCHEMA_VERSION}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(err: rusqlite::Error) -> Self {
+        StorageError::Db(err)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StorageError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Visit {
+    pub url: String,
+    pub title: String,
+    pub visited_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bookmark {
+    pub url: String,
+    pub title: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRecord {
+    pub url: String,
+    pub path: String,
+    pub received_bytes: i64,
+    pub total_bytes: i64,
+    pub state: String,
+    pub updated_at_ms: i64,
+}
+
+pub struct ProfileStore {
+    conn: Connection,
+}
+
+impl ProfileStore {
+    /// Open (creating if needed) the profile database at `path` and run
+    /// migrations. The parent directory must exist.
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    /// In-memory store for tests.
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        // WAL is a no-op (returns "memory") for in-memory databases.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let mut store = ProfileStore { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        match version {
+            SCHEMA_VERSION => Ok(()),
+            0 => {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(
+                    "
+                    CREATE TABLE visits (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        url TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        visited_at_ms INTEGER NOT NULL
+                    );
+                    CREATE VIRTUAL TABLE visits_fts USING fts5(url, title);
+                    CREATE TABLE bookmarks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        url TEXT NOT NULL UNIQUE,
+                        title TEXT NOT NULL DEFAULT '',
+                        created_at_ms INTEGER NOT NULL
+                    );
+                    CREATE TABLE downloads (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        url TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        received_bytes INTEGER NOT NULL DEFAULT 0,
+                        total_bytes INTEGER NOT NULL DEFAULT -1,
+                        state TEXT NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
+                    );
+                    CREATE TABLE permissions (
+                        host TEXT NOT NULL,
+                        kind INTEGER NOT NULL,
+                        granted_mask INTEGER NOT NULL DEFAULT 0,
+                        denied_mask INTEGER NOT NULL DEFAULT 0,
+                        updated_at_ms INTEGER NOT NULL,
+                        PRIMARY KEY (host, kind)
+                    );
+                    CREATE TABLE session (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        blob TEXT NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
+                    );
+                    CREATE TABLE session_backup (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        blob TEXT NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
+                    );
+                    ",
+                )?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+                Ok(())
+            }
+            other => Err(StorageError::UnsupportedVersion(other)),
+        }
+    }
+
+    /// Record one committed navigation. Internal pages and blank URLs
+    /// are not history and are skipped.
+    pub fn record_visit(&mut self, url: &str, title: &str, visited_at_ms: i64) -> Result<()> {
+        if url.is_empty() || url.starts_with("tessera://") || url == "about:blank" {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO visits (url, title, visited_at_ms) VALUES (?1, ?2, ?3)",
+            params![url, title, visited_at_ms],
+        )?;
+        let rowid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO visits_fts (rowid, url, title) VALUES (?1, ?2, ?3)",
+            params![rowid, url, title],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Most recent visits, newest first.
+    pub fn recent_visits(&self, limit: i64) -> Result<Vec<Visit>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url, title, visited_at_ms FROM visits ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit], visit_from_row)?;
+        collect(rows)
+    }
+
+    /// Full-text search over visits (FTS5) supplemented by a substring
+    /// LIKE scan — FTS tokenizers can miss arbitrary CJK substrings and
+    /// cross-field partial hits, so LIKE results (deduplicated) fill
+    /// whatever FTS did not return, up to `limit`.
+    pub fn search_visits(&self, query: &str, limit: i64) -> Result<Vec<Visit>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return self.recent_visits(limit);
+        }
+        let max = limit.max(0) as usize;
+        let fts_query = fts_match_query(query);
+        let mut results: Vec<Visit> = (|| {
+            let mut stmt = self.conn.prepare(
+                "SELECT v.url, v.title, v.visited_at_ms
+                 FROM visits_fts f JOIN visits v ON v.id = f.rowid
+                 WHERE fMATCH ?1
+                 ORDER BY rank
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![fts_query, limit], visit_from_row)?;
+            collect(rows)
+        })()
+        .unwrap_or_default();
+        if results.len() < max {
+            let pattern = format!("%{}%", escape_like(query));
+            let mut stmt = self.conn.prepare(
+                "SELECT url, title, visited_at_ms FROM visits
+                 WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, limit], visit_from_row)?;
+            for visit in collect(rows)? {
+                if results.len() >= max {
+                    break;
+                }
+                if !results.contains(&visit) {
+                    results.push(visit);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn add_bookmark(&mut self, url: &str, title: &str, created_at_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO bookmarks (url, title, created_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+            params![url, title, created_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url, title, created_at_ms FROM bookmarks ORDER BY id DESC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Bookmark {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                created_at_ms: row.get(2)?,
+            })
+        })?;
+        collect(rows)
+    }
+
+    /// Returns true when a bookmark row was actually removed.
+    pub fn remove_bookmark(&mut self, url: &str) -> Result<bool> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+        Ok(removed > 0)
+    }
+
+    pub fn record_download(&mut self, record: &DownloadRecord) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO downloads (url, path, received_bytes, total_bytes, state, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                record.url,
+                record.path,
+                record.received_bytes,
+                record.total_bytes,
+                record.state,
+                record.updated_at_ms
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn list_downloads(&self, limit: i64) -> Result<Vec<DownloadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, path, received_bytes, total_bytes, state, updated_at_ms
+             FROM downloads ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok(DownloadRecord {
+                url: row.get(0)?,
+                path: row.get(1)?,
+                received_bytes: row.get(2)?,
+                total_bytes: row.get(3)?,
+                state: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        collect(rows)
+    }
+
+    /// Remembered decision for one exact request mask, if every bit in
+    /// `mask` has a uniform stored decision. `kind` separates the two
+    /// engine bit spaces (general prompts vs media): 0 = general,
+    /// 1 = media. Mixed or undecided bits return `None` (prompt).
+    pub fn permission_decision(&self, host: &str, kind: i64, mask: u32) -> Result<Option<bool>> {
+        if mask == 0 {
+            return Ok(None);
+        }
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT granted_mask, denied_mask FROM permissions
+                 WHERE host = ?1 AND kind = ?2",
+                params![host, kind],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let Some((granted, denied)) = row else {
+            return Ok(None);
+        };
+        let granted = granted.max(0) as u32;
+        let denied = denied.max(0) as u32;
+        if mask & !(granted | denied) != 0 {
+            return Ok(None);
+        }
+        // Mixed granted+denied within one request cannot be answered
+        // with a single allow/deny — prompt again.
+        if mask & granted != 0 && mask & denied != 0 {
+            return Ok(None);
+        }
+        Ok(Some(mask & denied == 0))
+    }
+
+    /// Record an allow/deny decision for `bits` (moves them between the
+    /// granted and denied masks). Returns the new granted mask.
+    pub fn record_permission(
+        &mut self,
+        host: &str,
+        kind: i64,
+        bits: u32,
+        granted: bool,
+        updated_at_ms: i64,
+    ) -> Result<u32> {
+        let current: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT granted_mask, denied_mask FROM permissions
+                 WHERE host = ?1 AND kind = ?2",
+                params![host, kind],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let (old_granted, old_denied) = match current {
+            Some((g, d)) => (g.max(0) as u32, d.max(0) as u32),
+            None => (0, 0),
+        };
+        let (new_granted, new_denied) = if granted {
+            (old_granted | bits, old_denied & !bits)
+        } else {
+            (old_granted & !bits, old_denied | bits)
+        };
+        self.conn.execute(
+            "INSERT INTO permissions (host, kind, granted_mask, denied_mask, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(host, kind) DO UPDATE SET
+                 granted_mask = excluded.granted_mask,
+                 denied_mask = excluded.denied_mask,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                host,
+                kind,
+                i64::from(new_granted),
+                i64::from(new_denied),
+                updated_at_ms
+            ],
+        )?;
+        Ok(new_granted)
+    }
+
+    pub fn save_session(&mut self, blob: &str, updated_at_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO session (id, blob, updated_at_ms) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET blob = excluded.blob,
+                                           updated_at_ms = excluded.updated_at_ms",
+            params![blob, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Preserve a session blob that failed to restore, so the next
+    /// save does not destroy the only copy of a recoverable session.
+    pub fn save_session_backup(&mut self, blob: &str, updated_at_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO session_backup (id, blob, updated_at_ms) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET blob = excluded.blob,
+                                           updated_at_ms = excluded.updated_at_ms",
+            params![blob, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_session(&self) -> Result<Option<String>> {
+        let blob: Option<String> = self
+            .conn
+            .query_row("SELECT blob FROM session WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .ok();
+        Ok(blob)
+    }
+
+    #[cfg(test)]
+    pub fn schema_version(&self) -> Result<i32> {
+        let version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(version)
+    }
+}
+
+fn visit_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Visit> {
+    Ok(Visit {
+        url: row.get(0)?,
+        title: row.get(1)?,
+        visited_at_ms: row.get(2)?,
+    })
+}
+
+fn collect<T>(
+    rows: rusqlite::MappedRows<'_, impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Build an FTS5 MATCH expression: every whitespace-separated term is a
+/// quoted phrase (embedded quotes doubled), terms joined by implicit
+/// AND. An all-punctuation query falls back to the raw text quoted.
+fn fts_match_query(query: &str) -> String {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    if terms.is_empty() {
+        format!("\"{}\"", query.replace('"', "\"\""))
+    } else {
+        terms.join(" ")
+    }
+}
+
+fn escape_like(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record() -> DownloadRecord {
+        DownloadRecord {
+            url: "https://example.com/file.zip".to_owned(),
+            path: "C:\\Users\\x\\Downloads\\file.zip".to_owned(),
+            received_bytes: 10,
+            total_bytes: 10,
+            state: "complete".to_owned(),
+            updated_at_ms: 42,
+        }
+    }
+
+    #[test]
+    fn fresh_store_migrates_to_v1_and_reopen_is_idempotent() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tessera-storage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile.db");
+        {
+            let mut store = ProfileStore::open(&path)?;
+            assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+            store.record_visit("https://example.com/", "Example", 1000)?;
+        }
+        {
+            // Reopen: migration must be a no-op and data must survive.
+            let store = ProfileStore::open(&path)?;
+            assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+            let recent = store.recent_visits(10)?;
+            assert_eq!(recent.len(), 1);
+            assert_eq!(recent[0].url, "https://example.com/");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn visits_skip_internal_pages_and_search_finds_text() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        store.record_visit("tessera://history", "History", 1)?;
+        store.record_visit("", "empty", 2)?;
+        store.record_visit("https://example.com/rust", "Rust Programming", 3)?;
+        store.record_visit("https://example.com/other", "Cooking", 4)?;
+        let all = store.recent_visits(10)?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].url, "https://example.com/other");
+
+        let hits = store.search_visits("rust", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Rust Programming");
+        Ok(())
+    }
+
+    #[test]
+    fn search_finds_cjk_and_arabic_substrings() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        store.record_visit("https://example.com/settings", "浏览器设置页面", 1)?;
+        store.record_visit("https://example.com/lang", "إعدادات المتصفح", 2)?;
+        store.record_visit("https://example.com/plain", "Plain page", 3)?;
+
+        let cjk = store.search_visits("设置", 10)?;
+        assert!(
+            cjk.iter().any(|v| v.title.contains("浏览器设置")),
+            "{cjk:?}"
+        );
+        let arabic = store.search_visits("المتصفح", 10)?;
+        assert!(
+            arabic.iter().any(|v| v.title.contains("المتصفح")),
+            "{arabic:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bookmarks_upsert_by_url_and_remove() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        store.add_bookmark("https://example.com/", "Example", 1)?;
+        store.add_bookmark("https://example.com/", "Example Renamed", 2)?;
+        let list = store.list_bookmarks()?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Example Renamed");
+        assert!(store.remove_bookmark("https://example.com/")?);
+        assert!(!store.remove_bookmark("https://example.com/")?);
+        assert!(store.list_bookmarks()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_round_trip() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        let id = store.record_download(&sample_record())?;
+        assert!(id > 0);
+        let list = store.list_downloads(10)?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, "complete");
+        assert_eq!(list[0].total_bytes, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn permission_decisions_are_tri_state_and_per_kind() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        // Undecided: prompt.
+        assert_eq!(store.permission_decision("example.com", 0, 0b0011)?, None);
+        store.record_permission("example.com", 0, 0b0011, true, 1)?;
+        assert_eq!(
+            store.permission_decision("example.com", 0, 0b0011)?,
+            Some(true)
+        );
+        // A fresh bit in the mask is undecided again.
+        assert_eq!(store.permission_decision("example.com", 0, 0b0111)?, None);
+        // Deny moves the bit across; kinds/hosts are independent.
+        store.record_permission("example.com", 0, 0b0001, false, 2)?;
+        assert_eq!(
+            store.permission_decision("example.com", 0, 0b0001)?,
+            Some(false)
+        );
+        // Mixed granted+denied mask cannot be answered uniformly.
+        assert_eq!(store.permission_decision("example.com", 0, 0b0011)?, None);
+        assert_eq!(store.permission_decision("example.com", 1, 0b0011)?, None);
+        assert_eq!(store.permission_decision("other.com", 0, 0b0011)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn session_blob_round_trip_and_overwrite() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        assert_eq!(store.load_session()?, None);
+        store.save_session("first", 1)?;
+        store.save_session("second", 2)?;
+        assert_eq!(store.load_session()?, Some("second".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn fts_query_quoting_escapes_embedded_quotes() {
+        assert_eq!(fts_match_query("a \"b c"), "\"a\" \"\"\"b\" \"c\"");
+        assert_eq!(escape_like("10%_\\"), "10\\%\\_\\\\");
+    }
+}

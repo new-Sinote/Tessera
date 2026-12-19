@@ -991,6 +991,32 @@ fn lock_download_reserved() -> std::sync::MutexGuard<'static, ReservedDownloads>
     }
 }
 
+/// Terminal download records queued by CEF threads for the shell to
+/// persist on the main thread (the profile DB is main-thread only).
+static DOWNLOAD_RECORDS: OnceLock<Mutex<Vec<crate::core::storage::DownloadRecord>>> =
+    OnceLock::new();
+
+fn lock_download_records(
+) -> std::sync::MutexGuard<'static, Vec<crate::core::storage::DownloadRecord>> {
+    let records = DOWNLOAD_RECORDS.get_or_init(|| Mutex::new(Vec::new()));
+    match records.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Drain queued terminal download records (called on the main thread).
+pub fn take_download_records() -> Vec<crate::core::storage::DownloadRecord> {
+    std::mem::take(&mut *lock_download_records())
+}
+
+fn download_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Remove every reserved path belonging to a tab (browser closing),
 /// returning (path, creation time) pairs for identity-checked deletion.
 fn take_download_reserved_for_tab(tab_id: u64) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
@@ -1201,6 +1227,23 @@ wrap_download_handler! {
                 }
             }
             if complete || canceled || interrupted {
+                // Queue a terminal record for the shell to persist on
+                // the main thread (CEF threads never touch the DB).
+                let state = if complete {
+                    "complete"
+                } else if canceled {
+                    "canceled"
+                } else {
+                    "interrupted"
+                };
+                lock_download_records().push(crate::core::storage::DownloadRecord {
+                    url: userfree_to_string(&item.url()),
+                    path: userfree_to_string(&item.full_path()),
+                    received_bytes: item.received_bytes(),
+                    total_bytes: item.total_bytes(),
+                    state: state.to_owned(),
+                    updated_at_ms: download_now_ms(),
+                });
                 self.waker.engine_wake();
             }
         }
@@ -3496,6 +3539,10 @@ impl CefEngine {
             self.window.request_redraw();
         }
         changed
+    }
+
+    pub fn take_download_records(&mut self) -> Vec<crate::core::storage::DownloadRecord> {
+        take_download_records()
     }
 
     pub fn sync_active_view(&mut self) -> Option<ActiveViewState> {

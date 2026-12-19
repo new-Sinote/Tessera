@@ -787,3 +787,43 @@ file, so MOTW protection is absent — the Save-As gate is the
 mitigation for executables, and a Downloads UI (R3) should revisit
 both. The dialog ignores our suggested directory (opens at the
 profile folder) but honors the file name.
+
+## R1 (M2): SQLite profile store + session persistence (2026-12-19)
+
+`core/storage.rs` — rusqlite 0.38 (bundled SQLite), `profile.db`
+beside `settings.json` (`%APPDATA%\Tessera\`), WAL + synchronous
+NORMAL, schema v1 via `PRAGMA user_version` (newer versions refused):
+`visits` (+ standalone FTS5 `visits_fts`, written in the same
+transaction), `bookmarks` (unique URL, upsert), `downloads`,
+`permissions` (host × kind[general|media] × granted/denied masks —
+tri-state per bit; mixed masks prompt again), `session` (single-row
+JSON blob). Search: FTS5 MATCH with quoted terms, LIKE fallback so
+CJK/Arabic substrings still find visits (unit-tested both scripts).
+All DB access is main-thread only; CEF threads queue terminal
+download records for the shell to drain.
+
+Wiring: committed navigations record history once per (url,title)
+at the existing sync point; session saves on committed navigation
+and in `Runtime::drop`, restores at startup (corrupt/blob-v99 →
+starter session; restored web tabs get browsers lazily via the
+existing reconcile). History page (search box + clickable rows),
+Bookmarks page (Ctrl+D toggles, Remove buttons), Downloads page
+(list + Open folder) replace the placeholders. Remembered permission
+answers persist and are consulted before prompting (memory first,
+then DB; empty origin never persisted or auto-answered).
+
+**Live-verified:** example.com visit recorded and listed on
+`tessera://history`; Ctrl+D bookmark persisted (shell-focus;
+page-focused Ctrl+D goes to the page under the existing focus
+model, like other shell shortcuts); downloaded `safe.txt` listed
+`complete` on `tessera://downloads`; after relaunch the previous
+active tab (Downloads) and all DB content were restored. 76 unit
+tests pass (8 new storage + session blob round-trip/garbage cases).
+
+Deferred within R1: per-profile/private request contexts (#10) —
+needs per-tab CEF request-context plumbing through browser creation
+plus a private-window UX in the shell; scheduled as its own task
+after R1 core. Clear-browsing-data and import/export likewise not
+yet built. Test artifacts were removed from the real profile dir
+after verification (the known-folder `APPDATA` is not overridable,
+so live tests write the real `profile.db`).
