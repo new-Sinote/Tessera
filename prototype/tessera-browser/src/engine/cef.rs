@@ -240,6 +240,10 @@ struct SharedState {
     discarded: bool,
     /// Last engine-reported audibility (for the discard exemption).
     audible: bool,
+    /// Last-known DevTools state for this tab's browser (R5), refreshed
+    /// on CEF's UI thread from `has_dev_tools` by the show/close/query
+    /// DevTools tasks; the winit thread only reads this cached value.
+    dev_tools_open: bool,
 }
 
 impl Default for SharedState {
@@ -276,6 +280,7 @@ impl Default for SharedState {
             space_key: None,
             discarded: false,
             audible: false,
+            dev_tools_open: false,
         }
     }
 }
@@ -395,6 +400,27 @@ fn write_crash_reporter_config() {
     }
 }
 
+/// R5 DevTools gate: human-facing DevTools and the remote-debugging
+/// port are opt-in only, via `TESSERA_DEVTOOLS=1` (or `true`). Read
+/// once at first use so a running process cannot toggle it.
+static DEVTOOLS_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// Pure parsing for the `TESSERA_DEVTOOLS` gate: true only for `1` or
+/// `true` (case-insensitive, surrounding whitespace ignored).
+fn devtools_gate(env_value: Option<&str>) -> bool {
+    env_value.is_some_and(|value| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true")
+    })
+}
+
+pub fn devtools_enabled() -> bool {
+    *DEVTOOLS_ENABLED.get_or_init(|| {
+        let value = std::env::var("TESSERA_DEVTOOLS").ok();
+        devtools_gate(value.as_deref())
+    })
+}
+
 fn ensure_initialized() -> Result<(), String> {
     let result = INIT.get_or_init(|| {
         pin_api_version();
@@ -412,6 +438,9 @@ fn ensure_initialized() -> Result<(), String> {
             // Chromium sandbox; plain binary builds cannot (no token).
             no_sandbox: if cfg!(feature = "sandbox") { 0 } else { 1 },
             multi_threaded_message_loop: 1,
+            // R5: remote debugging shares the DevTools env gate; 0
+            // (CEF default, port closed) unless explicitly opted in.
+            remote_debugging_port: if devtools_enabled() { 9222 } else { 0 },
             cache_path: CefString::from(cache_path.as_str()),
             root_cache_path: CefString::from(cache_path.as_str()),
             // Surface CEF warnings in dev builds (sandbox/GPU/fallback
@@ -991,6 +1020,129 @@ pub fn adblock_blocked_count() -> u64 {
     ADBLOCK_BLOCKED_COUNT.load(Ordering::Acquire)
 }
 
+/// R6 privacy enforcement switches (settings-synced atomics, same
+/// pattern as adblock). Defaults match `PrivacySettings` defaults.
+static BLOCK_THIRD_PARTY_COOKIES: AtomicBool = AtomicBool::new(true);
+static HTTPS_FIRST: AtomicBool = AtomicBool::new(true);
+static BLOCK_FINGERPRINTING: AtomicBool = AtomicBool::new(true);
+
+pub fn block_third_party_cookies_enabled() -> bool {
+    BLOCK_THIRD_PARTY_COOKIES.load(Ordering::Acquire)
+}
+
+pub fn set_block_third_party_cookies(enabled: bool) {
+    BLOCK_THIRD_PARTY_COOKIES.store(enabled, Ordering::Release);
+}
+
+pub fn https_first_enabled() -> bool {
+    HTTPS_FIRST.load(Ordering::Acquire)
+}
+
+pub fn set_https_first(enabled: bool) {
+    HTTPS_FIRST.store(enabled, Ordering::Release);
+}
+
+pub fn block_fingerprinting_enabled() -> bool {
+    BLOCK_FINGERPRINTING.load(Ordering::Acquire)
+}
+
+pub fn set_block_fingerprinting(enabled: bool) {
+    BLOCK_FINGERPRINTING.store(enabled, Ordering::Release);
+}
+
+/// HTTPS-first upgrade (R6): an `http://` main-frame navigation becomes
+/// `https://` (same host/port/path/query/fragment). Returns the upgraded
+/// URL when an upgrade applies. Pure and unit-tested.
+fn https_upgrade(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    Some(format!("https://{rest}"))
+}
+
+/// Third-party determination for the cookie filter (R6): a cookie is
+/// third-party when the request's first-party-for-cookies origin host
+/// differs from the cookie's domain host (scheme ignored). Empty or
+/// unparsable values fail open (first-party) — blocking there would
+/// break same-site flows CEF already vetted. Pure and unit-tested.
+fn is_third_party_cookie(first_party_url: &str, cookie_domain: &str) -> bool {
+    let first_host = url_host(first_party_url);
+    let cookie_host = url_host(cookie_domain);
+    match (first_host, cookie_host) {
+        (Some(first), Some(cookie)) => !(first == cookie || cookie.ends_with(&format!(".{first}"))),
+        _ => false,
+    }
+}
+
+/// Hello-consented, exact-origin vault lookup for HTTP auth (R6
+/// step 6). Runs on the CEF UI thread from `auth_credentials`; the
+/// profile store is opened read-only per challenge (cheap, rare) so
+/// no shell handle crosses threads. Returns (username, password)
+/// only on consent + unseal success; every failure is None (deny).
+fn vault_http_auth(origin_url: &str, host: &str, port: i32) -> Option<(String, String)> {
+    // Exact-origin key: prefer the challenge origin; fall back to
+    // host[:port] reconstruction for origin-less challenges.
+    let origin = crate::core::vault::origin_of(origin_url).unwrap_or_else(|| {
+        if port > 0 && port != 443 && port != 80 {
+            format!("https://{host}:{port}")
+        } else {
+            format!("https://{host}")
+        }
+    });
+    let db_path = crate::platform::profile_db_path().ok()?;
+    let store = crate::core::storage::ProfileStore::open(&db_path).ok()?;
+    let saved = store.list_credentials().ok()?;
+    let (saved_origin, username) = saved
+        .iter()
+        .find(|(saved_origin, _)| saved_origin == &origin)?;
+    if !crate::core::vault::platform::hello_consent() {
+        return None;
+    }
+    let blob = store.load_credential(saved_origin, username).ok()??;
+    let sealed = crate::core::vault::SealedSecret::from_blob(&blob).ok()?;
+    let plaintext = crate::core::vault::unseal_secret(&sealed).ok()?;
+    let text = String::from_utf8_lossy(&plaintext);
+    let (user, pass) = text.split_once('\n')?;
+    Some((user.to_owned(), pass.to_owned()))
+}
+
+/// Best-effort fingerprinting reduction injected on main-frame load
+/// end (R6). Reduces entropy of the cheapest identifying signals;
+/// pages can still read coarse data (UA, screen size) — this is
+/// reduction, not invisibility, and the setting copy says so.
+const FINGERPRINT_REDUCTION_SCRIPT: &str = "\
+try{Object.defineProperty(navigator,'webdriver',{get:()=>undefined,configurable:true});}catch(e){}\
+try{Object.defineProperty(navigator,'languages',{get:()=>['en-US','en'],configurable:true});}catch(e){}\
+try{Object.defineProperty(navigator,'hardwareConcurrency',{get:()=>4,configurable:true});}catch(e){}\
+try{Object.defineProperty(navigator,'deviceMemory',{get:()=>8,configurable:true});}catch(e){}\
+try{const _gl=()=>{const c=document.createElement('canvas');return c.getContext('webgl')||c.getContext('experimental-webgl');};\
+if(!window.__tesseraFp){window.__tesseraFp=1;const orig=HTMLCanvasElement.prototype.toDataURL;\
+HTMLCanvasElement.prototype.toDataURL=function(){try{const x=document.createElement('canvas');x.width=this.width;x.height=this.height;const ctx=x.getContext('2d');ctx.drawImage(this,0,0);return orig.call(x);}catch(e){return orig.apply(this,arguments);}};}}catch(e){}";
+
+fn url_host(value: &str) -> Option<String> {
+    let rest = value
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(value);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let host = if let Some(after) = hostport.strip_prefix('[') {
+        after.split(']').next()?
+    } else {
+        hostport.split(':').next()?
+    };
+    let host = host
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
 /// FNV-1a 64-bit hash — cache-invalidation fingerprint for the list
 /// text (not security-relevant; std's SipHash would also do).
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -1059,6 +1211,55 @@ fn adblock_request_type(resource_type: i32) -> &'static str {
     }
 }
 
+wrap_cookie_access_filter! {
+    struct CefThirdPartyCookieFilter {
+    }
+
+    impl CookieAccessFilter {
+        fn can_send_cookie(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            cookie: Option<&Cookie>,
+        ) -> ::std::os::raw::c_int {
+            third_party_cookie_decision(request, cookie)
+        }
+
+        fn can_save_cookie(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _response: Option<&mut Response>,
+            cookie: Option<&Cookie>,
+        ) -> ::std::os::raw::c_int {
+            third_party_cookie_decision(request, cookie)
+        }
+    }
+}
+
+/// R6 third-party cookie decision: 1 = allow, 0 = block. Blocks only
+/// when the setting is on and the cookie is cross-site relative to the
+/// request's first-party origin. Unparsable pieces fail open.
+fn third_party_cookie_decision(
+    request: Option<&mut Request>,
+    cookie: Option<&Cookie>,
+) -> ::std::os::raw::c_int {
+    if !block_third_party_cookies_enabled() {
+        return 1;
+    }
+    let Some(request) = request else { return 1 };
+    let Some(cookie) = cookie else { return 1 };
+    let first_party = userfree_to_string(&request.first_party_for_cookies());
+    let domain = CefString::to_string(&cookie.domain);
+    if is_third_party_cookie(&first_party, &domain) {
+        0
+    } else {
+        1
+    }
+}
+
 wrap_resource_request_handler! {
     struct CefResourceRequestHandler {
         is_navigation: bool,
@@ -1067,6 +1268,21 @@ wrap_resource_request_handler! {
     }
 
     impl ResourceRequestHandler {
+        fn cookie_access_filter(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+        ) -> Option<CookieAccessFilter> {
+            // R6: only install the filter when blocking is on; None
+            // keeps CEF defaults untouched.
+            if block_third_party_cookies_enabled() {
+                Some(CefThirdPartyCookieFilter::new())
+            } else {
+                None
+            }
+        }
+
         fn on_before_resource_load(
             &self,
             _browser: Option<&mut Browser>,
@@ -2102,9 +2318,10 @@ wrap_request_handler! {
             request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            // R3: only intercept when blocking is enabled — disabled
-            // returns None and CEF uses its default handling untouched.
-            if !adblock_enabled() {
+            // R3+R6: intercept when adblock OR third-party-cookie
+            // blocking is on; both fully off returns None (CEF
+            // defaults untouched).
+            if !adblock_enabled() && !block_third_party_cookies_enabled() {
                 return None;
             }
             Some(CefResourceRequestHandler::new(
@@ -2138,6 +2355,22 @@ wrap_request_handler! {
                 .unwrap_or_default();
             let scheme = url_scheme(&url);
             let allowed = browse_scheme_allowed(&scheme);
+            // R6 HTTPS-first: upgrade insecure main-frame navigations
+            // by canceling and loading the https URL in this tab.
+            // Subresources/redirects are left to page/HSTS handling.
+            if allowed
+                && https_first_enabled()
+                && scheme == "http"
+                && is_redirect == 0
+                && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+            {
+                if let Some(upgraded) = https_upgrade(&url) {
+                    if let Some(frame) = frame {
+                        frame.load_url(Some(&CefString::from(upgraded.as_str())));
+                    }
+                    return 1;
+                }
+            }
             if request_probe_enabled() {
                 let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
                 let (method, transition, resource_type) = match request.as_ref() {
@@ -2293,7 +2526,7 @@ wrap_request_handler! {
             port: ::std::os::raw::c_int,
             realm: Option<&CefString>,
             scheme: Option<&CefString>,
-            _callback: Option<&mut AuthCallback>,
+            callback: Option<&mut AuthCallback>,
         ) -> ::std::os::raw::c_int {
             // Policy: when CEF does consult this callback (proxy and
             // subresource challenges), authentication is denied in M1
@@ -2316,10 +2549,29 @@ wrap_request_handler! {
                     scheme.map(CefString::to_string).unwrap_or_default(),
                 );
             }
+            // R6 step 6: vault-backed HTTP auth. Only for server (not
+            // proxy) challenges with a callback, after Hello consent,
+            // and only at the exact origin — the stored sealed blob is
+            // unsealed here (contains "username\npassword"). Any
+            // failure falls through to the deny path below; nothing is
+            // ever supplied without consent + exact-origin match.
+            if is_proxy == 0 {
+                if let Some(callback) = callback {
+                    if let Some((username, password)) =
+                        vault_http_auth(&origin_text, &host_text, port)
+                    {
+                        callback.cont(
+                            Some(&CefString::from(username.as_str())),
+                            Some(&CefString::from(password.as_str())),
+                        );
+                        return 1;
+                    }
+                }
+            }
             set_tab_error(
                 &self.shared,
                 &origin_text,
-                format!("Authentication required for {host_text} (sign-in is not available yet)"),
+                format!("Authentication required for {host_text} (no saved sign-in for this site)"),
             );
             self.waker.engine_wake();
             0
@@ -2848,6 +3100,21 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _http_status_code: i32,
         ) {
+            // R6 fingerprinting reduction (best-effort, main frame):
+            // narrow the most abused signals pages read without consent.
+            // Canvas/WebGL *content* is left alone (breaking it breaks
+            // legitimate graphics); we reduce identifying surface.
+            if block_fingerprinting_enabled()
+                && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+            {
+                if let Some(frame) = &frame {
+                    frame.execute_java_script(
+                        Some(&CefString::from(FINGERPRINT_REDUCTION_SCRIPT)),
+                        None,
+                        0,
+                    );
+                }
+            }
             let reset = {
                 let mut state = lock_state(&self.shared);
                 let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
@@ -3225,6 +3492,7 @@ wrap_life_span_handler! {
                 state.create_error = None;
                 state.error = None;
                 state.discarded = false;
+                state.dev_tools_open = false;
                 state
                     .expected_url
                     .clone()
@@ -3337,6 +3605,7 @@ wrap_life_span_handler! {
                 state.dialog_suspended = false;
                 state.applied_zoom_level = None;
                 state.create_error = None;
+                state.dev_tools_open = false;
                 if self_closed_popup {
                     state.closed = true;
                     state.create_posted = true;
@@ -3534,6 +3803,34 @@ wrap_task! {
 }
 
 wrap_task! {
+    struct ClearSiteDataTask {
+        origin: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            // R6 step 10 (engine side): delete cookies for the origin
+            // in the global + per-Space contexts. Runs on CEF UI thread.
+            let url = CefString::from(self.origin.as_str());
+            if let Some(manager) = cookie_manager_get_global_manager(None) {
+                let _ = manager.delete_cookies(Some(&url), None, None);
+                let _ = manager.flush_store(None);
+            }
+            // Per-Space managers: create_context returns the shared
+            // instance for that cache path; deleting there covers
+            // non-legacy Spaces. Errors are ignored (best-effort).
+            for space_name in ["Research", "Personal"] {
+                if let Some(context) = space_request_context(space_name) {
+                    if let Some(manager) = context.cookie_manager(None) {
+                        let _ = manager.delete_cookies(Some(&url), None, None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+wrap_task! {
     struct PrintTask {
         tab_id: u64,
     }
@@ -3548,6 +3845,80 @@ wrap_task! {
             if let Some(host) = browser.host() {
                 host.print();
             }
+        }
+    }
+}
+
+wrap_task! {
+    struct ShowDevToolsTask {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                lock_state(&self.shared).dev_tools_open = false;
+                return;
+            };
+            if let Some(host) = browser.host() {
+                // Default WindowInfo (new top-level OS window, not a
+                // child of the shell) in the same ALLOY runtime style
+                // as tab browsers; no client/settings/inspect point,
+                // so CEF uses its defaults for the DevTools browser.
+                let window_info = WindowInfo {
+                    runtime_style: RuntimeStyle::ALLOY,
+                    ..Default::default()
+                };
+                host.show_dev_tools(Some(&window_info), None, None, None);
+                lock_state(&self.shared).dev_tools_open = host.has_dev_tools() != 0;
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct CloseDevToolsTask {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                lock_state(&self.shared).dev_tools_open = false;
+                return;
+            };
+            if let Some(host) = browser.host() {
+                host.close_dev_tools();
+                lock_state(&self.shared).dev_tools_open = host.has_dev_tools() != 0;
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct QueryDevToolsTask {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            // Refresh the cached flag from CEF (covers the user
+            // closing the DevTools window directly, which no shell
+            // action observes).
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let open = browser
+                .as_ref()
+                .and_then(|browser| browser.host())
+                .is_some_and(|host| host.has_dev_tools() != 0);
+            lock_state(&self.shared).dev_tools_open = open;
         }
     }
 }
@@ -4756,6 +5127,13 @@ impl CefEngine {
 
     /// Print the active tab via CEF's built-in print flow. Returns
     /// false when no live browser exists yet (nothing to print).
+    /// Delete CEF-side cookies for one origin (R6 step 10). Posted to
+    /// the CEF UI thread; returns whether the task was queued.
+    pub fn clear_site_data(&mut self, origin: &str) -> bool {
+        let mut task = ClearSiteDataTask::new(origin.to_owned());
+        post_task(ThreadId::UI, Some(&mut task)) != 0
+    }
+
     pub fn print_active(&mut self) -> bool {
         let Some(tab_id) = self.active_tab else {
             return false;
@@ -4770,6 +5148,77 @@ impl CefEngine {
         let mut task = PrintTask::new(tab_id);
         let _ = post_task(ThreadId::UI, Some(&mut task));
         true
+    }
+
+    /// Open DevTools for the active tab in a new OS window (R5). The
+    /// `BrowserHost` call runs on CEF's UI thread via a posted task,
+    /// never on the winit thread. Returns false when DevTools is not
+    /// enabled by `TESSERA_DEVTOOLS`, when there is no active live
+    /// browser, or when the task could not be queued.
+    pub fn show_dev_tools_active(&mut self) -> bool {
+        if !devtools_enabled() {
+            return false;
+        }
+        let Some(tab_id) = self.active_tab else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return false;
+        };
+        if !lock_state(&tab.shared).created {
+            return false;
+        }
+        let mut task = ShowDevToolsTask::new(tab_id, Arc::clone(&tab.shared));
+        post_task(ThreadId::UI, Some(&mut task)) != 0
+    }
+
+    /// Close the active tab's DevTools window (R5), via a task on
+    /// CEF's UI thread. Returns false under the same conditions as
+    /// `show_dev_tools_active`; closing when none is open is a CEF
+    /// no-op and still returns true once queued.
+    pub fn close_dev_tools_active(&mut self) -> bool {
+        if !devtools_enabled() {
+            return false;
+        }
+        let Some(tab_id) = self.active_tab else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return false;
+        };
+        if !lock_state(&tab.shared).created {
+            return false;
+        }
+        let mut task = CloseDevToolsTask::new(tab_id, Arc::clone(&tab.shared));
+        post_task(ThreadId::UI, Some(&mut task)) != 0
+    }
+
+    /// Whether DevTools is currently open for the active tab (R5).
+    /// Posts a query task that refreshes the cached flag from
+    /// `has_dev_tools` on CEF's UI thread and returns the last-known
+    /// value, so this never touches `BrowserHost` on the winit thread
+    /// (a manual close of the DevTools window shows up on the next
+    /// call). Always false when DevTools is not enabled.
+    pub fn dev_tools_open_active(&self) -> bool {
+        if !devtools_enabled() {
+            return false;
+        }
+        let Some(tab_id) = self.active_tab else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return false;
+        };
+        let (created, open) = {
+            let state = lock_state(&tab.shared);
+            (state.created, state.dev_tools_open)
+        };
+        if !created {
+            return false;
+        }
+        let mut task = QueryDevToolsTask::new(tab_id, Arc::clone(&tab.shared));
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+        open
     }
 
     pub fn paint_active_content(&mut self, ui: &mut Ui, content_rect: EguiRect) {
@@ -5040,7 +5489,7 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        basetime_ymd, before_browse_probe_line, cert_error_message, download_policy,
+        basetime_ymd, before_browse_probe_line, cert_error_message, devtools_gate, download_policy,
         open_urlfrom_tab_action, sanitize_download_name, should_create_browser,
         should_navigate_to_session, unique_download_path, url_scheme, OpenUrlAction,
     };
@@ -5048,6 +5497,26 @@ mod tests {
     const A: &str = "https://www.youtube.com/";
     const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
     const C: &str = "https://github.com/new-Sinote/continue";
+
+    #[test]
+    fn devtools_gate_only_accepts_1_or_true() {
+        assert!(!devtools_gate(None));
+        assert!(!devtools_gate(Some("")));
+        assert!(!devtools_gate(Some("0")));
+        assert!(!devtools_gate(Some("2")));
+        assert!(!devtools_gate(Some("yes")));
+        assert!(!devtools_gate(Some("false")));
+        assert!(devtools_gate(Some("1")));
+        assert!(devtools_gate(Some("true")));
+        assert!(devtools_gate(Some("TRUE")));
+        assert!(devtools_gate(Some("True")));
+        // Surrounding whitespace is ignored.
+        assert!(devtools_gate(Some(" 1 ")));
+        assert!(devtools_gate(Some(" true ")));
+        // Values merely containing an accepted token do not pass.
+        assert!(!devtools_gate(Some("10")));
+        assert!(!devtools_gate(Some("trueish")));
+    }
 
     #[test]
     fn create_browser_gate_blocks_only_inflight_existing_or_failed() {

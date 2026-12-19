@@ -505,8 +505,51 @@ impl Engine {
         self.inner.print_active()
     }
 
+    /// Whether DevTools is enabled for this process (R5): only when
+    /// `TESSERA_DEVTOOLS=1`/`true` was set at startup (read once).
+    pub fn devtools_enabled(&self) -> bool {
+        cef::devtools_enabled()
+    }
+
+    /// Open DevTools for the active tab in a new OS window (R5).
+    /// Returns false when DevTools is disabled, when there is no
+    /// active live browser, or when the CEF UI task cannot be queued;
+    /// the actual `BrowserHost` call always runs on CEF's UI thread.
+    pub fn show_dev_tools_active(&mut self) -> bool {
+        self.inner.show_dev_tools_active()
+    }
+
+    /// Close the active tab's DevTools window (R5), via a CEF UI task.
+    pub fn close_dev_tools_active(&mut self) -> bool {
+        self.inner.close_dev_tools_active()
+    }
+
+    /// Whether DevTools is open for the active tab (R5): last-known
+    /// state refreshed by a CEF UI query task; false when disabled.
+    pub fn dev_tools_open_active(&self) -> bool {
+        self.inner.dev_tools_open_active()
+    }
+
     pub fn adblock_enabled(&self) -> bool {
         cef::adblock_enabled()
+    }
+
+    /// R6 privacy switches (synced from PrivacySettings each frame).
+    /// Delete CEF-side cookies for one origin (R6 step 10).
+    pub fn clear_site_data(&mut self, origin: &str) -> bool {
+        self.inner.clear_site_data(origin)
+    }
+
+    pub fn set_block_third_party_cookies(&self, enabled: bool) {
+        cef::set_block_third_party_cookies(enabled);
+    }
+
+    pub fn set_https_first(&self, enabled: bool) {
+        cef::set_https_first(enabled);
+    }
+
+    pub fn set_block_fingerprinting(&self, enabled: bool) {
+        cef::set_block_fingerprinting(enabled);
     }
 
     pub fn set_adblock_enabled(&self, enabled: bool) {

@@ -15,7 +15,7 @@ use std::path::Path;
 use rusqlite::{params, Connection};
 
 /// Current schema version written by this build.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// Maximum archived-tab rows kept (`archive` prunes oldest beyond this;
 /// Magnetite's model, adopted).
@@ -120,11 +120,16 @@ impl ProfileStore {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             SCHEMA_VERSION => Ok(()),
-            2 => self.migrate_2_to_3(),
+            3 => self.migrate_3_to_4(),
+            2 => {
+                self.migrate_2_to_3()?;
+                self.migrate_3_to_4()
+            }
             1 => {
-                // v1 -> v2 -> v3, one transaction per step.
+                // v1 -> v2 -> v3 -> v4, one transaction per step.
                 self.migrate_1_to_2()?;
-                self.migrate_2_to_3()
+                self.migrate_2_to_3()?;
+                self.migrate_3_to_4()
             }
             0 => {
                 let tx = self.conn.transaction()?;
@@ -185,6 +190,15 @@ impl ProfileStore {
                     CREATE TABLE meta (
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL
+                    );
+                    CREATE TABLE credentials (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        origin TEXT NOT NULL,
+                        username TEXT NOT NULL DEFAULT '',
+                        sealed BLOB NOT NULL,
+                        created_at_ms INTEGER NOT NULL,
+                        updated_at_ms INTEGER NOT NULL,
+                        UNIQUE (origin, username)
                     );
                     ",
                 )?;
@@ -247,6 +261,29 @@ impl ProfileStore {
                 [],
             )?;
         }
+        tx.pragma_update(None, "user_version", 3)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// v3 -> v4 (R6): sealed credentials table. Stores only DPAPI
+    /// output (see `core::vault`); usernames are stored in the clear
+    /// (they are not secrets), passwords never leave the sealer.
+    fn migrate_3_to_4(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE credentials (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                origin TEXT NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                sealed BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                UNIQUE (origin, username)
+            );
+            ",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -507,6 +544,109 @@ impl ProfileStore {
         collect(rows)
     }
 
+    /// Store (or replace) a sealed credential for an exact origin
+    /// (R6). `sealed_blob` is opaque DPAPI output from `core::vault`;
+    /// the password itself never reaches the store in clear.
+    pub fn save_credential(
+        &mut self,
+        origin: &str,
+        username: &str,
+        sealed_blob: &[u8],
+        now_ms: i64,
+    ) -> Result<()> {
+        if origin.is_empty() || sealed_blob.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO credentials (origin, username, sealed, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(origin, username) DO UPDATE SET
+                 sealed = excluded.sealed,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![origin, username, sealed_blob, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Sealed credential blob for an exact (origin, username), if any.
+    /// Caller must unseal (Hello-gated) — this never returns plaintext.
+    pub fn load_credential(&self, origin: &str, username: &str) -> Result<Option<Vec<u8>>> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT sealed FROM credentials WHERE origin = ?1 AND username = ?2",
+                params![origin, username],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(blob)
+    }
+
+    /// All (origin, username) pairs with sealed credentials, newest
+    /// update first. Usernames only — sealed blobs stay sealed.
+    pub fn list_credentials(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT origin, username FROM credentials ORDER BY updated_at_ms DESC")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        collect(rows)
+    }
+
+    /// Delete one credential (per-site control, R6). True if removed.
+    pub fn delete_credential(&mut self, origin: &str, username: &str) -> Result<bool> {
+        let removed = self.conn.execute(
+            "DELETE FROM credentials WHERE origin = ?1 AND username = ?2",
+            params![origin, username],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Delete every credential for an origin (clear per-site data).
+    pub fn delete_credentials_for_origin(&mut self, origin: &str) -> Result<u64> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM credentials WHERE origin = ?1", params![origin])?;
+        Ok(removed as u64)
+    }
+
+    /// Delete every permission decision for one host (per-site
+    /// controls, R6). Host matching is exact; callers pass the same
+    /// (possibly Space-prefixed) key used at record time.
+    pub fn delete_permissions_for_host(&mut self, host: &str) -> Result<u64> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM permissions WHERE host = ?1", params![host])?;
+        Ok(removed as u64)
+    }
+
+    /// Delete every visit whose URL starts with `prefix` (per-site
+    /// clear). FTS rows are removed with their visit rows.
+    pub fn delete_visits_with_prefix(&mut self, prefix: &str) -> Result<u64> {
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let pattern = format!("{}%", escape_like(prefix));
+        tx.execute(
+            "DELETE FROM visits_fts WHERE rowid IN (
+                 SELECT id FROM visits WHERE url LIKE ?1 ESCAPE '\\'
+             )",
+            params![pattern],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM visits WHERE url LIKE ?1 ESCAPE '\\'",
+            params![pattern],
+        )?;
+        tx.commit()?;
+        Ok(removed as u64)
+    }
+
+    /// Wipe the whole vault (all sealed credentials, R6).
+    pub fn clear_credentials(&mut self) -> Result<u64> {
+        let removed = self.conn.execute("DELETE FROM credentials", [])?;
+        Ok(removed as u64)
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let value: Option<String> = self
             .conn
@@ -690,11 +830,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_3() -> Result<()> {
-        assert_eq!(SCHEMA_VERSION, 3);
+    fn schema_version_is_4() -> Result<()> {
+        assert_eq!(SCHEMA_VERSION, 4);
         assert_eq!(SESSION_BACKUP_LIMIT, 5);
         let store = ProfileStore::open_in_memory()?;
-        assert_eq!(store.schema_version()?, 3);
+        assert_eq!(store.schema_version()?, 4);
         assert!(store.load_session_backups()?.is_empty());
         Ok(())
     }
@@ -722,7 +862,7 @@ mod tests {
         }
         let mut store = ProfileStore::open(&path)?;
         assert_eq!(store.schema_version()?, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         let recent = store.recent_visits(10)?;
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].url, "https://example.org/");
@@ -833,6 +973,42 @@ mod tests {
             store.load_session_backups()?.len() as i64,
             SESSION_BACKUP_LIMIT
         );
+        Ok(())
+    }
+
+    #[test]
+    fn credentials_round_trip_upsert_list_delete_and_clear() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        assert!(store.list_credentials()?.is_empty());
+        // Empty origin/blob are no-ops.
+        store.save_credential("", "u", b"blob", 1)?;
+        store.save_credential("https://example.com", "u", b"", 1)?;
+        assert!(store.list_credentials()?.is_empty());
+        store.save_credential("https://example.com", "alice", b"sealed-1", 10)?;
+        store.save_credential("https://example.com", "bob", b"sealed-2", 20)?;
+        store.save_credential("https://other.example", "alice", b"sealed-3", 30)?;
+        assert_eq!(
+            store.load_credential("https://example.com", "alice")?,
+            Some(b"sealed-1".to_vec())
+        );
+        assert_eq!(store.load_credential("https://example.com", "carol")?, None);
+        // Upsert replaces the sealed blob for the same (origin, user).
+        store.save_credential("https://example.com", "alice", b"sealed-1b", 40)?;
+        assert_eq!(
+            store.load_credential("https://example.com", "alice")?,
+            Some(b"sealed-1b".to_vec())
+        );
+        assert_eq!(store.list_credentials()?.len(), 3);
+        // Per-user delete, per-origin delete, then wipe.
+        assert!(store.delete_credential("https://example.com", "bob")?);
+        assert!(!store.delete_credential("https://example.com", "bob")?);
+        assert_eq!(
+            store.delete_credentials_for_origin("https://example.com")?,
+            1
+        );
+        assert_eq!(store.list_credentials()?.len(), 1);
+        assert_eq!(store.clear_credentials()?, 1);
+        assert!(store.list_credentials()?.is_empty());
         Ok(())
     }
 

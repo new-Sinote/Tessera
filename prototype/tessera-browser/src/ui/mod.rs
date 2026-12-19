@@ -618,6 +618,28 @@ impl TesseraApp {
         self.save_profile_session();
     }
 
+    /// Clear one site's saved data (R6 step 10): sealed credentials,
+    /// permission decisions (all Spaces' keys for the origin), and
+    /// history visits under the origin. CEF-side storage (cookies /
+    /// local storage) is cleared by the engine hook when available;
+    /// profile rows always clear synchronously here.
+    pub(super) fn clear_site_data(&mut self, origin: &str) {
+        let Some(store) = &mut self.profile else {
+            return;
+        };
+        let _ = store.delete_credentials_for_origin(origin);
+        let _ = store.delete_visits_with_prefix(origin);
+        // Permission hosts: plain (legacy Space) plus every prefixed
+        // Space variant we can derive from current Spaces.
+        let _ = store.delete_permissions_for_host(origin);
+        for space in &self.session.spaces {
+            let host = crate::core::permission_db_host(&space.name, origin);
+            let _ = store.delete_permissions_for_host(&host);
+        }
+        self.permission_decisions.retain(|key, _| key.0 != *origin);
+        self.engine.clear_site_data(origin);
+    }
+
     /// Mark this run's exit clean (R4c). Called from `Runtime::drop`
     /// after the exit save — never mid-run, or a later crash would be
     /// masked. No-op without a profile store.
@@ -2388,6 +2410,13 @@ impl TesseraApp {
             self.engine
                 .set_adblock_enabled(self.settings.privacy.block_ads_trackers);
         }
+        // R6: keep privacy enforcement switches in step (cheap atomics).
+        self.engine
+            .set_block_third_party_cookies(self.settings.privacy.block_third_party_cookies);
+        self.engine
+            .set_https_first(self.settings.privacy.https_first);
+        self.engine
+            .set_block_fingerprinting(self.settings.privacy.block_fingerprinting);
         // Keep the active browser's applied zoom in step with the tab's
         // desired level. The engine reports what it actually applied
         // (None until a browser exists), so a request racing browser

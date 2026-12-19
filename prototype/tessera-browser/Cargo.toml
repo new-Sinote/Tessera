@@ -28,7 +28,8 @@ cef = { version = "=158.1.1", default-features = false }
 glow = "0.17"
 glutin = "0.32"
 glutin-winit = "0.5"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Security", "Win32_Security_Cryptography"] }
+windows = { version = "0.61.3", features = ["Security_Credentials_UI"] }
 url = "2.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

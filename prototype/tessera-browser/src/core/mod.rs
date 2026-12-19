@@ -6,6 +6,7 @@
 
 pub mod settings;
 pub mod storage;
+pub mod vault;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

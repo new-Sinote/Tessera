@@ -4,7 +4,7 @@
 use super::widgets::{
     self, brand_glyph, button, button_width, group, paragraph, paragraph_centered, ButtonKind, Icon,
 };
-use super::{SaveState, SettingsSection, TesseraApp};
+use super::{SaveState, SettingsSection, TesseraApp, ToastKind};
 use crate::core::settings::{Density, MemorySaverMode};
 use crate::core::{parse_tessera_url, InternalPage, PendingKind, PendingRequest, ENGINE_URL};
 use crate::platform::APP_VERSION;
@@ -862,13 +862,13 @@ impl TesseraApp {
                     ui,
                     p,
                     "Privacy & security",
-                    "Private by default. Ad/tracker blocking is enforced by the embedded engine; the other switches below record policy only.",
+                    "Private by default. Every switch below is enforced by the embedded engine.",
                 );
                 note(
                     ui,
                     p,
                     &format!(
-                        "Web pages now load through {}. Ad and tracker requests are filtered with a bundled EasyList snapshot; fingerprint and third-party-cookie blocking are not implemented yet.",
+                        "Web pages load through {}. Ads/trackers are filtered with a bundled EasyList snapshot, cross-site cookies are blocked, HTTP addresses upgrade to HTTPS, and fingerprinting signals are reduced.",
                         self.engine.display_name()
                     ),
                 );
@@ -890,7 +890,7 @@ impl TesseraApp {
                         ui,
                         p,
                         "Block third-party cookies",
-                        "Keep cross-site cookies out of the default profile. Not enforced yet.",
+                        "Cross-site cookies are neither saved nor sent. First-party cookies are untouched.",
                         &mut self.settings.privacy.block_third_party_cookies,
                         true,
                     );
@@ -899,7 +899,7 @@ impl TesseraApp {
                         ui,
                         p,
                         "HTTPS-first mode",
-                        "Upgrade typed addresses to HTTPS and warn before falling back. Not enforced yet.",
+                        "Insecure (http://) page addresses are upgraded to HTTPS before loading.",
                         &mut self.settings.privacy.https_first,
                         true,
                     );
@@ -908,7 +908,7 @@ impl TesseraApp {
                         ui,
                         p,
                         "Block fingerprinting",
-                        "Reduce the signals pages can use to recognise your device. Not enforced yet.",
+                        "Reduce the signals pages can use to recognise your device (hardware, language and canvas-readout entropy). Reduction, not invisibility.",
                         &mut self.settings.privacy.block_fingerprinting,
                         true,
                     );
@@ -936,6 +936,91 @@ impl TesseraApp {
                     ui.add_space(10.0);
                     let path = self.settings_path_display.clone();
                     inset_mono(ui, p, &path);
+                });
+                ui.add_space(16.0);
+                // R6 step 10: per-site controls + vault/clear actions.
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Saved sign-ins and site data",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(4.0);
+                    let saved = self
+                        .profile
+                        .as_ref()
+                        .and_then(|store| store.list_credentials().ok())
+                        .unwrap_or_default();
+                    if saved.is_empty() {
+                        paragraph(
+                            ui,
+                            "No saved sign-ins yet. Credentials you save are sealed for this Windows account and only fill at their exact site.",
+                            theme::font(12.0),
+                            p.text_secondary,
+                            ui.available_width(),
+                        );
+                    } else {
+                        for (origin, username) in &saved {
+                            let label = if username.is_empty() {
+                                origin.clone()
+                            } else {
+                                format!("{origin} — {username}")
+                            };
+                            ui.horizontal(|ui| {
+                                paragraph(ui, &label, theme::font(12.5), p.text_primary, 320.0);
+                                if button(ui, p, "Remove", None, ButtonKind::Secondary).clicked() {
+                                    if let Some(store) = &mut self.profile {
+                                        let _ = store.delete_credential(origin, username);
+                                    }
+                                    self.permission_decisions.retain(|key, _| key.0 != *origin);
+                                    self.show_toast(
+                                        ui.ctx(),
+                                        format!("Removed saved sign-in for {origin}"),
+                                        ToastKind::Info,
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, p, "Clear saved sign-ins", None, ButtonKind::Secondary)
+                            .clicked()
+                        {
+                            if let Some(store) = &mut self.profile {
+                                if let Ok(count) = store.clear_credentials() {
+                                    self.show_toast(
+                                        ui.ctx(),
+                                        format!("Cleared {count} saved sign-in(s)"),
+                                        ToastKind::Info,
+                                    );
+                                }
+                            }
+                        }
+                        ui.add_space(12.0);
+                        if button(ui, p, "Clear this site's data", None, ButtonKind::Secondary)
+                            .clicked()
+                        {
+                            let url = self.session.active_url().to_owned();
+                            if let Some(origin) = crate::core::vault::origin_of(&url) {
+                                self.clear_site_data(&origin);
+                                self.show_toast(
+                                    ui.ctx(),
+                                    format!("Cleared saved data for {origin}"),
+                                    ToastKind::Info,
+                                );
+                            } else {
+                                self.show_toast(
+                                    ui.ctx(),
+                                    "Open a web page first, then clear its saved data.",
+                                    ToastKind::Warning,
+                                );
+                            }
+                        }
+                    });
                 });
             }
             SettingsSection::Extensions => {
