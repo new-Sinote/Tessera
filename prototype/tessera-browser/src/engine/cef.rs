@@ -3939,6 +3939,16 @@ impl CefEngine {
         }
     }
 
+    /// OS window drag for the parent window through winit itself
+    /// (posted `WM_NCLBUTTONDOWN/HTCAPTION` with winit's dragging
+    /// guard). Must be called on the creating (winit) thread — the
+    /// titlebar runs there.
+    pub fn drag_parent_window(&self) -> Result<(), String> {
+        self.window
+            .drag_window()
+            .map_err(|err| format!("window drag failed: {err}"))
+    }
+
     pub fn display_version(&self) -> String {
         CEF_DISPLAY_VERSION.to_owned()
     }

@@ -474,6 +474,12 @@ impl Engine {
         self.inner.set_zoom_active(level);
     }
 
+    /// Start an OS window drag on the parent window via winit's own
+    /// posted-caption path (see `ui::titlebar::start_window_drag`).
+    pub fn parent_window_drag(&self) -> Result<(), String> {
+        self.inner.drag_parent_window()
+    }
+
     pub fn print_active(&mut self) -> bool {
         self.inner.print_active()
     }

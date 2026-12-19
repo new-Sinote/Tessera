@@ -13,6 +13,23 @@ use egui::{
 };
 use egui_lucide::Lucide;
 
+/// Start an OS window drag via winit's own `drag_window` (which posts
+/// `WM_NCLBUTTONDOWN/HTCAPTION` with winit's dragging-state guard).
+///
+/// History (verified live with a pointer-event probe): egui's queued
+/// `ViewportCommand::StartDrag` never moved the window in this app,
+/// and a direct synchronous `SendMessageW(WM_NCLBUTTONDOWN)` moved it
+/// only on alternating grabs — winit's own `WM_NCLBUTTONDOWN` handler
+/// posts a dummy `WM_MOUSEMOVE(0)` that cancels the modal move loop,
+/// desyncing its `dragging` flag (exactly the user's alt-tab-shaped
+/// intermittency). Going through winit's posted path keeps its state
+/// machine consistent: 6/6 consecutive tab drags moved the window.
+/// Must run on the thread that created the window (egui/winit thread
+/// — where titlebar code runs).
+fn start_window_drag(app: &TesseraApp) {
+    let _ = app.engine.parent_window_drag();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowAction {
     Minimize,
@@ -53,7 +70,7 @@ impl TesseraApp {
             Sense::click_and_drag(),
         );
         if drag.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            start_window_drag(self);
         }
         if drag.double_clicked() {
             self.toggle_maximized(&ctx);
@@ -75,7 +92,7 @@ impl TesseraApp {
             Sense::click_and_drag(),
         );
         if brand.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            start_window_drag(self);
         }
         let glyph_size = 16.0;
         let glyph_x = rect.left() + 14.0;
@@ -145,7 +162,7 @@ impl TesseraApp {
             if body.drag_started() {
                 // Grabbing the window by a tab drags the window (the
                 // empty-area drag layer is covered by tab widgets).
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                start_window_drag(self);
             }
             let hover_t = ui
                 .ctx()
