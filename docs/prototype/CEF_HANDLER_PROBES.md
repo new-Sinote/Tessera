@@ -897,3 +897,41 @@ page focused they go to the page (MISTAKES 47).
   **do not enter real credentials** (unchanged warning). This is
   the single unmet R2 exit criterion; everything else in R2
   (find/zoom/print/scheme allowlist/GPU attempt/crash cfg) is done.
+
+## R3: adblock enforcement + downloads UI completion (2026-12-19)
+
+**Adblock (`adblock` 0.13.9, network blocking only):** bundled
+EasyList snapshot (`assets/easylist.txt`, 2.18 MB fetched
+2026-12-19 from easylist.to; an `easylist.txt` beside the exe
+overrides it for updates). Engine parsed once at init, serialized
+cache (`easylist.bin`) in the CEF cache dir. `CefResourceRequestHandler`
+installed per request only while enabled (disabled = CEF default
+handling untouched); navigations always continue; matched
+subresources get `RV_CANCEL` and increment the session counter shown
+in Settings → Privacy ("Blocked this session: N", only counted on
+actual cancels). The existing `block_ads_trackers` setting (default
+on) drives the engine switch per frame. Cosmetic filtering is not
+wired (network rules only — say so plainly). **Live-verified:**
+local probe page's `pagead2.googlesyndication.com` script and
+`tpc.googlesyndication.com` image canceled (probe lines + counter
+3 in settings); toggling the setting off produced zero new blocks;
+toggling back on restored the saved setting.
+
+**Downloads UI:** in-progress downloads tracked engine-side
+(latest `DownloadItemCallback` + record per (tab,id)); the
+Downloads page shows live progress (received/total), Pause/Resume
+toggle, and Cancel for active rows, terminal DB records below with
+Open Folder. Pause/resume/cancel run via a UI-thread task calling
+the CEF callback. **Live-verified** against a trickling local
+server: pause froze the byte count (Resume button appears), resume
+continued to completion, cancel-from-paused → `canceled=true` and
+the partial file was removed.
+
+**Print/drag policies (defined, mostly CEF defaults):** print =
+Ctrl+P → `host.print()` native dialog (verified; modal dialog
+blocks shutdown until dismissed, MISTAKES 49). Drag-in (OS files /
+text into page) and drag-out keep CEF/Chromium defaults — no custom
+drag handler policy beyond M1's internal-drag/tombstone handling;
+OS file drag was not exercised live (automation limits) and remains
+default Chromium behavior, documented as such rather than claimed
+tested.

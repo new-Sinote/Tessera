@@ -853,13 +853,13 @@ impl TesseraApp {
                     ui,
                     p,
                     "Privacy & security",
-                    "Private by default. Content blocking is not wired to the embedded engine yet, so these switches record policy only.",
+                    "Private by default. Ad/tracker blocking is enforced by the embedded engine; the other switches below record policy only.",
                 );
                 note(
                     ui,
                     p,
                     &format!(
-                        "Web pages now load through {}. Ad, tracker and fingerprint blocking are not implemented, so requests are not filtered yet.",
+                        "Web pages now load through {}. Ad and tracker requests are filtered with a bundled EasyList snapshot; fingerprint and third-party-cookie blocking are not implemented yet.",
                         self.engine.display_name()
                     ),
                 );
@@ -869,7 +869,10 @@ impl TesseraApp {
                         ui,
                         p,
                         "Block ads and trackers",
-                        "Stop known advertising and tracking requests before pages load them. Filter lists are planned, not bundled.",
+                        &format!(
+                            "Stop known advertising and tracking requests before pages load them (bundled EasyList snapshot; cosmetic element-hiding filters are not applied). Blocked this session: {}",
+                            self.engine.adblock_blocked_count()
+                        ),
                         &mut self.settings.privacy.block_ads_trackers,
                         true,
                     );
@@ -1272,7 +1275,7 @@ impl TesseraApp {
                                     "CEF runs with its Windows sandbox disabled in this prototype; the sandbox bootstrap is not configured.".to_owned(),
                                     "Native browser overlays are owned by the CEF child window and cannot be covered by egui overlays, tooltips or menus.".to_owned(),
                                     "Page content is not exposed to the shell's screen readers (AccessKit version mismatch between egui and the engine).".to_owned(),
-                                    "Memory saver, content blocking and extensions are not wired yet. Downloads save to your Downloads folder.".to_owned(),
+                                    "Memory saver and extensions are not wired yet. Ad/tracker blocking uses a bundled EasyList snapshot; downloads save to your Downloads folder.".to_owned(),
                                 ];
                                 for line in &limits {
                                     bullet(ui, &p, line);
@@ -1739,6 +1742,7 @@ impl TesseraApp {
             .as_ref()
             .and_then(|store| store.list_downloads(100).ok())
             .unwrap_or_default();
+        let active = self.engine.active_downloads();
         if self.profile.is_none() {
             self.placeholder_page(
                 ui,
@@ -1748,7 +1752,7 @@ impl TesseraApp {
             );
             return;
         }
-        if downloads.is_empty() {
+        if downloads.is_empty() && active.is_empty() {
             self.placeholder_page(
                 ui,
                 "Downloads",
@@ -1758,6 +1762,7 @@ impl TesseraApp {
             return;
         }
         let col_w = Self::library_column(ui, ui.available_width());
+        let mut action: Option<(u64, u32, &'static str)> = None;
         ScrollArea::vertical()
             .id_salt("tessera_downloads_scroll")
             .auto_shrink([false, false])
@@ -1777,6 +1782,49 @@ impl TesseraApp {
                                 col_w,
                             );
                             ui.add_space(16.0);
+                            for item in &active {
+                                let record = &item.record;
+                                let name = std::path::Path::new(&record.path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| record.path.clone());
+                                let state_label = if record.state == "in_progress" {
+                                    "downloading"
+                                } else {
+                                    record.state.as_str()
+                                };
+                                let progress = if record.total_bytes > 0 {
+                                    format!(
+                                        "{} · {} / {} bytes",
+                                        state_label, record.received_bytes, record.total_bytes
+                                    )
+                                } else {
+                                    format!("{} · {} bytes", state_label, record.received_bytes)
+                                };
+                                ui.label(
+                                    egui::RichText::new(name)
+                                        .font(theme::semibold(14.0))
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(progress)
+                                        .font(theme::font(12.0))
+                                        .color(p.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    if record.state == "paused" {
+                                        if ui.button("Resume").clicked() {
+                                            action = Some((item.tab_id, item.id, "resume"));
+                                        }
+                                    } else if ui.button("Pause").clicked() {
+                                        action = Some((item.tab_id, item.id, "pause"));
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        action = Some((item.tab_id, item.id, "cancel"));
+                                    }
+                                });
+                                ui.add_space(10.0);
+                            }
                             for download in &downloads {
                                 let name = std::path::Path::new(&download.path)
                                     .file_name()
@@ -1805,6 +1853,13 @@ impl TesseraApp {
                     );
                 });
             });
+        if let Some((tab_id, id, what)) = action {
+            match what {
+                "cancel" => self.engine.download_cancel(tab_id, id),
+                "pause" => self.engine.download_pause(tab_id, id),
+                _ => self.engine.download_resume(tab_id, id),
+            }
+        }
     }
 
     // ----------------------------------------------------------------------

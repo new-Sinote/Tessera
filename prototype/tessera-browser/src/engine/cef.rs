@@ -366,6 +366,9 @@ fn ensure_initialized() -> Result<(), String> {
             .map_err(|error| format!("cannot create CEF cache directory: {error}"))?;
         let cache_path = cache_dir.to_string_lossy().into_owned();
         write_crash_reporter_config();
+        // Parse/load the adblock engine once (serialized cache in the
+        // CEF cache dir; EasyList parse is ~100ms, paid at startup).
+        let _ = ADBLOCK_ENGINE.get_or_init(|| load_adblock_engine(&cache_dir));
 
         let settings = Settings {
             // Prototype only: the CEF sandbox bootstrap is not configured.
@@ -414,10 +417,19 @@ wrap_app! {
         /// startup in the test environment; see probes doc).
         fn on_before_command_line_processing(
             &self,
-            _process_type: Option<&CefString>,
+            process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
             if std::env::var("TESSERA_DISABLE_GPU").as_deref() != Ok("1") {
+                return;
+            }
+            // Browser process only: helpers inherit browser switches,
+            // and CEF warns against modifying non-browser command lines.
+            let is_browser_process = match process_type {
+                None => true,
+                Some(kind) => CefString::to_string(kind).is_empty(),
+            };
+            if !is_browser_process {
                 return;
             }
             if let Some(command_line) = command_line {
@@ -908,6 +920,166 @@ fn sanitize_download_name(suggested: &str) -> String {
     }
 }
 
+/// R3 adblock: bundled EasyList snapshot (`assets/easylist.txt`,
+/// fetched 2026-12-19 from easylist.to; an `easylist.txt` beside the
+/// exe overrides it for updates). Parsed once at engine init and
+/// cached serialized (`easylist.bin`) in the CEF cache dir. Local
+/// only — no runtime list fetching yet.
+static ADBLOCK_ENGINE: OnceLock<Option<Arc<adblock::Engine>>> = OnceLock::new();
+static ADBLOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ADBLOCK_BLOCKED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn adblock_enabled() -> bool {
+    ADBLOCK_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_adblock_enabled(enabled: bool) {
+    ADBLOCK_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn adblock_blocked_count() -> u64 {
+    ADBLOCK_BLOCKED_COUNT.load(Ordering::Acquire)
+}
+
+/// FNV-1a 64-bit hash — cache-invalidation fingerprint for the list
+/// text (not security-relevant; std's SipHash would also do).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn load_adblock_engine(cache_dir: &std::path::Path) -> Option<Arc<adblock::Engine>> {
+    // Resolve the list text first so the serialized cache can be
+    // validated against it: an external easylist.txt (or a new bundled
+    // snapshot in a new build) must not be shadowed forever by a stale
+    // easylist.bin from the persistent CEF cache dir.
+    let text = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("easylist.txt")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_else(|| include_str!("../../assets/easylist.txt").to_owned());
+    let fingerprint = format!("{:016x}", fnv1a64(text.as_bytes()));
+    let bin_path = cache_dir.join("easylist.bin");
+    let meta_path = cache_dir.join("easylist.bin.meta");
+    let cache_valid = std::fs::read_to_string(&meta_path)
+        .map(|stored| stored.trim() == fingerprint)
+        .unwrap_or(false);
+    if cache_valid {
+        if let Ok(bytes) = std::fs::read(&bin_path) {
+            let mut engine = adblock::Engine::new_with_list_text(String::new());
+            if engine.deserialize(&bytes).is_ok() {
+                return Some(Arc::new(engine));
+            }
+            eprintln!("tessera: adblock serialized cache unreadable; reparsing list");
+        }
+    }
+    let engine = adblock::Engine::new_with_list_text(text);
+    if let Err(err) = std::fs::write(&bin_path, engine.serialize()) {
+        eprintln!("tessera: adblock cache write failed: {err}");
+    } else {
+        let _ = std::fs::write(&meta_path, &fingerprint);
+    }
+    Some(Arc::new(engine))
+}
+
+fn adblock_engine() -> Option<&'static Arc<adblock::Engine>> {
+    ADBLOCK_ENGINE.get().and_then(|engine| engine.as_ref())
+}
+
+/// Map a CEF `cef_resource_type_t` discriminant to an adblock-rust
+/// request-type string.
+fn adblock_request_type(resource_type: i32) -> &'static str {
+    match resource_type {
+        0 => "document",
+        1 => "subdocument",
+        2 => "stylesheet",
+        3 => "script",
+        4 | 12 => "image",
+        5 => "font",
+        7 | 17 => "object",
+        8 => "media",
+        13 => "xmlhttprequest",
+        14 => "ping",
+        16 => "csp_report",
+        _ => "other",
+    }
+}
+
+wrap_resource_request_handler! {
+    struct CefResourceRequestHandler {
+        is_navigation: bool,
+        request_initiator: String,
+        waker: UiWaker,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            if self.is_navigation || !adblock_enabled() {
+                return ReturnValue::CONTINUE;
+            }
+            let Some(engine) = adblock_engine() else {
+                return ReturnValue::CONTINUE;
+            };
+            let Some(request) = request else {
+                return ReturnValue::CONTINUE;
+            };
+            let url = userfree_to_string(&request.url());
+            if url.is_empty() {
+                return ReturnValue::CONTINUE;
+            }
+            let source = {
+                let referrer = userfree_to_string(&request.referrer_url());
+                if referrer.is_empty() {
+                    self.request_initiator.clone()
+                } else {
+                    referrer
+                }
+            };
+            if source.is_empty() {
+                // No initiator/referrer: adblock-rust would treat the
+                // request as third-party, over-matching third-party-only
+                // rules (e.g. favicons). Fail open instead.
+                return ReturnValue::CONTINUE;
+            }
+            let resource = request.resource_type();
+            let resource_raw: cef::sys::cef_resource_type_t = *resource.as_ref();
+            let method = userfree_to_string(&request.method());
+            let Ok(blocking_request) = adblock::request::Request::new(
+                &url,
+                &source,
+                adblock_request_type(resource_raw as i32),
+                if method.is_empty() { "GET" } else { &method },
+            ) else {
+                return ReturnValue::CONTINUE;
+            };
+            if engine.check_network_request(&blocking_request).should_block() {
+                let count =
+                    ADBLOCK_BLOCKED_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+                if request_probe_enabled() {
+                    eprintln!("REQUEST_PROBE adblock_blocked url={url}");
+                }
+                // Wake at most every 16 blocks (settings counter
+                // refresh); per-request wakes storm the UI thread.
+                if count.is_multiple_of(16) {
+                    self.waker.engine_wake();
+                }
+                return ReturnValue::CANCEL;
+            }
+            ReturnValue::CONTINUE
+        }
+    }
+}
+
 /// R0 #3 download policy outcome for one download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DownloadPolicy {
@@ -1069,6 +1241,53 @@ fn lock_download_records(
 /// Drain queued terminal download records (called on the main thread).
 pub fn take_download_records() -> Vec<crate::core::storage::DownloadRecord> {
     std::mem::take(&mut *lock_download_records())
+}
+
+/// In-progress download snapshot for the downloads page (R3):
+/// owning tab, CEF download id, latest record + live callback.
+pub struct ActiveDownload {
+    pub tab_id: u64,
+    pub id: u32,
+    pub record: crate::core::storage::DownloadRecord,
+}
+
+type ActiveDownloads =
+    HashMap<(u64, u32), (crate::core::storage::DownloadRecord, DownloadItemCallback)>;
+
+static DOWNLOAD_ACTIVE: OnceLock<Mutex<ActiveDownloads>> = OnceLock::new();
+
+fn lock_download_active() -> std::sync::MutexGuard<'static, ActiveDownloads> {
+    let active = DOWNLOAD_ACTIVE.get_or_init(|| Mutex::new(HashMap::new()));
+    match active.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Snapshot of in-progress downloads (called on the main thread).
+pub fn active_downloads() -> Vec<ActiveDownload> {
+    lock_download_active()
+        .iter()
+        .map(|(&(tab_id, id), (record, _))| ActiveDownload {
+            tab_id,
+            id,
+            record: record.clone(),
+        })
+        .collect()
+}
+
+/// Cancel/pause/resume an in-progress download (called on the main
+/// thread; the CEF callback itself runs on the UI thread via task).
+pub fn download_action(tab_id: u64, id: u32, action: DownloadAction) {
+    let mut task = DownloadActionTask::new(tab_id, id, action as i32);
+    let _ = post_task(ThreadId::UI, Some(&mut task));
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DownloadAction {
+    Cancel = 0,
+    Pause = 1,
+    Resume = 2,
 }
 
 fn download_now_ms() -> i64 {
@@ -1257,7 +1476,7 @@ wrap_download_handler! {
             &self,
             _browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
-            _callback: Option<&mut DownloadItemCallback>,
+            callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else {
                 return;
@@ -1288,6 +1507,7 @@ wrap_download_handler! {
                 }
             }
             if complete || canceled || interrupted {
+                lock_download_active().remove(&(self.tab_id, item.id()));
                 // Queue a terminal record for the shell to persist on
                 // the main thread (CEF threads never touch the DB).
                 let state = if complete {
@@ -1305,6 +1525,32 @@ wrap_download_handler! {
                     state: state.to_owned(),
                     updated_at_ms: download_now_ms(),
                 });
+                self.waker.engine_wake();
+            } else if let Some(callback) = callback {
+                // Track in-progress downloads (latest callback wins) so
+                // the downloads page can show progress and offer
+                // pause/resume/cancel.
+                let state = if item.is_paused() != 0 {
+                    "paused"
+                } else {
+                    "in_progress"
+                };
+                lock_download_active().insert(
+                    (self.tab_id, item.id()),
+                    (
+                        crate::core::storage::DownloadRecord {
+                            url: userfree_to_string(&item.url()),
+                            path: userfree_to_string(&item.full_path()),
+                            received_bytes: item.received_bytes(),
+                            total_bytes: item.total_bytes(),
+                            state: state.to_owned(),
+                            updated_at_ms: download_now_ms(),
+                        },
+                        callback.clone(),
+                    ),
+                );
+                // Wake the shell so an open Downloads page repaints
+                // progress/state without unrelated input.
                 self.waker.engine_wake();
             }
         }
@@ -1787,6 +2033,30 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            // R3: only intercept when blocking is enabled — disabled
+            // returns None and CEF uses its default handling untouched.
+            if !adblock_enabled() {
+                return None;
+            }
+            Some(CefResourceRequestHandler::new(
+                is_navigation != 0,
+                request_initiator
+                    .map(CefString::to_string)
+                    .unwrap_or_default(),
+                self.waker.clone(),
+            ))
+        }
+
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
@@ -2929,6 +3199,9 @@ wrap_life_span_handler! {
             for (reserved_path, created) in take_download_reserved_for_tab(self.tab_id) {
                 remove_reserved_file(&reserved_path, created);
             }
+            // Same for the active-download registry: no terminal update
+            // will ever arrive for this tab's downloads.
+            lock_download_active().retain(|key, _| key.0 != self.tab_id);
             let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
             if removed.is_some() {
                 OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel);
@@ -3154,6 +3427,31 @@ wrap_task! {
             };
             if let Some(host) = browser.host() {
                 host.print();
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct DownloadActionTask {
+        tab_id: u64,
+        id: u32,
+        action: i32,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let callback = {
+                let active = lock_download_active();
+                active.get(&(self.tab_id, self.id)).map(|(_, cb)| cb.clone())
+            };
+            let Some(callback) = callback else {
+                return;
+            };
+            match self.action {
+                0 => callback.cancel(),
+                1 => callback.pause(),
+                _ => callback.resume(),
             }
         }
     }
@@ -4335,6 +4633,23 @@ mod tests {
             SaveAs
         );
         assert_eq!(download_policy("https://example.com/x", ".exe"), AutoSave);
+    }
+
+    #[test]
+    fn adblock_request_type_maps_cef_resource_types() {
+        assert_eq!(super::adblock_request_type(0), "document");
+        assert_eq!(super::adblock_request_type(1), "subdocument");
+        assert_eq!(super::adblock_request_type(2), "stylesheet");
+        assert_eq!(super::adblock_request_type(3), "script");
+        assert_eq!(super::adblock_request_type(4), "image");
+        assert_eq!(super::adblock_request_type(5), "font");
+        assert_eq!(super::adblock_request_type(8), "media");
+        assert_eq!(super::adblock_request_type(12), "image");
+        assert_eq!(super::adblock_request_type(13), "xmlhttprequest");
+        assert_eq!(super::adblock_request_type(14), "ping");
+        assert_eq!(super::adblock_request_type(16), "csp_report");
+        assert_eq!(super::adblock_request_type(99), "other");
+        assert_eq!(super::adblock_request_type(-1), "other");
     }
 
     #[test]

@@ -473,6 +473,37 @@ impl Engine {
         self.inner.print_active()
     }
 
+    pub fn adblock_enabled(&self) -> bool {
+        cef::adblock_enabled()
+    }
+
+    pub fn set_adblock_enabled(&self, enabled: bool) {
+        cef::set_adblock_enabled(enabled);
+    }
+
+    /// Requests canceled by adblock this session (honest count for the
+    /// settings page — incremented only on an actual RV_CANCEL).
+    pub fn adblock_blocked_count(&self) -> u64 {
+        cef::adblock_blocked_count()
+    }
+
+    /// Snapshot of in-progress downloads for the downloads page.
+    pub fn active_downloads(&self) -> Vec<cef::ActiveDownload> {
+        cef::active_downloads()
+    }
+
+    pub fn download_cancel(&self, tab_id: u64, id: u32) {
+        cef::download_action(tab_id, id, cef::DownloadAction::Cancel);
+    }
+
+    pub fn download_pause(&self, tab_id: u64, id: u32) {
+        cef::download_action(tab_id, id, cef::DownloadAction::Pause);
+    }
+
+    pub fn download_resume(&self, tab_id: u64, id: u32) {
+        cef::download_action(tab_id, id, cef::DownloadAction::Resume);
+    }
+
     pub fn set_find_bar_open(&mut self, open: bool) {
         self.inner.set_find_bar_open(open);
     }

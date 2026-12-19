@@ -1843,6 +1843,11 @@ impl TesseraApp {
         if self.sync_engine_to_session() {
             ctx.request_repaint();
         }
+        // Keep the engine's adblock switch in step with the setting.
+        if self.engine.adblock_enabled() != self.settings.privacy.block_ads_trackers {
+            self.engine
+                .set_adblock_enabled(self.settings.privacy.block_ads_trackers);
+        }
         // Keep the active browser's applied zoom in step with the tab's
         // desired level. The engine reports what it actually applied
         // (None until a browser exists), so a request racing browser
