@@ -15,11 +15,15 @@ use std::path::Path;
 use rusqlite::{params, Connection};
 
 /// Current schema version written by this build.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// Maximum archived-tab rows kept (`archive` prunes oldest beyond this;
 /// Magnetite's model, adopted).
 pub const ARCHIVE_LIMIT: i64 = 2000;
+
+/// Maximum rotated session-backup rows kept (newest first; older blobs
+/// are pruned on save, mirroring `archive_tab`).
+pub const SESSION_BACKUP_LIMIT: i64 = 5;
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -116,27 +120,11 @@ impl ProfileStore {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             SCHEMA_VERSION => Ok(()),
+            2 => self.migrate_2_to_3(),
             1 => {
-                // v1 -> v2: archive + meta tables (R4).
-                let tx = self.conn.transaction()?;
-                tx.execute_batch(
-                    "
-                    CREATE TABLE archive (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        url TEXT NOT NULL,
-                        title TEXT NOT NULL DEFAULT '',
-                        space_name TEXT NOT NULL DEFAULT '',
-                        closed_at_ms INTEGER NOT NULL
-                    );
-                    CREATE TABLE meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    );
-                    ",
-                )?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-                tx.commit()?;
-                Ok(())
+                // v1 -> v2 -> v3, one transaction per step.
+                self.migrate_1_to_2()?;
+                self.migrate_2_to_3()
             }
             0 => {
                 let tx = self.conn.transaction()?;
@@ -182,6 +170,11 @@ impl ProfileStore {
                         blob TEXT NOT NULL,
                         updated_at_ms INTEGER NOT NULL
                     );
+                    CREATE TABLE session_backups (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        blob TEXT NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
+                    );
                     CREATE TABLE archive (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         url TEXT NOT NULL,
@@ -201,6 +194,62 @@ impl ProfileStore {
             }
             other => Err(StorageError::UnsupportedVersion(other)),
         }
+    }
+
+    /// v1 -> v2: archive + meta tables (R4).
+    fn migrate_1_to_2(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE archive (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                space_name TEXT NOT NULL DEFAULT '',
+                closed_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// v2 -> v3: rotated `session_backups`, seeded from the legacy
+    /// single-row `session_backup` when that table/row is present.
+    fn migrate_2_to_3(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE session_backups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                blob TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            ",
+        )?;
+        let legacy_exists: Option<String> = tx
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_backup'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if legacy_exists.is_some() {
+            tx.execute(
+                "INSERT INTO session_backups (blob, updated_at_ms)
+                 SELECT blob, updated_at_ms FROM session_backup
+                 WHERE id = 1 AND blob <> ''",
+                [],
+            )?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Record one committed navigation. Internal pages and blank URLs
@@ -501,6 +550,49 @@ impl ProfileStore {
         Ok(())
     }
 
+    /// Append a rotated session backup (newest `SESSION_BACKUP_LIMIT`
+    /// kept, mirroring `archive_tab`). No-op for an empty blob, a blob
+    /// over 1_000_000 bytes, or a blob identical to the newest backup.
+    pub fn save_session_backup_rotated(&mut self, blob: &str, updated_at_ms: i64) -> Result<()> {
+        if blob.is_empty() || blob.len() > 1_000_000 {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let newest: Option<String> = tx
+            .query_row(
+                "SELECT blob FROM session_backups ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if newest.as_deref() == Some(blob) {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO session_backups (blob, updated_at_ms) VALUES (?1, ?2)",
+            params![blob, updated_at_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM session_backups WHERE id NOT IN (
+                 SELECT id FROM session_backups ORDER BY id DESC LIMIT ?1
+             )",
+            params![SESSION_BACKUP_LIMIT],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Rotated session backups, newest first (at most
+    /// `SESSION_BACKUP_LIMIT` rows). The table is created by migration
+    /// on open, so a missing table is a real error, not an empty list.
+    pub fn load_session_backups(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blob FROM session_backups ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![SESSION_BACKUP_LIMIT], |row| row.get(0))?;
+        collect(rows)
+    }
+
     pub fn load_session(&self) -> Result<Option<String>> {
         let blob: Option<String> = self
             .conn
@@ -598,10 +690,21 @@ mod tests {
     }
 
     #[test]
-    fn v1_database_migrates_to_v2_preserving_rows() -> Result<()> {
+    fn schema_version_is_3() -> Result<()> {
+        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SESSION_BACKUP_LIMIT, 5);
+        let store = ProfileStore::open_in_memory()?;
+        assert_eq!(store.schema_version()?, 3);
+        assert!(store.load_session_backups()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v3_preserving_rows() -> Result<()> {
         // Build a schema-v1 database by hand (only visits + version),
-        // then open through ProfileStore: it must migrate to v2 and
-        // keep the visit plus the new archive/meta tables usable.
+        // then open through ProfileStore: it must migrate 1 -> 2 -> 3
+        // and keep the visit plus the new archive/meta tables usable.
+        // No legacy session_backup table here, so no backup is seeded.
         let dir = std::env::temp_dir().join(format!("tessera-storage-v1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp test dir");
@@ -618,7 +721,8 @@ mod tests {
             conn.pragma_update(None, "user_version", 1)?;
         }
         let mut store = ProfileStore::open(&path)?;
-        assert_eq!(store.schema_version()?, 2);
+        assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 3);
         let recent = store.recent_visits(10)?;
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].url, "https://example.org/");
@@ -633,7 +737,102 @@ mod tests {
         assert_eq!(archived[0].url, "https://example.com/closed");
         store.set_meta("clean_exit", "0")?;
         assert_eq!(store.get_meta("clean_exit")?, Some("0".to_owned()));
+        assert!(store.load_session_backups()?.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v2_database_migrates_to_v3_and_seeds_session_backups() -> Result<()> {
+        // Hand-build a v2 database with a legacy session_backup row:
+        // opening must create session_backups seeded from it.
+        let dir = std::env::temp_dir().join(format!("tessera-storage-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile-v2.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE session (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     blob TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE session_backup (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     blob TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO session (id, blob, updated_at_ms) VALUES (1, 'current', 1);
+                 INSERT INTO session_backup (id, blob, updated_at_ms)
+                   VALUES (1, 'legacy-backup', 42);",
+            )?;
+            conn.pragma_update(None, "user_version", 2)?;
+        }
+        let mut store = ProfileStore::open(&path)?;
+        assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+        assert_eq!(store.load_session()?, Some("current".to_owned()));
+        assert_eq!(
+            store.load_session_backups()?,
+            vec!["legacy-backup".to_owned()]
+        );
+        // Seeded blob is the newest backup, so re-saving it dedupes.
+        store.save_session_backup_rotated("legacy-backup", 43)?;
+        assert_eq!(
+            store.load_session_backups()?,
+            vec!["legacy-backup".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_session_backups_dedupe_limit_and_order() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        // Empty and oversized blobs are no-ops.
+        store.save_session_backup_rotated("", 1)?;
+        store.save_session_backup_rotated(&"x".repeat(1_000_001), 2)?;
+        assert!(store.load_session_backups()?.is_empty());
+        // Exactly at the byte cap is accepted.
+        let at_cap = "y".repeat(1_000_000);
+        store.save_session_backup_rotated(&at_cap, 3)?;
+        assert_eq!(store.load_session_backups()?, vec![at_cap]);
+        // Identical to the newest backup dedupes (no new row).
+        store.save_session_backup_rotated("one", 10)?;
+        store.save_session_backup_rotated("one", 11)?;
+        assert_eq!(store.load_session_backups()?[0], "one");
+        assert_eq!(store.load_session_backups()?.len(), 2);
+        // Prune to the newest SESSION_BACKUP_LIMIT rows, newest first.
+        for (blob, ts) in [("two", 20), ("three", 30), ("four", 40), ("five", 50)] {
+            store.save_session_backup_rotated(blob, ts)?;
+        }
+        assert_eq!(
+            store.load_session_backups()?,
+            vec![
+                "five".to_owned(),
+                "four".to_owned(),
+                "three".to_owned(),
+                "two".to_owned(),
+                "one".to_owned(),
+            ]
+        );
+        // A blob equal to an older (not newest) backup still inserts,
+        // becoming newest and evicting the then-oldest row.
+        store.save_session_backup_rotated("one", 60)?;
+        assert_eq!(
+            store.load_session_backups()?,
+            vec![
+                "one".to_owned(),
+                "five".to_owned(),
+                "four".to_owned(),
+                "three".to_owned(),
+                "two".to_owned(),
+            ]
+        );
+        assert_eq!(
+            store.load_session_backups()?.len() as i64,
+            SESSION_BACKUP_LIMIT
+        );
         Ok(())
     }
 

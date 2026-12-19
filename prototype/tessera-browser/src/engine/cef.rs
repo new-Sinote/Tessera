@@ -38,7 +38,7 @@ use egui_glow::EguiGlow;
 use url::Url;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE,
+    DestroyWindow, GetForegroundWindow, IsWindowVisible, SetWindowPos, ShowWindow, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
 };
 use winit::event::WindowEvent;
@@ -3802,10 +3802,27 @@ fn apply_needed(state: &SharedState) -> bool {
     let Some(bounds) = state.bounds else {
         return false;
     };
-    state.applied_bounds != Some(bounds)
+    if state.applied_bounds != Some(bounds)
         || state.applied_visible != Some(state.visible)
         || state.applied_focus != Some(state.want_focus)
         || (!state.want_focus && state.page_focus)
+    {
+        return true;
+    }
+    // R4b: CEF re-hides a secondary split pane's child window shortly
+    // after creation (its internal hidden state starts true because
+    // WindowInfo is created without WS_VISIBLE), even though our
+    // apply already showed it — applied_visible reads true while
+    // IsWindowVisible is false, leaving a black pane. Re-applying
+    // re-shows it; a manual ShowWindow sticks, so this converges.
+    state.visible
+        && state.hwnd.is_some_and(|hwnd| {
+            hwnd != 0
+                    // SAFETY: `hwnd` is this tab's live CEF child handle
+                    // (stored at creation, cleared on close); visibility
+                    // queries only read window metadata.
+                    && unsafe { IsWindowVisible(hwnd as *mut core::ffi::c_void) } == 0
+        })
 }
 
 fn post_apply_task(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
@@ -3868,7 +3885,12 @@ fn apply_tab_window(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
         state.applied_bounds = Some(bounds);
         moved = true;
     }
-    if applied_visible != Some(visible) {
+    // R4b: also re-show when CEF hid the child behind our back
+    // (applied_visible already reads desired, but the OS window is
+    // hidden) — see `apply_needed`.
+    // SAFETY: `hwnd` is the live CEF child handle obtained above.
+    let os_hidden = visible && unsafe { IsWindowVisible(hwnd as *mut core::ffi::c_void) } == 0;
+    if applied_visible != Some(visible) || os_hidden {
         // SAFETY: `hwnd` is the live CEF child window handle obtained above.
         // `SW_SHOWNOACTIVATE` displays it without taking focus from egui.
         unsafe {
@@ -3891,7 +3913,16 @@ fn apply_tab_window(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
             (state.page_focus, state.applied_focus)
         };
         if need_blur || applied_already == Some(true) {
-            host.set_focus(0);
+            // R4b: don't blur a *visible* secondary split pane through
+            // CEF — together with the re-show guard in `apply_needed`
+            // this keeps secondary panes painted (a CEF blur after our
+            // ShowWindow can re-hide the child). OS keyboard routing
+            // still follows the window with real OS focus (the focused
+            // pane), so skipping the CEF blur here is safe; the
+            // bookkeeping below still runs.
+            if !visible {
+                host.set_focus(0);
+            }
             let mut state = lock_state(shared);
             state.applied_focus = Some(false);
             state.page_focus = false;
@@ -3928,6 +3959,9 @@ fn focus_parent_window(parent_hwnd: isize) {
     }
 }
 
+/// One split pane handed to reconcile: (tab id, physical rect, focused).
+pub type PaneSpec = (u64, (i32, i32, i32, i32), bool);
+
 /// The CEF windowed backend.
 pub struct CefEngine {
     window: Rc<Window>,
@@ -3937,7 +3971,14 @@ pub struct CefEngine {
     /// Tab ids marked private by the shell before their engine entry
     /// exists (applied at registration, which may lag a frame).
     pending_private: Vec<u64>,
+    /// Expected URLs seeded for secondary panes before their engine
+    /// entry exists (consumed at pane registration).
+    pending_expected_urls: Vec<(u64, String)>,
     active_tab: Option<u64>,
+    /// Latest pane rects from the shell (R4b), physical pixels.
+    /// The focused pane is painted through `paint_active_content`;
+    /// absent entries mean "use the full content rect" (no split).
+    pane_bounds: HashMap<u64, (i32, i32, i32, i32)>,
     focus: FocusState,
     window_title: String,
     last_focus_epoch: u64,
@@ -3960,7 +4001,9 @@ impl CefEngine {
             waker,
             tabs: HashMap::new(),
             pending_private: Vec::new(),
+            pending_expected_urls: Vec::new(),
             active_tab: None,
+            pane_bounds: HashMap::new(),
             focus: FocusState::new(),
             window_title: "Tessera".to_owned(),
             last_focus_epoch: 0,
@@ -4071,7 +4114,12 @@ impl CefEngine {
         }
     }
 
-    pub fn reconcile(&mut self, valid_tabs: &[u64], active: Option<(u64, &str)>) -> bool {
+    pub fn reconcile(
+        &mut self,
+        valid_tabs: &[u64],
+        active: Option<(u64, &str)>,
+        panes: &[PaneSpec],
+    ) -> bool {
         let is_web = active.is_some_and(|(_, url)| !url.starts_with("tessera://"));
         let active_id = active.map(|(id, _)| id);
         let mut changed = false;
@@ -4250,12 +4298,88 @@ impl CefEngine {
             }
         }
 
-        // Desired visibility applies only to the active web tab, and not
-        // while its custom JS dialog is open (the child HWND would cover
-        // the shell's dialog).
+        // R4b secondary panes: ensure engine entries + creation for
+        // each visible pane that is not the active tab, and hand the
+        // shell's pane bounds to their SharedState (paint applies them
+        // via the existing apply path). The focused pane is `active`.
+        // Record every pane's rect (including the focused one) so
+        // paint_active_content can size the focused pane correctly.
+        self.pane_bounds = panes.iter().map(|(id, bounds, _)| (*id, *bounds)).collect();
+        if let Some(focused) = active_id {
+            if let Some((_, bounds, _)) = panes.iter().find(|(id, _, _)| *id == focused) {
+                self.pane_bounds.insert(focused, *bounds);
+            }
+        }
+        for (pane_id, pane_bounds, _focused) in panes {
+            if Some(*pane_id) == active_id {
+                continue;
+            }
+            if !self.tabs.contains_key(pane_id) {
+                let shared = take_popup_shared(*pane_id)
+                    .unwrap_or_else(|| Arc::new(Mutex::new(SharedState::default())));
+                if let Some(index) = self
+                    .pending_expected_urls
+                    .iter()
+                    .position(|(id, _)| id == pane_id)
+                {
+                    let (_, expected) = self.pending_expected_urls.remove(index);
+                    lock_state(&shared).expected_url = Some(expected);
+                }
+                if self.take_pending_private(*pane_id) {
+                    lock_state(&shared).private = true;
+                }
+                self.tabs.insert(*pane_id, CefTab { shared });
+                changed = true;
+            }
+            if let Some(tab) = self.tabs.get(pane_id) {
+                {
+                    let mut state = lock_state(&tab.shared);
+                    if state.bounds != Some(*pane_bounds) {
+                        state.bounds = Some(*pane_bounds);
+                        changed = true;
+                    }
+                }
+                let needs_create = {
+                    let state = lock_state(&tab.shared);
+                    should_create_browser(
+                        state.create_posted,
+                        state.created,
+                        state.create_error.is_some(),
+                    )
+                };
+                if needs_create {
+                    let expected = lock_state(&tab.shared).expected_url.clone();
+                    let initial_url = expected.clone().unwrap_or_else(|| "about:blank".to_owned());
+                    {
+                        let mut state = lock_state(&tab.shared);
+                        state.create_posted = true;
+                    }
+                    let mut task = CreateTabTask::new(
+                        *pane_id,
+                        Arc::clone(&tab.shared),
+                        self.parent_hwnd,
+                        initial_url,
+                        self.waker.clone(),
+                    );
+                    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                        let mut state = lock_state(&tab.shared);
+                        state.create_posted = false;
+                        state.create_error =
+                            Some("CEF could not queue browser creation".to_owned());
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Desired visibility applies to the active web tab plus any
+        // split panes, and not while a custom JS dialog is open (the
+        // child HWND would cover the shell's dialog).
         for (id, tab) in &self.tabs {
             let mut state = lock_state(&tab.shared);
-            let desired_visible = is_web && Some(*id) == active_id && !state.dialog_suspended;
+            let in_panes = panes.iter().any(|(pane_id, _, _)| pane_id == id);
+            let desired_visible =
+                is_web && (Some(*id) == active_id || in_panes) && !state.dialog_suspended;
             if state.visible != desired_visible {
                 state.visible = desired_visible;
                 changed = true;
@@ -4440,6 +4564,25 @@ impl CefEngine {
         let _ = post_task(ThreadId::UI, Some(&mut task));
     }
 
+    /// Seed `expected_url` for a tab whose engine entry may not exist
+    /// yet (secondary split panes). When the entry exists the seed is
+    /// applied immediately; otherwise it is applied at registration.
+    pub fn seed_expected_url(&mut self, tab_id: u64, url: &str) {
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            lock_state(&tab.shared).expected_url = Some(url.to_owned());
+        } else {
+            // Recorded on the pending map keyed by tab id; consumed in
+            // reconcile when the entry is created.
+            if self
+                .pending_expected_urls
+                .iter()
+                .all(|(id, _)| *id != tab_id)
+            {
+                self.pending_expected_urls.push((tab_id, url.to_owned()));
+            }
+        }
+    }
+
     /// Discard a tab's browser (R4a): marks it discarded and posts the
     /// same close task as a tab close. The shell tab survives; the
     /// browser is recreated on next activation. No-op without a tab.
@@ -4529,12 +4672,31 @@ impl CefEngine {
             return;
         };
 
-        let bounds = (
+        // R4b: when splitting, the focused pane occupies only its
+        // sub-rect (recorded by reconcile); paint the error/loading
+        // text inside that sub-rect and size the child to it. The
+        // pixels-per-point conversion above already produced physical
+        // pixels for the full rect; pane bounds are physical too.
+        let pane_rect = self
+            .pane_bounds
+            .get(&tab_id)
+            .and_then(|(x, y, w, h)| {
+                if *w > 0 && *h > 0 {
+                    Some(EguiRect::from_min_size(
+                        egui::Pos2::new(*x as f32 / ppp.max(0.01), *y as f32 / ppp.max(0.01)),
+                        egui::Vec2::new(*w as f32 / ppp.max(0.01), *h as f32 / ppp.max(0.01)),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(content_rect);
+        let bounds = self.pane_bounds.get(&tab_id).copied().unwrap_or((
             viewport.left_px.round() as i32,
             viewport.top_px.round() as i32,
             viewport.width_px as i32,
             viewport.height_px as i32,
-        );
+        ));
         {
             let mut state = lock_state(&shared);
             state.bounds = Some(bounds);
@@ -4551,7 +4713,7 @@ impl CefEngine {
         };
         if let Some(reason) = create_error {
             painter.text(
-                content_rect.center(),
+                pane_rect.center(),
                 Align2::CENTER_CENTER,
                 format!("Could not create page: {reason}"),
                 FontId::proportional(18.0),
@@ -4559,7 +4721,7 @@ impl CefEngine {
             );
         } else if let Some(reason) = error {
             painter.text(
-                content_rect.center(),
+                pane_rect.center(),
                 Align2::CENTER_CENTER,
                 format!("Could not load page: {reason}"),
                 FontId::proportional(18.0),
@@ -4567,7 +4729,7 @@ impl CefEngine {
             );
         } else if !created {
             painter.text(
-                content_rect.center(),
+                pane_rect.center(),
                 Align2::CENTER_CENTER,
                 "Starting CEF...",
                 FontId::proportional(18.0),

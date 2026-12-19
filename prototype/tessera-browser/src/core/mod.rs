@@ -7,6 +7,7 @@
 pub mod settings;
 pub mod storage;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use settings::Settings;
@@ -347,6 +348,89 @@ fn looks_like_host(token: &str) -> bool {
     last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
+/// Split-view tree (R4b): a leaf is one tab; a node lays its children
+/// out along `direction` with weights. Max 4 leaves (Magnetite's cap).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SplitTree {
+    Leaf(u64),
+    Node {
+        vertical: bool,
+        ratio: f32,
+        children: Vec<SplitTree>,
+    },
+}
+
+impl SplitTree {
+    pub fn new(root: u64) -> Self {
+        SplitTree::Leaf(root)
+    }
+
+    /// Leaf tab ids in layout order.
+    pub fn leaves(&self) -> Vec<u64> {
+        match self {
+            SplitTree::Leaf(id) => vec![*id],
+            SplitTree::Node { children, .. } => children.iter().flat_map(|c| c.leaves()).collect(),
+        }
+    }
+
+    pub fn contains(&self, tab_id: u64) -> bool {
+        self.leaves().contains(&tab_id)
+    }
+
+    /// Wrap `existing` in a row with `new_id` (false if already 4 leaves
+    /// or the new id duplicates an existing leaf).
+    pub fn add_right(&mut self, existing: u64, new_id: u64) -> bool {
+        if self.leaves().len() >= 4 || self.contains(new_id) || !self.contains(existing) {
+            return false;
+        }
+        fn wrap(node: &mut SplitTree, existing: u64, new_id: u64) -> bool {
+            match node {
+                SplitTree::Leaf(id) if *id == existing => {
+                    *node = SplitTree::Node {
+                        vertical: false,
+                        ratio: 0.5,
+                        children: vec![SplitTree::Leaf(existing), SplitTree::Leaf(new_id)],
+                    };
+                    true
+                }
+                SplitTree::Node { children, .. } => children
+                    .iter_mut()
+                    .any(|child| wrap(child, existing, new_id)),
+                _ => false,
+            }
+        }
+        wrap(self, existing, new_id)
+    }
+
+    /// Remove a leaf; single-child nodes collapse. Returns false when
+    /// the tab was not present or it is the only leaf.
+    pub fn remove(&mut self, tab_id: u64) -> bool {
+        if !self.contains(tab_id) || self.leaves().len() <= 1 {
+            return false;
+        }
+        fn strip(node: &mut SplitTree, tab_id: u64) -> bool {
+            match node {
+                SplitTree::Leaf(_) => false,
+                SplitTree::Node { children, .. } => {
+                    let pos = children
+                        .iter()
+                        .position(|child| matches!(child, SplitTree::Leaf(id) if *id == tab_id));
+                    if let Some(index) = pos {
+                        children.remove(index);
+                        if children.len() == 1 {
+                            let only = children.remove(0);
+                            *node = only;
+                        }
+                        return true;
+                    }
+                    children.iter_mut().any(|child| strip(child, tab_id))
+                }
+            }
+        }
+        strip(self, tab_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
     pub id: u64,
@@ -534,6 +618,10 @@ impl Space {
 pub struct Session {
     pub spaces: Vec<Space>,
     pub active_space: usize,
+    /// Split view for the active space (R4b). None when not splitting.
+    pub split: Option<SplitTree>,
+    /// Tab with keyboard focus inside a split (first leaf when unset).
+    pub split_focus: Option<u64>,
     engine_name: &'static str,
 }
 
@@ -543,6 +631,8 @@ impl Session {
         let mut session = Self {
             spaces: Vec::new(),
             active_space: 0,
+            split: None,
+            split_focus: None,
             engine_name: "CEF",
         };
         session.push_seed_space(
@@ -745,6 +835,11 @@ impl Session {
     /// All tabs with their lifecycle inputs + ids (arg names kept
     /// explicit so the shell's policy pass stays pure and testable).
     pub fn lifecycle_snapshot(&self) -> Vec<(u64, TabLifecycle)> {
+        let split_leaves = self
+            .split
+            .as_ref()
+            .map(|tree| tree.leaves())
+            .unwrap_or_default();
         let mut out = Vec::new();
         for (space_index, space) in self.spaces.iter().enumerate() {
             for (tab_index, tab) in space.tabs.iter().enumerate() {
@@ -759,7 +854,7 @@ impl Session {
                         audible: tab.audible,
                         discarded: tab.discarded,
                         last_active_ms: tab.last_active_ms,
-                        in_split: false,
+                        in_split: split_leaves.contains(&tab.id),
                     },
                 ));
             }
@@ -795,12 +890,32 @@ impl Session {
             .cloned()
     }
 
+    /// Drop `tab_id` from the split tree (R4b): a tree reduced to one
+    /// leaf clears the split entirely; focus falls back to the first
+    /// remaining leaf.
+    fn remove_from_split(&mut self, tab_id: u64) {
+        if let Some(tree) = &mut self.split {
+            tree.remove(tab_id);
+        }
+        if matches!(self.split, Some(SplitTree::Leaf(_))) {
+            self.split = None;
+            self.split_focus = None;
+        } else if self.split_focus == Some(tab_id) {
+            self.split_focus = self
+                .split
+                .as_ref()
+                .and_then(|tree| tree.leaves().first().copied());
+        }
+    }
+
     /// Closes a tab. Closing the only tab replaces it with a fresh New Tab so
     /// the shell never shows an empty window. Returns the closed tab's title.
     pub fn close_tab(&mut self, index: usize) -> Option<String> {
         if index >= self.active_space().tabs.len() {
             return None;
         }
+        let closed_id = self.active_space().tabs[index].id;
+        self.remove_from_split(closed_id);
         if self.active_space().tabs.len() == 1 {
             let id = allocate_tab_id();
             let engine_name = self.engine_name;
@@ -825,6 +940,7 @@ impl Session {
     /// Closing a Space's only tab replaces it with a fresh New Tab, mirroring
     /// `close_tab`. Returns the closed tab's title.
     pub fn close_tab_by_id(&mut self, id: u64) -> Option<String> {
+        self.remove_from_split(id);
         let space_index = self
             .spaces
             .iter()
@@ -999,6 +1115,7 @@ pub fn serialize_session(session: &Session) -> String {
                 "description": space.description,
                 "active_tab": active_tab,
                 "tabs": kept.iter().map(|tab| serde_json::json!({
+                    "id": tab.id,
                     "url": tab.url,
                     "title": tab.title,
                     "history": tab.history,
@@ -1010,11 +1127,72 @@ pub fn serialize_session(session: &Session) -> String {
         })
         .collect();
     serde_json::json!({
-        "v": 1,
+        // v2 (R4c): adds split/split_focus + per-tab ids. The reader
+        // accepts v1 and v2 (v1 blobs simply have no split to restore).
+        "v": 2,
         "active_space": active_space_out,
         "spaces": spaces,
+        "split": session.split.as_ref().map(split_to_json),
+        "split_focus": session.split_focus,
     })
     .to_string()
+}
+
+fn split_to_json(tree: &SplitTree) -> serde_json::Value {
+    match tree {
+        SplitTree::Leaf(id) => serde_json::json!({ "leaf": id }),
+        SplitTree::Node {
+            vertical,
+            ratio,
+            children,
+        } => serde_json::json!({
+            "vertical": vertical,
+            "ratio": ratio,
+            "children": children.iter().map(split_to_json).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+fn remap_split_ids(tree: SplitTree, map: &HashMap<u64, u64>) -> SplitTree {
+    match tree {
+        SplitTree::Leaf(old) => SplitTree::Leaf(map.get(&old).copied().unwrap_or(old)),
+        SplitTree::Node {
+            vertical,
+            ratio,
+            children,
+        } => SplitTree::Node {
+            vertical,
+            ratio,
+            children: children
+                .into_iter()
+                .map(|child| remap_split_ids(child, map))
+                .collect(),
+        },
+    }
+}
+
+fn split_from_json(value: &serde_json::Value, depth: usize) -> Option<SplitTree> {
+    if depth > 8 {
+        return None;
+    }
+    if let Some(id) = value.get("leaf").and_then(|v| v.as_u64()) {
+        return Some(SplitTree::Leaf(id));
+    }
+    let vertical = value.get("vertical")?.as_bool()?;
+    let ratio = value.get("ratio")?.as_f64()? as f32;
+    let children_json = value.get("children")?.as_array()?;
+    if children_json.is_empty() || children_json.len() > 4 {
+        return None;
+    }
+    let mut children = Vec::with_capacity(children_json.len());
+    for child in children_json {
+        children.push(split_from_json(child, depth + 1)?);
+    }
+    Some(SplitTree::Node {
+        vertical,
+        ratio: ratio.clamp(0.05, 0.95),
+        children,
+    })
 }
 
 /// Inverse of `serialize_session`. Any structural problem (unparseable
@@ -1027,13 +1205,17 @@ pub fn restore_session(blob: &str) -> Option<Session> {
         return None;
     }
     let root: serde_json::Value = serde_json::from_str(blob).ok()?;
-    if root.get("v")?.as_u64()? != 1 {
+    // v1 and v2 share the parser (split fields are optional); any
+    // other version rejects the whole blob (never partial-restore).
+    if !matches!(root.get("v")?.as_u64()?, 1 | 2) {
         return None;
     }
     let spaces_json = root.get("spaces")?.as_array()?;
     if spaces_json.is_empty() || spaces_json.len() > 64 {
         return None;
     }
+    // old serialized tab id -> freshly allocated id, for split remap.
+    let mut id_map: HashMap<u64, u64> = HashMap::new();
     let mut spaces = Vec::with_capacity(spaces_json.len());
     for space_json in spaces_json {
         let tabs_json = space_json.get("tabs")?.as_array()?;
@@ -1085,8 +1267,12 @@ pub fn restore_session(blob: &str) -> Option<Session> {
                 .get("pinned")
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false);
+            let fresh_id = allocate_tab_id();
+            if let Some(old_id) = tab_json.get("id").and_then(|v| v.as_u64()) {
+                id_map.insert(old_id, fresh_id);
+            }
             tabs.push(Tab {
-                id: allocate_tab_id(),
+                id: fresh_id,
                 title,
                 url,
                 history,
@@ -1132,9 +1318,31 @@ pub fn restore_session(blob: &str) -> Option<Session> {
         .map(|value| value as usize)
         .unwrap_or(0)
         .min(spaces.len() - 1);
+    // Split tree (optional field): leaves carry OLD ids; remap through
+    // id_map to the fresh ids allocated above. Blobs written before
+    // ids were serialized have no "id" field per tab, so id_map is
+    // empty and the split drops (degrades to unsplit, never partial).
+    let split = root
+        .get("split")
+        .and_then(|value| split_from_json(value, 0))
+        .map(|tree| remap_split_ids(tree, &id_map))
+        .filter(|tree| {
+            let leaves = tree.leaves();
+            leaves.len() >= 2
+                && leaves
+                    .iter()
+                    .all(|id| id_map.values().any(|fresh| fresh == id))
+        });
+    let split_focus = root
+        .get("split_focus")
+        .and_then(|value| value.as_u64())
+        .and_then(|old| id_map.get(&old).copied())
+        .filter(|focus| split.as_ref().is_some_and(|tree| tree.contains(*focus)));
     Some(Session {
         spaces,
         active_space,
+        split,
+        split_focus,
         engine_name: "CEF",
     })
 }
@@ -1171,6 +1379,88 @@ mod tests {
     use super::*;
 
     const TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
+
+    #[test]
+    fn split_tree_round_trips_through_blob_and_drops_stale_leaves() {
+        let mut session = Session::starter();
+        let first = session.active_space().tabs[0].id;
+        let second = session.new_tab_with_url("https://example.com/".to_owned(), false);
+        let third = session.new_tab_with_url("https://example.org/".to_owned(), false);
+        let mut tree = SplitTree::new(first);
+        assert!(tree.add_right(first, second));
+        assert!(tree.add_right(second, third));
+        session.split = Some(tree);
+        session.split_focus = Some(second);
+        let blob = serialize_session(&session);
+        let restored = restore_session(&blob).expect("restores with split");
+        let restored_tree = restored.split.expect("split present");
+        // Fresh ids on restore; shape (2 leaves after first collapse
+        // check) is what matters: 3 leaves, focus is one of them.
+        assert_eq!(restored_tree.leaves().len(), 3);
+        assert!(restored.split_focus.is_some());
+        // A blob whose split references unknown tab ids drops the split.
+        // Corrupt only the split section (replacing the id globally
+        // would also rewrite the tab's own id field and remap cleanly).
+        let mut value: serde_json::Value = serde_json::from_str(&blob).expect("blob parses");
+        value["split"]["children"][0]["leaf"] = serde_json::json!(999_999_999);
+        let bogus = value.to_string();
+        let restored2 = restore_session(&bogus).expect("restores without split");
+        assert!(restored2.split.is_none());
+        let _ = first;
+    }
+
+    #[test]
+    fn split_tree_add_remove_collapse() {
+        let mut tree = SplitTree::new(1);
+        assert!(tree.add_right(1, 2));
+        assert_eq!(tree.leaves(), vec![1, 2]);
+        assert!(tree.add_right(2, 3));
+        assert_eq!(tree.leaves(), vec![1, 2, 3]);
+        assert!(!tree.add_right(99, 4), "missing leaf rejected");
+        assert!(!tree.add_right(1, 2), "duplicate rejected");
+        assert!(tree.remove(2));
+        assert_eq!(tree.leaves(), vec![1, 3]);
+        assert!(tree.remove(1));
+        assert_eq!(tree, SplitTree::Leaf(3));
+        assert!(!tree.remove(3), "last leaf cannot be removed");
+        assert!(!tree.remove(42));
+    }
+
+    #[test]
+    fn closing_a_tab_removes_it_from_the_split() {
+        let mut session = Session::starter();
+        let first = session.active_space().tabs[0].id;
+        let second = session.new_tab_with_url("https://example.com/".to_owned(), false);
+        let third = session.new_tab_with_url("https://example.org/".to_owned(), false);
+        let mut tree = SplitTree::new(first);
+        assert!(tree.add_right(first, second));
+        assert!(tree.add_right(second, third));
+        session.split = Some(tree);
+        session.split_focus = Some(second);
+        // Closing the focused leaf: focus falls back, split survives.
+        assert!(session.close_tab_by_id(second).is_some());
+        let tree = session.split.as_ref().expect("split survives");
+        assert_eq!(tree.leaves().len(), 2);
+        assert_ne!(session.split_focus, Some(second));
+        // Closing down to one leaf clears the split.
+        assert!(session.close_tab_by_id(third).is_some());
+        assert!(session.split.is_none());
+        assert!(session.split_focus.is_none());
+        // Lifecycle snapshot flags split leaves (discard exemption).
+        let mut session2 = Session::starter();
+        let a = session2.active_space().tabs[0].id;
+        let b = session2.new_tab_with_url("https://example.com/".to_owned(), false);
+        let mut tree2 = SplitTree::new(a);
+        assert!(tree2.add_right(a, b));
+        session2.split = Some(tree2);
+        let flags: Vec<bool> = session2
+            .lifecycle_snapshot()
+            .into_iter()
+            .filter(|(id, _)| *id == a || *id == b)
+            .map(|(_, lifecycle)| lifecycle.in_split)
+            .collect();
+        assert_eq!(flags, vec![true, true]);
+    }
 
     #[test]
     fn lifecycle_predicates_respect_exemptions() {

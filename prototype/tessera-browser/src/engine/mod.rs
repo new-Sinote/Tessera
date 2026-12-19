@@ -450,8 +450,13 @@ impl Engine {
         self.inner.shutdown();
     }
 
-    pub fn reconcile(&mut self, valid_tabs: &[u64], active: Option<(u64, &str)>) -> bool {
-        self.inner.reconcile(valid_tabs, active)
+    pub fn reconcile(
+        &mut self,
+        valid_tabs: &[u64],
+        active: Option<(u64, &str)>,
+        panes: &[cef::PaneSpec],
+    ) -> bool {
+        self.inner.reconcile(valid_tabs, active, panes)
     }
 
     pub fn sync_active_view(&mut self) -> Option<ActiveViewState> {
@@ -470,6 +475,12 @@ impl Engine {
 
     pub fn stop_finding_active(&mut self) {
         self.inner.stop_finding_active();
+    }
+
+    /// Seed a tab's expected URL before its browser is created
+    /// (secondary split panes; the active-tab path does this itself).
+    pub fn seed_expected_url(&mut self, tab_id: u64, url: &str) {
+        self.inner.seed_expected_url(tab_id, url);
     }
 
     pub fn discard_tab(&mut self, tab_id: u64) {

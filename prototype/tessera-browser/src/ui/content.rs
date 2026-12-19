@@ -291,12 +291,21 @@ impl TesseraApp {
         // Commands earlier in this frame (omnibox submit, tab switch, back or
         // forward) may have changed the active tab or URL; reconcile before
         // painting so the web content matches the shell right away.
-        self.reconcile_engine();
+        // Split panes subdivide the content rect; the focused pane is
+        // then reconciled with the standard single-active path.
+        let content_rect = ui.max_rect();
+        self.last_content_rect = Some(content_rect);
+        self.last_pixels_per_point = ui.ctx().pixels_per_point();
+        self.reconcile_engine_rect(Some(content_rect), self.last_pixels_per_point);
         let active_url = self.session.active_url().to_owned();
         let Some(page) = parse_tessera_url(&active_url) else {
             // Any non-`tessera://` URL is a web page rendered by CEF.
             let content_rect = ui.max_rect();
             self.engine.paint_active_content(ui, content_rect);
+            // R4b: divider drag + pane click-to-focus.
+            if self.session.split.is_some() {
+                self.split_interactions(ui, content_rect);
+            }
             return;
         };
         let full = ui.max_rect();
@@ -1537,6 +1546,72 @@ impl TesseraApp {
         }
         if close {
             self.close_find_bar();
+        }
+    }
+
+    /// R4b divider drag + pane focus. Dividers are the internal edges
+    /// of the top-level split node (6px hit strip); dragging updates
+    /// the root ratio. Clicking a pane area (outside the CEF child,
+    /// which owns its own clicks) is not possible here - CEF panes
+    /// receive their own mouse events, so focus follows the last
+    /// engine-reported active tab via sync; the divider is egui-side
+    /// chrome between panes and remains draggable.
+    fn split_interactions(&mut self, ui: &mut Ui, content_rect: egui::Rect) {
+        let Some(tree) = self.session.split.clone() else {
+            return;
+        };
+        let crate::core::SplitTree::Node {
+            vertical,
+            ratio: _,
+            children,
+        } = &tree
+        else {
+            return;
+        };
+        if children.len() != 2 {
+            return; // ponytail: only the root 2-pane divider is draggable
+        }
+        let ratio = match &tree {
+            crate::core::SplitTree::Node { ratio, .. } => *ratio,
+            _ => 0.5,
+        };
+        let (divider_min, _divider_max, horizontal) = if *vertical {
+            let y = content_rect.top() + content_rect.height() * ratio.clamp(0.05, 0.95);
+            (y - 3.0, y + 3.0, false)
+        } else {
+            let x = content_rect.left() + content_rect.width() * ratio.clamp(0.05, 0.95);
+            (x - 3.0, x + 3.0, true)
+        };
+        let strip = if horizontal {
+            egui::Rect::from_min_size(
+                egui::pos2(divider_min, content_rect.top()),
+                egui::vec2(6.0, content_rect.height()),
+            )
+        } else {
+            egui::Rect::from_min_size(
+                egui::pos2(content_rect.left(), divider_min),
+                egui::vec2(content_rect.width(), 6.0),
+            )
+        };
+        let response = ui.interact(
+            strip,
+            ui.scope_id().with("split_divider"),
+            egui::Sense::click_and_drag(),
+        );
+        if response.dragged() {
+            if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                let new_ratio = if horizontal {
+                    ((pos.x - content_rect.left()) / content_rect.width().max(1.0))
+                        .clamp(0.05, 0.95)
+                } else {
+                    ((pos.y - content_rect.top()) / content_rect.height().max(1.0))
+                        .clamp(0.05, 0.95)
+                };
+                if let Some(crate::core::SplitTree::Node { ratio: r, .. }) = &mut self.session.split
+                {
+                    *r = new_ratio;
+                }
+            }
         }
     }
 

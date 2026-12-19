@@ -29,6 +29,55 @@ pub(super) fn omnibox_id() -> egui::Id {
     egui::Id::unique("tessera_omnibox")
 }
 
+/// Layout helper (R4b): split `rect` by the tree into per-leaf rects.
+/// A 2-child node divides by `ratio` (first child gets `ratio`); nodes
+/// with more children (only from hand-made blobs — `add_right` builds
+/// binary nodes) divide equally.
+fn split_rects(tree: &crate::core::SplitTree, rect: egui::Rect) -> Vec<(u64, egui::Rect)> {
+    match tree {
+        crate::core::SplitTree::Leaf(id) => vec![(*id, rect)],
+        crate::core::SplitTree::Node {
+            vertical,
+            ratio,
+            children,
+        } => {
+            let mut out = Vec::new();
+            let span = if *vertical {
+                rect.height()
+            } else {
+                rect.width()
+            };
+            let mut cursor = if *vertical { rect.top() } else { rect.left() };
+            for (index, child) in children.iter().enumerate() {
+                let fraction = if children.len() == 2 {
+                    if index == 0 {
+                        (*ratio).clamp(0.05, 0.95)
+                    } else {
+                        1.0 - (*ratio).clamp(0.05, 0.95)
+                    }
+                } else {
+                    1.0 / children.len().max(1) as f32
+                };
+                let size = span * fraction;
+                let sub = if *vertical {
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), cursor),
+                        egui::vec2(rect.width(), size),
+                    )
+                } else {
+                    egui::Rect::from_min_size(
+                        egui::pos2(cursor, rect.top()),
+                        egui::vec2(size, rect.height()),
+                    )
+                };
+                out.extend(split_rects(child, sub));
+                cursor += size;
+            }
+            out
+        }
+    }
+}
+
 /// Current Unix time in milliseconds for profile-store timestamps.
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -193,6 +242,11 @@ pub struct TesseraApp {
     pub(super) palette: Palette,
     pub(super) metrics: Metrics,
     pub(super) sidebar_visible: bool,
+    /// Last content rect + scale from `content_ui` (R4b): the
+    /// rect-less `reconcile_engine()` calls later in the frame reuse
+    /// it, so they never empty the pane list and hide secondaries.
+    pub(super) last_content_rect: Option<egui::Rect>,
+    pub(super) last_pixels_per_point: f32,
     pub(super) settings_section: SettingsSection,
     pub(super) omnibox: String,
     pub(super) omnibox_synced_tab: Option<u64>,
@@ -257,18 +311,55 @@ impl TesseraApp {
                 }
                 match ProfileStore::open(&path) {
                     Ok(mut store) => {
+                        // R4c crash marker: the previous run sets
+                        // clean_exit=1 only from Runtime::drop. A stored
+                        // "0" therefore means the last run died without
+                        // a clean exit (absent = first run / pre-R4c DB,
+                        // treated as unknown, not a crash).
+                        let crashed =
+                            store.get_meta("clean_exit").ok().flatten().as_deref() == Some("0");
+                        if let Err(err) = store.set_meta("clean_exit", "0") {
+                            eprintln!("tessera: could not set crash marker: {err}");
+                        }
+                        if crashed && storage_notice.is_none() {
+                            storage_notice = Some(
+                                "The previous run did not exit cleanly. Your session was restored where possible."
+                                    .to_owned(),
+                            );
+                        }
+                        // Restore chain (R4c): primary blob, then the
+                        // rolling backups newest-first, then starter.
+                        // A blob that fails to restore is preserved in
+                        // the rotation before any later save overwrites
+                        // the primary slot.
+                        let mut restored = None;
                         if let Ok(Some(blob)) = store.load_session() {
                             match restore_session(&blob) {
-                                Some(restored) => session = restored,
+                                Some(restored_session) => restored = Some(restored_session),
                                 None => {
-                                    // Preserve the only copy before the
-                                    // next save overwrites it, and say so.
                                     eprintln!(
-                                        "tessera: saved session could not be restored; backed up to session_backup"
+                                        "tessera: saved session could not be restored; backed up to session_backups"
                                     );
-                                    let _ = store.save_session_backup(&blob, now_ms());
+                                    let _ = store.save_session_backup_rotated(&blob, now_ms());
                                 }
                             }
+                        }
+                        if restored.is_none() {
+                            for backup in store.load_session_backups().unwrap_or_default() {
+                                if let Some(restored_session) = restore_session(&backup) {
+                                    if storage_notice.is_none() {
+                                        storage_notice = Some(
+                                            "Your saved session was damaged; recovered the most recent backup."
+                                                .to_owned(),
+                                        );
+                                    }
+                                    restored = Some(restored_session);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(restored_session) = restored {
+                            session = restored_session;
                         }
                         profile = Some(store);
                     }
@@ -306,6 +397,8 @@ impl TesseraApp {
             palette,
             metrics,
             sidebar_visible: true,
+            last_content_rect: None,
+            last_pixels_per_point: 1.0,
             settings_section: SettingsSection::Appearance,
             omnibox: String::new(),
             omnibox_synced_tab: None,
@@ -358,7 +451,35 @@ impl TesseraApp {
     }
 
     /// Reconcile CEF browser views with the shell's tabs and active tab.
+    /// `content_rect` (egui points) is where the web content lives this
+    /// frame; split panes subdivide it in physical pixels for CEF.
     fn reconcile_engine(&mut self) {
+        self.reconcile_engine_rect(self.last_content_rect, self.last_pixels_per_point);
+    }
+
+    fn reconcile_engine_rect(&mut self, content_rect: Option<egui::Rect>, pixels_per_point: f32) {
+        // R4b invariant: while splitting, the session's active tab IS
+        // the focused pane. An explicit selection of another leaf
+        // (tab strip / cycle) moves focus; otherwise focus is
+        // authoritative and selection is pulled back to it, so the
+        // single-active sync/paint paths always target the pane the
+        // user sees as focused.
+        if let Some(tree) = self.session.split.clone() {
+            if let Some(active_id) = self.session.active_tab().map(|tab| tab.id) {
+                if tree.contains(active_id) {
+                    self.session.split_focus = Some(active_id);
+                }
+            }
+            let focused = self
+                .session
+                .split_focus
+                .filter(|id| tree.contains(*id))
+                .or_else(|| tree.leaves().first().copied());
+            self.session.split_focus = focused;
+            if let Some(focused_id) = focused {
+                self.select_tab_by_id(focused_id);
+            }
+        }
         let valid_tabs: Vec<u64> = self
             .session
             .spaces
@@ -369,7 +490,60 @@ impl TesseraApp {
             .session
             .active_tab()
             .map(|tab| (tab.id, tab.url.as_str()));
-        self.engine.reconcile(&valid_tabs, active);
+        // R4b: every split leaf is a pane spec (focused included, so
+        // the engine records its sub-rect and paints it sized right).
+        // Bounds are physical pixels: egui rects are points.
+        let mut panes: Vec<crate::engine::cef::PaneSpec> = Vec::new();
+        if let (Some(rect), Some(tree)) = (content_rect, self.session.split.as_ref()) {
+            let focused = self.split_focused_tab();
+            let ppp = pixels_per_point.max(0.01);
+            for (tab_id, sub) in split_rects(tree, rect) {
+                let is_focused = Some(tab_id) == focused;
+                let bounds = (
+                    (sub.left() * ppp).round() as i32,
+                    (sub.top() * ppp).round() as i32,
+                    (sub.width() * ppp).round() as i32,
+                    (sub.height() * ppp).round() as i32,
+                );
+                panes.push((tab_id, bounds, is_focused));
+            }
+            // Seed expected URLs for secondary panes so their creation
+            // navigates correctly (the engine creates from expected_url).
+            for (tab_id, _, is_focused) in &panes {
+                if !is_focused {
+                    if let Some(tab) = self.session.tab_by_id(*tab_id) {
+                        self.engine.seed_expected_url(*tab_id, &tab.url);
+                    }
+                }
+            }
+        }
+        self.engine.reconcile(&valid_tabs, active, &panes);
+    }
+
+    /// Make `tab_id` the active tab of its Space (split-focus
+    /// enforcement; the tab strip's `select_tab` covers mouse picks).
+    fn select_tab_by_id(&mut self, tab_id: u64) {
+        for (space_index, space) in self.session.spaces.iter().enumerate() {
+            if let Some(tab_index) = space.tabs.iter().position(|tab| tab.id == tab_id) {
+                self.session.active_space = space_index;
+                self.session.spaces[space_index].active_tab = tab_index;
+                return;
+            }
+        }
+    }
+
+    /// The tab that owns keyboard focus/omnibox: the split focus when
+    /// splitting, else the active tab.
+    fn split_focused_tab(&self) -> Option<u64> {
+        if let Some(tree) = &self.session.split {
+            if let Some(focus) = self.session.split_focus {
+                if tree.contains(focus) {
+                    return Some(focus);
+                }
+            }
+            return tree.leaves().first().copied();
+        }
+        self.session.active_tab().map(|tab| tab.id)
     }
 
     /// Apply the active webview's committed URL and title to the shell tab.
@@ -411,6 +585,33 @@ impl TesseraApp {
             let blob = serialize_session(&self.session);
             if let Err(err) = store.save_session(&blob, now_ms()) {
                 eprintln!("tessera: session save failed: {err}");
+            }
+        }
+    }
+
+    /// Exit-time save (R4c): rotate the *previous* good primary blob
+    /// into the rolling backups first (deduped storage-side), then
+    /// save the current session. Exit-only rotation means the backups
+    /// hold penultimate-exit states, so a blob corrupted by a bad
+    /// shutdown still has a recoverable predecessor.
+    pub(crate) fn save_profile_session_for_exit(&mut self) {
+        if let Some(store) = &mut self.profile {
+            if let Ok(Some(previous)) = store.load_session() {
+                if let Err(err) = store.save_session_backup_rotated(&previous, now_ms()) {
+                    eprintln!("tessera: session backup rotation failed: {err}");
+                }
+            }
+        }
+        self.save_profile_session();
+    }
+
+    /// Mark this run's exit clean (R4c). Called from `Runtime::drop`
+    /// after the exit save — never mid-run, or a later crash would be
+    /// masked. No-op without a profile store.
+    pub(crate) fn mark_clean_exit(&mut self) {
+        if let Some(store) = &mut self.profile {
+            if let Err(err) = store.set_meta("clean_exit", "1") {
+                eprintln!("tessera: could not clear crash marker: {err}");
             }
         }
     }
@@ -723,6 +924,64 @@ impl TesseraApp {
     /// Queue a permission prompt from the engine, or answer it silently
     /// from this session's in-memory decisions when one already exists
     /// for the exact (origin, mask) pair.
+    /// Toggle split view for a tab (R4b). Opening creates a new tab to
+    /// the right of `tab_id` at `url` (the page URL) when split is off;
+    /// closing removes the pane. When the split had one leaf it is
+    /// dropped entirely.
+    fn toggle_split_for_tab(&mut self, tab_id: u64, url: &str) {
+        let in_split = self
+            .session
+            .split
+            .as_ref()
+            .is_some_and(|tree| tree.contains(tab_id));
+        if in_split {
+            if let Some(tree) = &mut self.session.split {
+                tree.remove(tab_id);
+            }
+            if matches!(self.session.split, Some(crate::core::SplitTree::Leaf(_))) {
+                self.session.split = None;
+                self.session.split_focus = None;
+            } else if self.session.split_focus == Some(tab_id) {
+                self.session.split_focus = self
+                    .session
+                    .split
+                    .as_ref()
+                    .and_then(|tree| tree.leaves().first().copied());
+            }
+            if let Some(focused) = self.session.split_focus {
+                self.select_tab_by_id(focused);
+            }
+            self.refresh_omnibox_from_tab();
+            self.save_profile_session();
+            return;
+        }
+        let new_id = self.session.new_tab_with_url(
+            if url.is_empty() {
+                "about:blank".to_owned()
+            } else {
+                url.to_owned()
+            },
+            self.tab_is_private(tab_id),
+        );
+        if self.tab_is_private(tab_id) {
+            self.engine.set_tab_private(new_id);
+        }
+        let mut tree = self
+            .session
+            .split
+            .take()
+            .unwrap_or(crate::core::SplitTree::Leaf(tab_id));
+        if tree.add_right(tab_id, new_id) {
+            self.session.split = Some(tree);
+            self.session.split_focus = Some(new_id);
+        } else {
+            // Cap reached or duplicate: the new tab stays as a normal tab.
+            self.session.split = Some(tree);
+        }
+        self.refresh_omnibox_from_tab();
+        self.save_profile_session();
+    }
+
     fn tab_is_pinned(&self, tab_id: u64) -> bool {
         self.session
             .spaces
@@ -1313,6 +1572,7 @@ impl TesseraApp {
             CopyImage,
             ViewSource,
             TogglePin,
+            ToggleSplit,
             Command(i32),
         }
         let mut action = MenuAction::None;
@@ -1324,7 +1584,7 @@ impl TesseraApp {
         // Exact height for viewport clamping: rows (28px), separators
         // (9px), global item spacing (8px, theme.rs), frame margins (8px).
         let has_page = !req.page_url.is_empty();
-        let mut row_count = 4_usize; // Back, Forward, Reload, Pin toggle
+        let mut row_count = 5_usize; // Back, Forward, Reload, Pin, Split
         let mut sep_count = 0_usize;
         if has_link {
             row_count += 2;
@@ -1405,6 +1665,21 @@ impl TesseraApp {
                         if action == MenuAction::None && context_menu_row(ui, &palette, label, true)
                         {
                             action = MenuAction::TogglePin;
+                        }
+                        let splitting = self
+                            .session
+                            .split
+                            .as_ref()
+                            .is_some_and(|tree| tree.contains(req.tab_id));
+                        let split_label = if splitting {
+                            "Close split pane"
+                        } else {
+                            "Open in split view"
+                        };
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, split_label, true)
+                        {
+                            action = MenuAction::ToggleSplit;
                         }
                     }
                     if has_link {
@@ -1539,6 +1814,10 @@ impl TesseraApp {
                 self.navigate_input(ctx, &target);
                 self.answer_context_menu_by_id(req.request_id, Some(0));
             }
+            MenuAction::ToggleSplit => {
+                self.toggle_split_for_tab(req.tab_id, &req.page_url);
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
             MenuAction::TogglePin => {
                 if let Some(pinned) = self.session.toggle_pinned(req.tab_id) {
                     self.show_toast(
@@ -1658,6 +1937,13 @@ impl TesseraApp {
     }
 
     pub(super) fn select_space(&mut self, index: usize) {
+        // Split view belongs to the Space it was opened in; switching
+        // Space leaves it (the panes remain ordinary tabs there).
+        if index != self.session.active_space && self.session.split.is_some() {
+            self.session.split = None;
+            self.session.split_focus = None;
+            self.save_profile_session();
+        }
         self.session.switch_space(index);
         self.refresh_omnibox_from_tab();
     }
@@ -1667,6 +1953,17 @@ impl TesseraApp {
         if let Some(tab) = self.session.active_tab() {
             let id = tab.id;
             self.session.touch_tab(id, now_ms());
+            // R4b: selecting a split leaf moves split focus with it.
+            if self
+                .session
+                .split
+                .as_ref()
+                .is_some_and(|tree| tree.contains(id))
+                && self.session.split_focus != Some(id)
+            {
+                self.session.split_focus = Some(id);
+                self.save_profile_session();
+            }
         }
         self.refresh_omnibox_from_tab();
     }

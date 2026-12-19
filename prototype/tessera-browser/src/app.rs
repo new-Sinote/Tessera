@@ -362,8 +362,11 @@ impl Drop for Runtime {
         // Mark shutdown first so those expected wake failures are not logged
         // as errors.
         self.shutting_down.store(true, Ordering::Release);
-        // Persist the session before any teardown (main thread).
-        self.app.save_profile_session();
+        // Persist the session before any teardown (main thread):
+        // rotate the previous blob into the rolling backups, save the
+        // current one, then clear the crash marker (R4c).
+        self.app.save_profile_session_for_exit();
+        self.app.mark_clean_exit();
         let _ = self.gl.make_current();
         // Destroy egui's GL painter before engine shutdown destroys the
         // top-level window (and with it the GL surface's HWND).
