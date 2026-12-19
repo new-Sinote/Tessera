@@ -76,6 +76,8 @@ All access dates are **2026-12-17** unless stated otherwise. Release dates, star
 | [FERRITE_RUSTCHROME_RESEARCH.md](research/FERRITE_RUSTCHROME_RESEARCH.md) | Ferrite / RustChrome | Lightweight implementations: Ferrite (from-scratch Rust engine, GPUI, no licence); RustChrome (MIT shell on WebKitGTK/WebView2, privacy-by-default, claim-by-claim verification docs). |
 | [QUTEBROWSER_RESEARCH.md](research/QUTEBROWSER_RESEARCH.md) | qutebrowser | Included to study its very low RAM usage/memory behaviour as a QtWebEngine browser; not a UI or keyboard inspiration. |
 
+| [COMPETITIVE_LESSONS.md](research/COMPETITIVE_LESSONS.md) | Synthesis of all peer studies | What to learn from each project and apply in Tessera, mapped to roadmap stages (R4-R7), plus what we deliberately do not adopt. Start here when planning a stage. |
+
 ### Technical research
 
 | File | Subject | Headline finding |
