@@ -29,7 +29,7 @@ item names the evidence file:line from the audit.
 | 13 | **Find, zoom, print, drag and `OnOpenURLFromTab`/`OnBeforeBrowse`** | `CEF_INTEGRATION.md` section 1 | Ctrl+F missing, ctrl/middle-click cannot open background tabs, no scheme allowlist | M |
 | 14 | **Network ad/tracker blocking** | `SUBSYSTEM_INTEGRATION.md` section 1 | Toggle exists, enforcement does not; `OnBeforeResourceLoad` is the hook | M |
 | 15 | **Downloads UI and manager** | `REPOSITORY_AUDIT.md` 4; `cef.rs:735-840` | Progress, cancel, library, open-folder; pairs with #3 | M |
-| 16 | **Tab freeze/discard** | `OPEN_SOURCE_SOURCE_REVIEW.md` section 3; `OPEN_SOURCE_LIBRARIES.md` (Chrome semantics) | Background tabs keep running; there is no CEF discard API, so snapshot/restore is the design | L |
+| 16 | **Tab freeze/discard** | `OPEN_SOURCE_SOURCE_REVIEW.md` section 3; `OPEN_SOURCE_LIBRARIES.md` (Chrome semantics) | Background tabs keep running; there is no CEF discard API, so snapshot/restore is the design. **Deferred until the app is feature-complete (owner direction 2026-12-19): build freeze/discard as a feature, but no RAM/CPU benchmarking or performance claims until the full feature set exists — measuring an unfinished app proves nothing.** | L |
 | 17 | **Session restore, split view, workspaces** | `OPEN_SOURCE_SOURCE_REVIEW.md` section 2 (Magnetite's split tree + JSON compat) | In-memory sessions are lost on exit; the persistence model is documented upstream | L |
 
 ## P2 - depth and leverage

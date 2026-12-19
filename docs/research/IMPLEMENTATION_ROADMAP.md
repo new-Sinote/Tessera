@@ -71,11 +71,16 @@ section 7.
 **Scope:** #16 freeze/discard, #17 session restore/split/workspaces.
 
 **Exit criteria:**
-- Measured baseline first: RAM and CPU with 1 vs 10 background tabs.
 - Freeze snapshots and restores scroll/URL/title with a guard policy; the
   user sees no blank flash.
 - Session restore reopens tabs after a crash with a compat shim for schema
   changes.
+- *Performance validation deferred (owner direction 2026-12-19): no
+  RAM/CPU benchmarking and no performance claims until the app is
+  feature-complete (after R6). The 1-vs-10-tab baseline measurement
+  moves to just before R7; freeze/discard still ships as a feature in
+  this stage, verified functionally (state preserved, guards hold)
+  rather than by benchmark.*
 
 **Evidence:** `OPEN_SOURCE_SOURCE_REVIEW.md` sections 2-3,
 `OPEN_SOURCE_LIBRARIES.md`, Chrome `Tab.discarded`/`Tab.frozen` docs.
@@ -128,6 +133,7 @@ HTTPS-first, per-site data controls.
 - R1 before R4: session restore needs a database.
 - R2 sandbox before any real-world use: `CONTEXT.md` warns against real
   passwords while the sandbox is off.
-- No performance claims until R4 measurements exist.
+- No performance claims until the app is feature-complete (post-R6);
+  benchmarking an unfinished app measures throwaway architecture.
 - Extension work (#23) stays in evaluation until CEF's extension surface is
   verified; do not schedule it.
