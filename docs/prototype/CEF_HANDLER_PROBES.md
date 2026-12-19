@@ -929,6 +929,25 @@ page focused they go to the page (MISTAKES 47).
   DLL; launch via `target\bundled[-release]\tessera_browser.exe`
   (harness scripts updated accordingly).
 
+## R4a steps 1-3: schema v2 + archive-on-close (2026-12-19)
+
+- **Schema v2**: `archive(id, url, title, space_name, closed_at_ms)`
+  (no index - prune/list order by id) and `meta(key, value)`. v1→v2
+  migration runs in one transaction; the fresh-create DDL is the
+  v1 set plus the same additions. Archive rows are bounded to the
+  newest 2000 (insert + prune in one transaction).
+- **Archive-on-close**: user close (`close_tab_at`) and page-initiated
+  close (`handle_page_closed_tab`) snapshot the tab before removal
+  and archive non-private web tabs. Private tabs are never archived;
+  internal pages/blank are skipped in storage.
+- **History page** gains a "Recently closed" section (newest 50) with
+  Restore buttons that navigate the active tab to the URL.
+
+**Live-verified (debug bundle against a backup of the real v1
+profile):** migration to schema 2 preserved all 28 visits; a normal
+tab close archived `https://example.com/` (Studio); a private tab
+close added no archive row and no visit row. 83 unit tests pass.
+
 ## R3: adblock enforcement + downloads UI completion (2026-12-19)
 
 **Adblock (`adblock` 0.13.9, network blocking only):** bundled

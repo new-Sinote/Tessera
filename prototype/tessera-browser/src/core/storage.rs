@@ -5,9 +5,9 @@
 //! callbacks never touch this store directly — the shell records on
 //! their behalf from its frame loop.
 //!
-//! Schema versioning uses `PRAGMA user_version`; v1 is created in one
-//! transaction. A database from a newer version is refused rather than
-//! silently downgraded.
+//! Schema versioning uses `PRAGMA user_version`; migrations are
+//! append-only steps in one transaction per step. A database from a
+//! newer version is refused rather than silently downgraded.
 
 use std::fmt;
 use std::path::Path;
@@ -15,7 +15,11 @@ use std::path::Path;
 use rusqlite::{params, Connection};
 
 /// Current schema version written by this build.
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
+
+/// Maximum archived-tab rows kept (`archive` prunes oldest beyond this;
+/// Magnetite's model, adopted).
+pub const ARCHIVE_LIMIT: i64 = 2000;
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -62,6 +66,14 @@ pub struct Bookmark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedTab {
+    pub url: String,
+    pub title: String,
+    pub space_name: String,
+    pub closed_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRecord {
     pub url: String,
     pub path: String,
@@ -104,6 +116,28 @@ impl ProfileStore {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             SCHEMA_VERSION => Ok(()),
+            1 => {
+                // v1 -> v2: archive + meta tables (R4).
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(
+                    "
+                    CREATE TABLE archive (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        url TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        space_name TEXT NOT NULL DEFAULT '',
+                        closed_at_ms INTEGER NOT NULL
+                    );
+                    CREATE TABLE meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                    ",
+                )?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+                Ok(())
+            }
             0 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(
@@ -147,6 +181,17 @@ impl ProfileStore {
                         id INTEGER PRIMARY KEY CHECK (id = 1),
                         blob TEXT NOT NULL,
                         updated_at_ms INTEGER NOT NULL
+                    );
+                    CREATE TABLE archive (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        url TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        space_name TEXT NOT NULL DEFAULT '',
+                        closed_at_ms INTEGER NOT NULL
+                    );
+                    CREATE TABLE meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
                     );
                     ",
                 )?;
@@ -375,6 +420,65 @@ impl ProfileStore {
         Ok(new_granted)
     }
 
+    /// Archive a closed tab (bounded to `ARCHIVE_LIMIT` newest rows).
+    /// Internal pages and blank URLs are not archived.
+    pub fn archive_tab(&mut self, entry: &ArchivedTab) -> Result<()> {
+        if entry.url.is_empty() || entry.url.starts_with("tessera://") || entry.url == "about:blank"
+        {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO archive (url, title, space_name, closed_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![entry.url, entry.title, entry.space_name, entry.closed_at_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM archive WHERE id NOT IN (
+                 SELECT id FROM archive ORDER BY id DESC LIMIT ?1
+             )",
+            params![ARCHIVE_LIMIT],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Most recently archived tabs, newest first.
+    pub fn list_archive(&self, limit: i64) -> Result<Vec<ArchivedTab>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, space_name, closed_at_ms FROM archive ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok(ArchivedTab {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                space_name: row.get(2)?,
+                closed_at_ms: row.get(3)?,
+            })
+        })?;
+        collect(rows)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(value)
+    }
+
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn save_session(&mut self, blob: &str, updated_at_ms: i64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO session (id, blob, updated_at_ms) VALUES (1, ?1, ?2)
@@ -471,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_store_migrates_to_v1_and_reopen_is_idempotent() -> Result<()> {
+    fn fresh_store_migrates_to_current_and_reopen_is_idempotent() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("tessera-storage-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp test dir");
@@ -490,6 +594,78 @@ mod tests {
             assert_eq!(recent[0].url, "https://example.com/");
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2_preserving_rows() -> Result<()> {
+        // Build a schema-v1 database by hand (only visits + version),
+        // then open through ProfileStore: it must migrate to v2 and
+        // keep the visit plus the new archive/meta tables usable.
+        let dir = std::env::temp_dir().join(format!("tessera-storage-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile-v1.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE visits (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+                    visited_at_ms INTEGER NOT NULL);
+                 INSERT INTO visits (url, title, visited_at_ms)
+                   VALUES ('https://example.org/', 'Org', 7);",
+            )?;
+            conn.pragma_update(None, "user_version", 1)?;
+        }
+        let mut store = ProfileStore::open(&path)?;
+        assert_eq!(store.schema_version()?, 2);
+        let recent = store.recent_visits(10)?;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].url, "https://example.org/");
+        store.archive_tab(&ArchivedTab {
+            url: "https://example.com/closed".to_owned(),
+            title: "Closed".to_owned(),
+            space_name: "Studio".to_owned(),
+            closed_at_ms: 9,
+        })?;
+        let archived = store.list_archive(10)?;
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].url, "https://example.com/closed");
+        store.set_meta("clean_exit", "0")?;
+        assert_eq!(store.get_meta("clean_exit")?, Some("0".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_is_bounded_and_skips_internal() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        for (url, ts) in [("tessera://newtab", 1), ("", 2), ("about:blank", 3)] {
+            store.archive_tab(&ArchivedTab {
+                url: url.to_owned(),
+                title: "internal".to_owned(),
+                space_name: "Studio".to_owned(),
+                closed_at_ms: ts,
+            })?;
+        }
+        assert!(store.list_archive(10)?.is_empty());
+        // Eviction at the bound: exactly ARCHIVE_LIMIT rows kept,
+        // oldest inserted evicted first.
+        for i in 0..=ARCHIVE_LIMIT {
+            store.archive_tab(&ArchivedTab {
+                url: format!("https://example.com/{i}"),
+                title: String::new(),
+                space_name: "Studio".to_owned(),
+                closed_at_ms: i,
+            })?;
+        }
+        let all = store.list_archive(ARCHIVE_LIMIT + 5)?;
+        assert_eq!(all.len() as i64, ARCHIVE_LIMIT);
+        assert_eq!(
+            all.first().unwrap().url,
+            format!("https://example.com/{ARCHIVE_LIMIT}")
+        );
+        assert_eq!(all.last().unwrap().url, "https://example.com/1");
         Ok(())
     }
 

@@ -582,6 +582,9 @@ impl TesseraApp {
     /// Close a tab whose page closed itself (`window.close()` on a popup).
     /// Called on the winit thread from the engine's page-closed wake event.
     pub(crate) fn handle_page_closed_tab(&mut self, ctx: &Context, tab_id: u64) {
+        if let Some(tab) = self.session.tab_by_id(tab_id) {
+            self.archive_closing_tab(&tab);
+        }
         if self.session.close_tab_by_id(tab_id).is_some() {
             self.refresh_omnibox_from_tab();
         }
@@ -1448,7 +1451,37 @@ impl TesseraApp {
         self.close_tab_at(ctx, index);
     }
 
+    /// Archive a tab being closed (R4a): web tabs only, never private
+    /// tabs. Must be called before the tab leaves the session.
+    fn archive_closing_tab(&mut self, tab: &crate::core::Tab) {
+        if tab.private {
+            return;
+        }
+        let Some(store) = &mut self.profile else {
+            return;
+        };
+        let space_name = self
+            .session
+            .spaces
+            .iter()
+            .find(|space| space.tabs.iter().any(|t| t.id == tab.id))
+            .map(|space| space.name.clone())
+            .unwrap_or_default();
+        let entry = crate::core::storage::ArchivedTab {
+            url: tab.url.clone(),
+            title: tab.title.clone(),
+            space_name,
+            closed_at_ms: now_ms(),
+        };
+        if let Err(err) = store.archive_tab(&entry) {
+            eprintln!("tessera: archive failed: {err}");
+        }
+    }
+
     pub(super) fn close_tab_at(&mut self, ctx: &Context, index: usize) {
+        if let Some(tab) = self.session.tab_at(index) {
+            self.archive_closing_tab(&tab);
+        }
         if let Some(title) = self.session.close_tab(index) {
             self.refresh_omnibox_from_tab();
             self.show_toast(ctx, format!("Closed \"{title}\""), ToastKind::Info);

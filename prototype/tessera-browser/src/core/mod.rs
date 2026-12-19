@@ -680,6 +680,22 @@ impl Session {
         }
     }
 
+    /// Snapshot of the tab at `index` in the active Space (for the
+    /// archive-on-close path). None when out of range.
+    pub fn tab_at(&self, index: usize) -> Option<Tab> {
+        self.active_space().tabs.get(index).cloned()
+    }
+
+    /// Snapshot of a tab by id in any Space (archive-on-close for
+    /// page-initiated closes). None when absent.
+    pub fn tab_by_id(&self, id: u64) -> Option<Tab> {
+        self.spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .find(|tab| tab.id == id)
+            .cloned()
+    }
+
     /// Closes a tab. Closing the only tab replaces it with a fresh New Tab so
     /// the shell never shows an empty window. Returns the closed tab's title.
     pub fn close_tab(&mut self, index: usize) -> Option<String> {

@@ -1575,7 +1575,12 @@ impl TesseraApp {
             );
             return;
         }
-        if visits.is_empty() && self.history_query.trim().is_empty() {
+        let archived = self
+            .profile
+            .as_ref()
+            .and_then(|store| store.list_archive(50).ok())
+            .unwrap_or_default();
+        if visits.is_empty() && archived.is_empty() && self.history_query.trim().is_empty() {
             self.placeholder_page(
                 ui,
                 "History",
@@ -1638,6 +1643,41 @@ impl TesseraApp {
                                         .color(p.text_secondary),
                                 );
                                 ui.add_space(10.0);
+                            }
+                            if !archived.is_empty() {
+                                ui.add_space(12.0);
+                                paragraph(
+                                    ui,
+                                    "Recently closed",
+                                    theme::medium(13.0),
+                                    p.text_primary,
+                                    col_w,
+                                );
+                                ui.add_space(8.0);
+                                for entry in &archived {
+                                    let label = if entry.title.is_empty() {
+                                        entry.url.clone()
+                                    } else {
+                                        entry.title.clone()
+                                    };
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(egui::Button::new(
+                                                egui::RichText::new(format!("Restore: {label}"))
+                                                    .font(theme::font(13.0)),
+                                            ))
+                                            .clicked()
+                                        {
+                                            clicked = Some(entry.url.clone());
+                                        }
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(&entry.url)
+                                            .font(theme::font(12.0))
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.add_space(8.0);
+                                }
                             }
                         },
                     );
