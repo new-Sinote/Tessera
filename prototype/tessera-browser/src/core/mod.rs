@@ -360,7 +360,49 @@ pub struct Tab {
     /// Private tab (R1 #10): browser runs in an ephemeral CEF request
     /// context; excluded from history/bookmarks/session persistence.
     pub private: bool,
+    /// Pinned tab: never auto-archived or discarded (R4a).
+    pub pinned: bool,
+    /// Page is producing sound (engine-reported): never discarded.
+    pub audible: bool,
+    /// Browser was closed by the discard policy (R4a): URL/title/
+    /// history/zoom only, recreated on activation. Not persisted.
+    pub discarded: bool,
+    /// Unix-ms of last activation/navigation in this run (0 = unknown).
+    /// Session-only (not serialized).
+    pub last_active_ms: i64,
     engine_name: &'static str,
+}
+
+/// R4a lifecycle inputs for one tab (pure data for the predicates).
+#[derive(Debug, Clone, Copy)]
+pub struct TabLifecycle {
+    pub is_active: bool,
+    pub private: bool,
+    pub pinned: bool,
+    pub audible: bool,
+    pub discarded: bool,
+    pub last_active_ms: i64,
+    pub in_split: bool,
+}
+
+/// Should this tab be auto-archived (removed from the session into the
+/// archive table)? Pure: pinned/active/audible/split tabs and private
+/// tabs never auto-archive.
+pub fn should_auto_archive(tab: TabLifecycle, now_ms: i64, threshold_ms: i64) -> bool {
+    if tab.private || tab.pinned || tab.audible || tab.is_active || tab.in_split {
+        return false;
+    }
+    tab.last_active_ms > 0 && now_ms.saturating_sub(tab.last_active_ms) >= threshold_ms
+}
+
+/// Should this live tab be discarded (browser closed, tab kept)?
+/// Same exemptions as auto-archive, plus a tab that is already
+/// discarded or has an unknown last-active time is left alone.
+pub fn should_discard(tab: TabLifecycle, now_ms: i64, threshold_ms: i64) -> bool {
+    if tab.discarded {
+        return false;
+    }
+    should_auto_archive(tab, now_ms, threshold_ms.max(0))
 }
 
 /// Standard zoom steps (percent), Chrome-style.
@@ -414,6 +456,10 @@ impl Tab {
             history_index: 0,
             zoom_level: 0.0,
             private: false,
+            pinned: false,
+            audible: false,
+            discarded: false,
+            last_active_ms: 0,
             engine_name,
         }
     }
@@ -668,6 +714,59 @@ impl Session {
         }
     }
 
+    /// Mark a tab's last-active time (activation/navigation) and clear
+    /// its discarded flag (it is being shown again). Active tab only is
+    /// the normal caller; any tab works for tests.
+    pub fn touch_tab(&mut self, tab_id: u64, now_ms: i64) {
+        for space in &mut self.spaces {
+            for tab in &mut space.tabs {
+                if tab.id == tab_id {
+                    tab.last_active_ms = now_ms;
+                    tab.discarded = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Toggle a tab's pinned flag (R4a). Returns the new value.
+    pub fn toggle_pinned(&mut self, tab_id: u64) -> Option<bool> {
+        for space in &mut self.spaces {
+            for tab in &mut space.tabs {
+                if tab.id == tab_id {
+                    tab.pinned = !tab.pinned;
+                    return Some(tab.pinned);
+                }
+            }
+        }
+        None
+    }
+
+    /// All tabs with their lifecycle inputs + ids (arg names kept
+    /// explicit so the shell's policy pass stays pure and testable).
+    pub fn lifecycle_snapshot(&self) -> Vec<(u64, TabLifecycle)> {
+        let mut out = Vec::new();
+        for (space_index, space) in self.spaces.iter().enumerate() {
+            for (tab_index, tab) in space.tabs.iter().enumerate() {
+                let is_active = space_index == self.active_space
+                    && tab_index == space.active_tab.min(space.tabs.len().saturating_sub(1));
+                out.push((
+                    tab.id,
+                    TabLifecycle {
+                        is_active,
+                        private: tab.private,
+                        pinned: tab.pinned,
+                        audible: tab.audible,
+                        discarded: tab.discarded,
+                        last_active_ms: tab.last_active_ms,
+                        in_split: false,
+                    },
+                ));
+            }
+        }
+        out
+    }
+
     /// Switches Space and selects a tab index inside it (Space-aware tab
     /// selection used by the session tests and future tab-strip features).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -905,6 +1004,7 @@ pub fn serialize_session(session: &Session) -> String {
                     "history": tab.history,
                     "history_index": tab.history_index,
                     "zoom_level": tab.zoom_level,
+                    "pinned": tab.pinned,
                 })).collect::<Vec<_>>(),
             }))
         })
@@ -981,6 +1081,10 @@ pub fn restore_session(blob: &str) -> Option<Session> {
                 .and_then(|value| value.as_f64())
                 .map(|level| level.clamp(-4.0, 4.0))
                 .unwrap_or(0.0);
+            let pinned = tab_json
+                .get("pinned")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
             tabs.push(Tab {
                 id: allocate_tab_id(),
                 title,
@@ -989,6 +1093,10 @@ pub fn restore_session(blob: &str) -> Option<Session> {
                 history_index,
                 zoom_level,
                 private: false,
+                pinned,
+                audible: false,
+                discarded: false,
+                last_active_ms: 0,
                 engine_name: "CEF",
             });
         }
@@ -1063,6 +1171,74 @@ mod tests {
     use super::*;
 
     const TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
+
+    #[test]
+    fn lifecycle_predicates_respect_exemptions() {
+        let base = TabLifecycle {
+            is_active: false,
+            private: false,
+            pinned: false,
+            audible: false,
+            discarded: false,
+            last_active_ms: 1_000,
+            in_split: false,
+        };
+        let now = 1_000 + 31 * 60_000;
+        assert!(should_auto_archive(base, now, 30 * 60_000));
+        assert!(should_discard(base, now, 30 * 60_000));
+        // Each exemption blocks both.
+        for exempt in [
+            TabLifecycle {
+                is_active: true,
+                ..base
+            },
+            TabLifecycle {
+                private: true,
+                ..base
+            },
+            TabLifecycle {
+                pinned: true,
+                ..base
+            },
+            TabLifecycle {
+                audible: true,
+                ..base
+            },
+            TabLifecycle {
+                in_split: true,
+                ..base
+            },
+        ] {
+            assert!(!should_auto_archive(exempt, now, 30 * 60_000));
+            assert!(!should_discard(exempt, now, 30 * 60_000));
+        }
+        // Unknown last-active never fires; already-discarded never re-fires.
+        assert!(!should_discard(
+            TabLifecycle {
+                last_active_ms: 0,
+                ..base
+            },
+            now,
+            60_000
+        ));
+        assert!(!should_discard(
+            TabLifecycle {
+                discarded: true,
+                ..base
+            },
+            now,
+            60_000
+        ));
+        // Touch clears discarded and stamps activity.
+        let mut session = Session::starter();
+        let id = session.new_tab();
+        session.touch_tab(id, 42);
+        let tab = session.tab_by_id(id).expect("touched tab");
+        assert_eq!(tab.last_active_ms, 42);
+        assert!(!tab.discarded);
+        assert_eq!(session.toggle_pinned(id), Some(true));
+        assert_eq!(session.toggle_pinned(id), Some(false));
+    }
 
     #[test]
     fn private_tabs_are_excluded_from_session_blob() {

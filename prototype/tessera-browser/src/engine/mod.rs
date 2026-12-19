@@ -38,6 +38,8 @@ pub struct ActiveViewState {
     pub find_count: i32,
     /// Zoom level last applied to the live browser (None = not yet).
     pub zoom_applied: Option<f64>,
+    /// Page is producing sound (discard exemption, R4a).
+    pub audible: bool,
 }
 
 /// Compare two URL strings by parsed value, falling back to exact text.
@@ -468,6 +470,14 @@ impl Engine {
 
     pub fn stop_finding_active(&mut self) {
         self.inner.stop_finding_active();
+    }
+
+    pub fn discard_tab(&mut self, tab_id: u64) {
+        self.inner.discard_tab(tab_id);
+    }
+
+    pub fn tab_has_browser(&self, tab_id: u64) -> bool {
+        self.inner.tab_has_browser(tab_id)
     }
 
     pub fn set_zoom_active(&mut self, level: f64) {

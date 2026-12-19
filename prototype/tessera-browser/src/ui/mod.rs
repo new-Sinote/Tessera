@@ -390,6 +390,10 @@ impl TesseraApp {
         self.find_active_ordinal = state.find_active_ordinal;
         self.find_total = state.find_count;
         self.active_zoom_applied = state.zoom_applied;
+        // Keep the session tab's audible flag in step (discard exemption).
+        if let Some(active) = self.session.active_tab_mut() {
+            active.audible = state.audible;
+        }
         let changed =
             self.session
                 .sync_active_tab_from_engine(url, state.title.as_deref(), state.pending);
@@ -534,6 +538,84 @@ impl TesseraApp {
         self.show_toast(ctx, "Settings restored to defaults", ToastKind::Info);
     }
 
+    /// R4a lifecycle pass (main thread, frame-adjacent): touch the
+    /// active tab, then apply discard/auto-archive decisions from the
+    /// pure core predicates. Runs at most once per second.
+    fn run_lifecycle_policy(&mut self) {
+        let now = now_ms();
+        if let Some(active) = self.session.active_tab() {
+            let active_id = active.id;
+            if active.last_active_ms == 0 || now - active.last_active_ms >= 1000 {
+                self.session.touch_tab(active_id, now);
+            }
+        }
+        let mode = self.settings.performance.memory_saver;
+        let (discard_ms, archive_ms): (i64, i64) = match mode {
+            crate::core::settings::MemorySaverMode::Relaxed => (120 * 60_000, 24 * 3_600_000),
+            crate::core::settings::MemorySaverMode::Balanced => (30 * 60_000, 12 * 3_600_000),
+            crate::core::settings::MemorySaverMode::Aggressive => (5 * 60_000, 3_600_000),
+        };
+        self.apply_lifecycle(now, discard_ms, archive_ms);
+    }
+
+    fn apply_lifecycle(&mut self, now: i64, discard_ms: i64, archive_ms: i64) {
+        let snapshot = self.session.lifecycle_snapshot();
+        let mut changed = false;
+        for (tab_id, lifecycle) in snapshot {
+            if crate::core::should_auto_archive(lifecycle, now, archive_ms) && !lifecycle.private {
+                if let Some(tab) = self.session.tab_by_id(tab_id) {
+                    self.archive_closing_tab(&tab);
+                }
+                // Close without removing: session close keeps the shell
+                // tidy (space keeps >=1 tab via core replacement).
+                let space = self
+                    .session
+                    .spaces
+                    .iter()
+                    .position(|s| s.tabs.iter().any(|t| t.id == tab_id));
+                if let Some(space_index) = space {
+                    let index = self.session.spaces[space_index]
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == tab_id)
+                        .unwrap_or(usize::MAX);
+                    if index == self.session.active_space().active_tab
+                        && space_index == self.session.active_space
+                    {
+                        // Never auto-archive/close the active tab.
+                        continue;
+                    }
+                    if index != usize::MAX {
+                        let saved_space = self.session.active_space;
+                        self.session.switch_space(space_index);
+                        let _ = self.session.close_tab(index);
+                        self.session.switch_space(saved_space);
+                        changed = true;
+                    }
+                }
+            } else if crate::core::should_discard(lifecycle, now, discard_ms)
+                && self.engine.tab_has_browser(tab_id)
+            {
+                if let Some(tab) = self
+                    .session
+                    .spaces
+                    .iter_mut()
+                    .flat_map(|s| &mut s.tabs)
+                    .find(|t| t.id == tab_id)
+                {
+                    tab.discarded = true;
+                }
+                self.engine.discard_tab(tab_id);
+                changed = true;
+            }
+            // (discard marks the session tab; the engine-side flag is
+            // set by discard_tab and cleared on recreation.)
+        }
+        if changed {
+            self.save_profile_session();
+        }
+    }
+
     /// Ctrl+Shift+N: open a private tab (ephemeral request context;
     /// not recorded in history/bookmarks/session — see core::Tab).
     pub(super) fn new_private_tab(&mut self, ctx: &Context) {
@@ -641,6 +723,14 @@ impl TesseraApp {
     /// Queue a permission prompt from the engine, or answer it silently
     /// from this session's in-memory decisions when one already exists
     /// for the exact (origin, mask) pair.
+    fn tab_is_pinned(&self, tab_id: u64) -> bool {
+        self.session
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .any(|tab| tab.id == tab_id && tab.pinned)
+    }
+
     fn tab_is_private(&self, tab_id: u64) -> bool {
         self.session
             .spaces
@@ -1222,6 +1312,7 @@ impl TesseraApp {
             OpenImage,
             CopyImage,
             ViewSource,
+            TogglePin,
             Command(i32),
         }
         let mut action = MenuAction::None;
@@ -1233,7 +1324,7 @@ impl TesseraApp {
         // Exact height for viewport clamping: rows (28px), separators
         // (9px), global item spacing (8px, theme.rs), frame margins (8px).
         let has_page = !req.page_url.is_empty();
-        let mut row_count = 3_usize; // Back, Forward, Reload
+        let mut row_count = 4_usize; // Back, Forward, Reload, Pin toggle
         let mut sep_count = 0_usize;
         if has_link {
             row_count += 2;
@@ -1307,6 +1398,14 @@ impl TesseraApp {
                     if action == MenuAction::None && context_menu_row(ui, &palette, "Reload", true)
                     {
                         action = MenuAction::Reload;
+                    }
+                    {
+                        let pinned = self.tab_is_pinned(req.tab_id);
+                        let label = if pinned { "Unpin tab" } else { "Pin tab" };
+                        if action == MenuAction::None && context_menu_row(ui, &palette, label, true)
+                        {
+                            action = MenuAction::TogglePin;
+                        }
                     }
                     if has_link {
                         context_menu_separator(ui, &palette);
@@ -1440,6 +1539,17 @@ impl TesseraApp {
                 self.navigate_input(ctx, &target);
                 self.answer_context_menu_by_id(req.request_id, Some(0));
             }
+            MenuAction::TogglePin => {
+                if let Some(pinned) = self.session.toggle_pinned(req.tab_id) {
+                    self.show_toast(
+                        ctx,
+                        if pinned { "Tab pinned" } else { "Tab unpinned" },
+                        ToastKind::Info,
+                    );
+                    self.save_profile_session();
+                }
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
             MenuAction::Command(id) => {
                 self.answer_context_menu_by_id(req.request_id, Some(id));
             }
@@ -1554,6 +1664,10 @@ impl TesseraApp {
 
     pub(super) fn select_tab(&mut self, index: usize) {
         self.session.select_tab(index);
+        if let Some(tab) = self.session.active_tab() {
+            let id = tab.id;
+            self.session.touch_tab(id, now_ms());
+        }
         self.refresh_omnibox_from_tab();
     }
 
@@ -1857,6 +1971,13 @@ impl TesseraApp {
 
     pub(crate) fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.run_lifecycle_policy();
+        // Idle windows produce no frames (ControlFlow::Wait), so the
+        // lifecycle pass would never see thresholds expire. With more
+        // than one tab, poll at 1 Hz so discard/auto-archive fire.
+        if self.session.total_tabs() > 1 {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         self.reconcile_engine();
         if self.sync_engine_to_session() {
             ctx.request_repaint();
@@ -1945,6 +2066,7 @@ impl TesseraApp {
         if self.find_open && Engine::is_internal(self.session.active_url()) {
             self.close_find_bar();
         }
+        // (lifecycle thresholds are time-based; see run_lifecycle_policy)
         if let Some(tab) = self.session.active_tab() {
             let level = tab.zoom_level;
             if !Engine::is_internal(&tab.url) && self.active_zoom_applied != Some(level) {

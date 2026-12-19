@@ -232,8 +232,12 @@ impl TesseraApp {
                 mix(p.text_secondary, p.text_primary, hover_t)
             };
             if title_max_w >= 8.0 {
-                let display_title = if tab.private {
+                let display_title = if tab.discarded {
+                    format!("{} · sleeping", tab.title)
+                } else if tab.private {
                     format!("{} · private", tab.title)
+                } else if tab.pinned {
+                    format!("{} · pinned", tab.title)
                 } else {
                     tab.title.clone()
                 };

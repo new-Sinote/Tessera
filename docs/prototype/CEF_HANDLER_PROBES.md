@@ -948,6 +948,35 @@ profile):** migration to schema 2 preserved all 28 visits; a normal
 tab close archived `https://example.com/` (Studio); a private tab
 close added no archive row and no visit row. 83 unit tests pass.
 
+## R4a steps 4-8: auto-archive, discard, pin (2026-12-19)
+
+- **Activity tracking**: `Tab.last_active_ms` stamped on activation
+  and committed navigation (touch in `select_tab`/lifecycle pass);
+  `Tab.pinned` persisted in the session blob; context menu gains
+  Pin/Unpin tab; the tab strip shows `· sleeping` / `· private` /
+  `· pinned`.
+- **Pure predicates** in core: `should_auto_archive` /
+  `should_discard` with exemptions (active, private, pinned,
+  audible, in-split; already-discarded; unknown activity).
+  Thresholds come from the Memory Saver setting: Relaxed 2h/24h,
+  Balanced 30m/12h, Aggressive 5m/1h. Auto-archive reuses the
+  `archive_closing_tab` path and never closes the active tab.
+- **Discard**: engine-side `discard_tab` marks `SharedState.discarded`
+  and posts the existing close task (browser closed, tab kept);
+  `on_after_created` clears the flag, so recreation on next
+  activation (existing reconcile create path) restores the page.
+  Audibility comes from `CefAudioHandler` stream callbacks into
+  `SharedState.audible`, synced to the session tab (the exemption).
+- **Idle-frame fix** (MISTAKES 52): with >1 tab, `ui()` ends with
+  `request_repaint_after(1s)` so the policy fires while idle.
+
+**Live-verified (debug bundle, temporary 15 s thresholds):** two
+loaded tabs → renderer count dropped 3→1 with no input (discard
+fired); clicking the sleeping tab recreated its browser (back to 2
+renderers, page reloaded). Audible exemption is unit-tested via the
+predicate; the AudioHandler wiring is code-verified (no live audio
+page exercised).
+
 ## R3: adblock enforcement + downloads UI completion (2026-12-19)
 
 **Adblock (`adblock` 0.13.9, network blocking only):** bundled

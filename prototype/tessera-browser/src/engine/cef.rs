@@ -228,6 +228,12 @@ struct SharedState {
     /// Private tab (R1 #10): browser is created in the shared ephemeral
     /// request context (no persistent cookies/cache/storage).
     private: bool,
+    /// Discarded by the R4a policy: browser closed by the shell, tab
+    /// kept; recreated on next activation. Cleared when a fresh
+    /// browser is created for this tab.
+    discarded: bool,
+    /// Last engine-reported audibility (for the discard exemption).
+    audible: bool,
 }
 
 impl Default for SharedState {
@@ -261,6 +267,8 @@ impl Default for SharedState {
             desired_zoom_level: 0.0,
             applied_zoom_level: None,
             private: false,
+            discarded: false,
+            audible: false,
         }
     }
 }
@@ -485,6 +493,14 @@ wrap_client! {
     impl Client {
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(CefDisplayHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn audio_handler(&self) -> Option<AudioHandler> {
+            Some(CefAudioHandler::new(
+                self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
             ))
@@ -2696,6 +2712,39 @@ wrap_print_handler! {
     }
 }
 
+wrap_audio_handler! {
+    struct CefAudioHandler {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl AudioHandler {
+        fn on_audio_stream_started(
+            &self,
+            _browser: Option<&mut Browser>,
+            _audio_parameters: Option<&AudioParameters>,
+            _channels: ::std::os::raw::c_int,
+        ) {
+            let mut state = lock_state(&self.shared);
+            if !state.audible {
+                state.audible = true;
+                drop(state);
+                self.waker.engine_wake();
+            }
+        }
+
+        fn on_audio_stream_stopped(&self, _browser: Option<&mut Browser>) {
+            let mut state = lock_state(&self.shared);
+            if state.audible {
+                state.audible = false;
+                drop(state);
+                self.waker.engine_wake();
+            }
+        }
+    }
+}
+
 wrap_display_handler! {
     struct CefDisplayHandler {
         shared: Arc<Mutex<SharedState>>,
@@ -3166,6 +3215,7 @@ wrap_life_span_handler! {
                 // A fresh browser supersedes any stale failure state.
                 state.create_error = None;
                 state.error = None;
+                state.discarded = false;
                 state
                     .expected_url
                     .clone()
@@ -4271,6 +4321,7 @@ impl CefEngine {
             find_active_ordinal: state.find_active_ordinal,
             find_count: state.find_count,
             zoom_applied: state.applied_zoom_level,
+            audible: state.audible,
         })
     }
 
@@ -4387,6 +4438,31 @@ impl CefEngine {
         lock_state(&tab.shared).desired_zoom_level = level;
         let mut task = ZoomTask::new(tab_id, Arc::clone(&tab.shared));
         let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
+    /// Discard a tab's browser (R4a): marks it discarded and posts the
+    /// same close task as a tab close. The shell tab survives; the
+    /// browser is recreated on next activation. No-op without a tab.
+    pub fn discard_tab(&mut self, tab_id: u64) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        {
+            let mut state = lock_state(&tab.shared);
+            if state.closed || state.discarded || !state.created {
+                return;
+            }
+            state.discarded = true;
+        }
+        let mut task = CloseTabTask::new(tab_id);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
+    /// Whether the engine currently has a live browser for this tab.
+    pub fn tab_has_browser(&self, tab_id: u64) -> bool {
+        self.tabs
+            .get(&tab_id)
+            .is_some_and(|tab| lock_state(&tab.shared).created)
     }
 
     /// Record find-bar visibility on the active tab so its keyboard
