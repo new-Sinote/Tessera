@@ -33,6 +33,11 @@ pub struct ActiveViewState {
     pub url: Option<String>,
     pub title: Option<String>,
     pub pending: bool,
+    /// Find-in-page: active match ordinal (1-based, 0 = none) and total.
+    pub find_active_ordinal: i32,
+    pub find_count: i32,
+    /// Zoom level last applied to the live browser (None = not yet).
+    pub zoom_applied: Option<f64>,
 }
 
 /// Compare two URL strings by parsed value, falling back to exact text.
@@ -328,6 +333,12 @@ pub enum ShellShortcut {
     Reload,
     Back,
     Forward,
+    Find,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Print,
+    CloseFind,
 }
 
 impl ShellShortcut {
@@ -346,6 +357,11 @@ impl ShellShortcut {
         const VK_R: u32 = 0x52;
         const VK_B: u32 = 0x42;
         const VK_OEM_COMMA: u32 = 0xBC;
+        const VK_F: u32 = 0x46;
+        const VK_P: u32 = 0x50;
+        const VK_0: u32 = 0x30;
+        const VK_OEM_PLUS: u32 = 0xBB;
+        const VK_OEM_MINUS: u32 = 0xBD;
 
         if ctrl && !alt {
             return match virtual_key {
@@ -357,6 +373,11 @@ impl ShellShortcut {
                 VK_R => Some(Self::Reload),
                 VK_B => Some(Self::ToggleSidebar),
                 VK_OEM_COMMA => Some(Self::OpenSettings),
+                VK_F => Some(Self::Find),
+                VK_P => Some(Self::Print),
+                VK_0 => Some(Self::ZoomReset),
+                VK_OEM_PLUS => Some(Self::ZoomIn),
+                VK_OEM_MINUS => Some(Self::ZoomOut),
                 _ => None,
             };
         }
@@ -434,6 +455,26 @@ impl Engine {
     /// shell to persist into the profile DB on the main thread.
     pub fn take_download_records(&mut self) -> Vec<crate::core::storage::DownloadRecord> {
         self.inner.take_download_records()
+    }
+
+    pub fn find_active(&mut self, text: &str, forward: bool, find_next: bool) {
+        self.inner.find_active(text, forward, find_next);
+    }
+
+    pub fn stop_finding_active(&mut self) {
+        self.inner.stop_finding_active();
+    }
+
+    pub fn set_zoom_active(&mut self, level: f64) {
+        self.inner.set_zoom_active(level);
+    }
+
+    pub fn print_active(&mut self) -> bool {
+        self.inner.print_active()
+    }
+
+    pub fn set_find_bar_open(&mut self, open: bool) {
+        self.inner.set_find_bar_open(open);
     }
 
     pub fn reload_tab(&mut self, tab_id: u64) {
@@ -592,6 +633,27 @@ mod tests {
         assert_eq!(
             ShellShortcut::from_virtual_key(false, false, false, 0x41),
             None
+        );
+        // R2 page-focus chords.
+        assert_eq!(
+            ShellShortcut::from_virtual_key(true, false, false, 0x46),
+            Some(ShellShortcut::Find)
+        );
+        assert_eq!(
+            ShellShortcut::from_virtual_key(true, false, false, 0x50),
+            Some(ShellShortcut::Print)
+        );
+        assert_eq!(
+            ShellShortcut::from_virtual_key(true, false, false, 0x30),
+            Some(ShellShortcut::ZoomReset)
+        );
+        assert_eq!(
+            ShellShortcut::from_virtual_key(true, false, true, 0xBB),
+            Some(ShellShortcut::ZoomIn)
+        );
+        assert_eq!(
+            ShellShortcut::from_virtual_key(true, false, false, 0xBD),
+            Some(ShellShortcut::ZoomOut)
         );
     }
 }

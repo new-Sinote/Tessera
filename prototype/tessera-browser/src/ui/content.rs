@@ -1472,6 +1472,71 @@ impl TesseraApp {
     // Library pages (profile DB backed)
     // ----------------------------------------------------------------------
 
+    /// Find-in-page bar (R2), painted into a top panel in the chrome
+    /// area. It cannot float over the web content: the CEF child HWND
+    /// is a native window above the egui surface and would cover it
+    /// (the same reason JS dialogs hide the child while open).
+    pub(super) fn find_bar_ui(&mut self, ui: &mut Ui) {
+        let p = self.palette.clone();
+        let ctx = ui.ctx().clone();
+        let find_id = egui::Id::unique("tessera_find_input");
+        if self.focus_find {
+            ctx.memory_mut(|memory| memory.request_focus(find_id));
+            self.focus_find = false;
+        }
+        let mut prev = false;
+        let mut next = false;
+        let mut close = false;
+        let mut changed_search = false;
+        let mut submit = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            if ui.button("x").clicked() {
+                close = true;
+            }
+            let count = if self.find_query.is_empty() {
+                String::new()
+            } else {
+                format!("{}/{}", self.find_active_ordinal, self.find_total)
+            };
+            ui.label(
+                egui::RichText::new(count)
+                    .font(theme::font(12.5))
+                    .color(p.text_secondary),
+            );
+            if ui.button(">").clicked() {
+                next = true;
+            }
+            if ui.button("<").clicked() {
+                prev = true;
+            }
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.find_query)
+                    .id(find_id)
+                    .desired_width(200.0)
+                    .hint_text("Find in page"),
+            );
+            changed_search = edit.changed();
+            submit = edit.lost_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter));
+        });
+        if changed_search {
+            let query = self.find_query.clone();
+            self.engine.find_active(&query, true, false);
+        } else if submit || next {
+            // Enter surrenders text focus in egui; reclaim it so repeat
+            // Enter presses keep stepping through matches.
+            self.focus_find = true;
+            let query = self.find_query.clone();
+            self.engine.find_active(&query, true, true);
+        } else if prev {
+            let query = self.find_query.clone();
+            self.engine.find_active(&query, false, true);
+        }
+        if close {
+            self.close_find_bar();
+        }
+    }
+
     fn navigate_to_url(&mut self, url: &str) {
         self.session.navigate_active(url.to_owned());
         self.refresh_omnibox_from_tab();

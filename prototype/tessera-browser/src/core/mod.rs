@@ -347,14 +347,57 @@ fn looks_like_host(token: &str) -> bool {
     last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
     pub id: u64,
     pub title: String,
     pub url: String,
     pub history: Vec<String>,
     pub history_index: usize,
+    /// CEF zoom level for this tab (0.0 = 100%); persisted in the
+    /// session blob and applied on activation.
+    pub zoom_level: f64,
     engine_name: &'static str,
+}
+
+/// Standard zoom steps (percent), Chrome-style.
+pub const ZOOM_PERCENTS: [f64; 17] = [
+    25.0, 33.0, 50.0, 67.0, 75.0, 80.0, 90.0, 100.0, 110.0, 125.0, 150.0, 175.0, 200.0, 250.0,
+    300.0, 400.0, 500.0,
+];
+
+/// CEF zoom level (log2 scale) for a percent value.
+pub fn zoom_level_for_percent(percent: f64) -> f64 {
+    (percent / 100.0).log2()
+}
+
+/// Percent for a CEF zoom level, rounded to the nearest integer.
+pub fn zoom_percent_for_level(level: f64) -> f64 {
+    (100.0 * 2f64.powf(level)).round()
+}
+
+/// Next standard zoom level above/below `current_level` (clamped to
+/// the step range; at the ends it stays).
+pub fn zoom_step_level(current_level: f64, increase: bool) -> f64 {
+    if !current_level.is_finite() {
+        return 0.0;
+    }
+    let current = zoom_percent_for_level(current_level);
+    let target = if increase {
+        ZOOM_PERCENTS
+            .iter()
+            .copied()
+            .find(|step| *step > current + 0.5)
+            .unwrap_or(*ZOOM_PERCENTS.last().unwrap_or(&100.0))
+    } else {
+        ZOOM_PERCENTS
+            .iter()
+            .copied()
+            .rev()
+            .find(|step| *step < current - 0.5)
+            .unwrap_or(*ZOOM_PERCENTS.first().unwrap_or(&100.0))
+    };
+    zoom_level_for_percent(target)
 }
 
 impl Tab {
@@ -366,6 +409,7 @@ impl Tab {
             url: url.clone(),
             history: vec![url],
             history_index: 0,
+            zoom_level: 0.0,
             engine_name,
         }
     }
@@ -421,7 +465,7 @@ impl Tab {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Space {
     pub name: String,
     pub color: SpaceColor,
@@ -436,7 +480,7 @@ impl Space {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     pub spaces: Vec<Space>,
     pub active_space: usize,
@@ -797,6 +841,7 @@ pub fn serialize_session(session: &Session) -> String {
                     "title": tab.title,
                     "history": tab.history,
                     "history_index": tab.history_index,
+                    "zoom_level": tab.zoom_level,
                 })).collect::<Vec<_>>(),
             })
         })
@@ -868,12 +913,18 @@ pub fn restore_session(blob: &str) -> Option<Session> {
                 .and_then(|value| value.as_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| title_for_url_with_engine(&url, "CEF"));
+            let zoom_level = tab_json
+                .get("zoom_level")
+                .and_then(|value| value.as_f64())
+                .map(|level| level.clamp(-4.0, 4.0))
+                .unwrap_or(0.0);
             tabs.push(Tab {
                 id: allocate_tab_id(),
                 title,
                 url,
                 history,
                 history_index,
+                zoom_level,
                 engine_name: "CEF",
             });
         }
@@ -948,6 +999,26 @@ mod tests {
     use super::*;
 
     const TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
+
+    #[test]
+    fn zoom_steps_through_standard_percents() {
+        assert_eq!(zoom_percent_for_level(0.0), 100.0);
+        assert_eq!(zoom_percent_for_level(zoom_step_level(0.0, true)), 110.0);
+        assert_eq!(zoom_percent_for_level(zoom_step_level(0.0, false)), 90.0);
+        // From a step boundary, next step is strictly beyond.
+        let at125 = zoom_level_for_percent(125.0);
+        assert_eq!(zoom_percent_for_level(zoom_step_level(at125, true)), 150.0);
+        assert_eq!(zoom_percent_for_level(zoom_step_level(at125, false)), 110.0);
+        // Ends clamp.
+        let top = zoom_level_for_percent(500.0);
+        assert_eq!(zoom_percent_for_level(zoom_step_level(top, true)), 500.0);
+        let bottom = zoom_level_for_percent(25.0);
+        assert_eq!(zoom_percent_for_level(zoom_step_level(bottom, false)), 25.0);
+        // Non-step levels snap to the next step in the direction.
+        let at103 = zoom_level_for_percent(103.0);
+        assert_eq!(zoom_percent_for_level(zoom_step_level(at103, true)), 110.0);
+        assert_eq!(zoom_percent_for_level(zoom_step_level(at103, false)), 100.0);
+    }
 
     #[test]
     fn session_blob_round_trips_and_rejects_garbage() {

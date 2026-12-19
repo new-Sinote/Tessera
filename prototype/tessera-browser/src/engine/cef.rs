@@ -211,6 +211,17 @@ struct SharedState {
     /// click) — the latter must be pulled into the session by sync, never
     /// navigated back to the session URL.
     last_session_url: Option<String>,
+    /// Latest find-in-page result (R2): active match ordinal (1-based,
+    /// 0 = none) and total selection count.
+    find_active_ordinal: i32,
+    find_count: i32,
+    /// Find bar visibility for this tab (drives Esc forwarding).
+    find_bar_open: bool,
+    /// Zoom level the shell wants (desired) vs last level actually
+    /// applied to the live browser. `None` until a browser exists and
+    /// has been zoomed; reset on close so recreation re-applies.
+    desired_zoom_level: f64,
+    applied_zoom_level: Option<f64>,
 }
 
 impl Default for SharedState {
@@ -238,6 +249,11 @@ impl Default for SharedState {
             reset_scroll_on_load: false,
             dialog_suspended: false,
             last_session_url: None,
+            find_active_ordinal: 0,
+            find_count: 0,
+            find_bar_open: false,
+            desired_zoom_level: 0.0,
+            applied_zoom_level: None,
         }
     }
 }
@@ -430,7 +446,10 @@ wrap_client! {
         }
 
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
-            Some(CefKeyboardHandler::new(self.waker.clone()))
+            Some(CefKeyboardHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
         }
 
         fn focus_handler(&self) -> Option<FocusHandler> {
@@ -482,6 +501,19 @@ wrap_client! {
                 Arc::clone(&self.shared),
                 self.waker.clone(),
             ))
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(CefFindHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn print_handler(&self) -> Option<PrintHandler> {
+            // Defaults only (handler is Linux-scoped; Windows Alloy
+            // bypasses it — see CefPrintHandler).
+            Some(CefPrintHandler::new())
         }
     }
 }
@@ -2279,6 +2311,44 @@ wrap_dialog_handler! {
     }
 }
 
+wrap_find_handler! {
+    struct CefFindHandler {
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            _final_update: ::std::os::raw::c_int,
+        ) {
+            {
+                let mut state = lock_state(&self.shared);
+                state.find_count = count;
+                state.find_active_ordinal = active_match_ordinal;
+            }
+            self.waker.engine_wake();
+        }
+    }
+}
+
+wrap_print_handler! {
+    struct CefPrintHandler {
+    }
+
+    impl PrintHandler {
+        // All defaults. The pinned header scopes this handler to
+        // Linux; on Windows Alloy the print dialog/job flow bypasses
+        // it entirely (live-verified: native dialog appears). Kept
+        // minimal so no custom dialog behavior can interfere.
+    }
+}
+
 wrap_display_handler! {
     struct CefDisplayHandler {
         shared: Arc<Mutex<SharedState>>,
@@ -2458,6 +2528,7 @@ wrap_load_handler! {
 
 wrap_keyboard_handler! {
     struct CefKeyboardHandler {
+        shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
     }
 
@@ -2481,6 +2552,21 @@ wrap_keyboard_handler! {
             let alt = event.modifiers & 8 != 0; // EVENTFLAG_ALT_DOWN
             let shift = event.modifiers & 2 != 0; // EVENTFLAG_SHIFT_DOWN
             let key = event.windows_key_code as u32;
+            // Esc closes the find bar (only while it is open on this
+            // tab); otherwise Esc belongs to the page.
+            const VK_ESCAPE: u32 = 0x1B;
+            if key == VK_ESCAPE
+                && !ctrl
+                && !alt
+                && !shift
+                && lock_state(&self.shared).find_bar_open
+            {
+                self.waker.shortcut(ShellShortcut::CloseFind);
+                if let Some(flag) = is_keyboard_shortcut {
+                    *flag = 1;
+                }
+                return 1;
+            }
             let Some(shortcut) = ShellShortcut::from_virtual_key(ctrl, alt, shift, key) else {
                 return 0;
             };
@@ -2725,6 +2811,15 @@ wrap_life_span_handler! {
                     .clone()
                     .filter(|expected| !same_url(expected, &self.initial_url))
             };
+            // Apply any zoom requested before this browser existed.
+            {
+                let mut state = lock_state(&self.shared);
+                if state.applied_zoom_level != Some(state.desired_zoom_level) {
+                    let desired = state.desired_zoom_level;
+                    host.set_zoom_level(desired);
+                    state.applied_zoom_level = Some(desired);
+                }
+            }
             if let Some(url) = pending_navigation {
                 if let Some(frame) = browser.main_frame() {
                     frame.load_url(Some(&CefString::from(url.as_str())));
@@ -2818,6 +2913,7 @@ wrap_life_span_handler! {
                 state.page_focus = false;
                 state.programmatic_focus = false;
                 state.dialog_suspended = false;
+                state.applied_zoom_level = None;
                 state.create_error = None;
                 if self_closed_popup {
                     state.closed = true;
@@ -2936,6 +3032,99 @@ wrap_task! {
                     }
                 }
                 host.close_browser(1);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct FindTask {
+        tab_id: u64,
+        text: String,
+        forward: bool,
+        find_next: bool,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                return;
+            };
+            if let Some(host) = browser.host() {
+                let text = CefString::from(self.text.as_str());
+                host.find(
+                    Some(&text),
+                    if self.forward { 1 } else { 0 },
+                    0,
+                    if self.find_next { 1 } else { 0 },
+                );
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct StopFindTask {
+        tab_id: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                return;
+            };
+            if let Some(host) = browser.host() {
+                host.stop_finding(1);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct ZoomTask {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            // Read the *desired* level at execution time: if no browser
+            // exists yet (creation still in flight), applied stays
+            // unset and the shell's frame check reposts; on_after_created
+            // also applies the desired level. Marking applied only here
+            // (on a live browser) is what makes the retry sound.
+            let desired = lock_state(&self.shared).desired_zoom_level;
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                return;
+            };
+            if let Some(host) = browser.host() {
+                host.set_zoom_level(desired);
+                lock_state(&self.shared).applied_zoom_level = Some(desired);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct PrintTask {
+        tab_id: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                return;
+            };
+            if let Some(host) = browser.host() {
+                host.print();
             }
         }
     }
@@ -3609,6 +3798,9 @@ impl CefEngine {
             url: wv_url,
             title,
             pending,
+            find_active_ordinal: state.find_active_ordinal,
+            find_count: state.find_count,
+            zoom_applied: state.applied_zoom_level,
         })
     }
 
@@ -3687,6 +3879,73 @@ impl CefEngine {
             let _ = post_task(ThreadId::UI, Some(&mut task));
             self.window.request_redraw();
         }
+    }
+
+    /// Find in the active tab (R2). `find_next=false` starts a new search.
+    pub fn find_active(&mut self, text: &str, forward: bool, find_next: bool) {
+        let Some(tab_id) = self.active_tab else {
+            return;
+        };
+        let mut task = FindTask::new(tab_id, text.to_owned(), forward, find_next);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
+    /// Stop finding in the active tab and clear the selection.
+    pub fn stop_finding_active(&mut self) {
+        let Some(tab_id) = self.active_tab else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            let mut state = lock_state(&tab.shared);
+            state.find_count = 0;
+            state.find_active_ordinal = 0;
+        }
+        let mut task = StopFindTask::new(tab_id);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
+    /// Set the desired zoom level (CEF level: 0 = 100%) for the active
+    /// tab and post an apply task. The level is recorded first, so a
+    /// browser created later still gets it (see `ZoomTask`).
+    pub fn set_zoom_active(&mut self, level: f64) {
+        let Some(tab_id) = self.active_tab else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        lock_state(&tab.shared).desired_zoom_level = level;
+        let mut task = ZoomTask::new(tab_id, Arc::clone(&tab.shared));
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
+    /// Record find-bar visibility on the active tab so its keyboard
+    /// handler can forward Esc as CloseFind while the page has focus.
+    pub fn set_find_bar_open(&mut self, open: bool) {
+        let Some(tab_id) = self.active_tab else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            lock_state(&tab.shared).find_bar_open = open;
+        }
+    }
+
+    /// Print the active tab via CEF's built-in print flow. Returns
+    /// false when no live browser exists yet (nothing to print).
+    pub fn print_active(&mut self) -> bool {
+        let Some(tab_id) = self.active_tab else {
+            return false;
+        };
+        let created = self
+            .tabs
+            .get(&tab_id)
+            .is_some_and(|tab| lock_state(&tab.shared).created);
+        if !created {
+            return false;
+        }
+        let mut task = PrintTask::new(tab_id);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+        true
     }
 
     pub fn paint_active_content(&mut self, ui: &mut Ui, content_rect: EguiRect) {

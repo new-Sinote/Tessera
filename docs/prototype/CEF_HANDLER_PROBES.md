@@ -840,3 +840,30 @@ from `on_before_browse` before CEF acts. Probe logging gains a
 then `before_browse_blocked scheme=mailto`; page title/content stay
 on the probe page (previously the tab navigated to the mailto error
 view). HTTPS link click immediately after loads normally.
+
+## R2: find bar, zoom, print (2026-12-19)
+
+- **Find:** `CefFindHandler` stores (active ordinal, count) into
+  `SharedState`; `FindTask`/`StopFindTask` drive
+  `host.find`/`stop_finding` on the UI thread. Shell: Ctrl+F opens a
+  chrome top-panel strip (it cannot overlay the native CEF child —
+  MISTAKES 48), text edit with prev/next, live count, Enter = next,
+  Esc = close + clear selection. Counts sync via `ActiveViewState`.
+- **Zoom:** per-tab CEF level (`Tab.zoom_level`, persisted in the
+  session blob, clamped ±4 on restore), Chrome percent steps
+  (25…500) via pure `zoom_step_level`/`zoom_percent_for_level`
+  helpers (unit-tested). Ctrl+=/Ctrl+−/Ctrl+0 adjust + toast; the
+  level is applied once per (tab, level) on activation (CEF zoom is
+  per-browser).
+- **Print:** Ctrl+P posts `host.print()`; `CefPrintHandler` uses all
+  defaults (native dialog/job flow).
+
+**Live-verified:** find "documentation" on example.com → bar shows
+query + `0/2` with both matches highlighted in-page; Ctrl+= twice →
+page reflows to 125%, Ctrl+0 resets; Ctrl+P opens the native print
+dialog (this machine has no usable printer, so the dialog itself
+reported "selected printer not available" — flow verified, printing
+not). Closing the app while that modal dialog is open stalls
+shutdown until the dialog is dismissed, then exits cleanly
+(MISTAKES 49). Shortcuts follow the existing focus model: with the
+page focused they go to the page (MISTAKES 47).

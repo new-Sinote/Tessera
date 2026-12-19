@@ -175,6 +175,16 @@ pub struct TesseraApp {
     /// the same commit twice (sync runs twice per frame).
     pub(super) last_recorded_visit: Option<(String, String)>,
     pub(super) history_query: String,
+    /// Find-in-page bar (R2) open state + last synced match counts.
+    pub(super) find_open: bool,
+    pub(super) find_query: String,
+    pub(super) find_active_ordinal: i32,
+    pub(super) find_total: i32,
+    pub(super) focus_find: bool,
+    /// Zoom level last reported applied by the active browser (from
+    /// sync); the frame check compares it against the tab's desired
+    /// level and reposts until they match (covers slow creation).
+    pub(super) active_zoom_applied: Option<f64>,
     pub(super) settings_path_display: String,
     pub(super) storage_notice: Option<String>,
     pub(super) palette: Palette,
@@ -282,6 +292,12 @@ impl TesseraApp {
             profile,
             last_recorded_visit: None,
             history_query: String::new(),
+            find_open: false,
+            find_query: String::new(),
+            find_active_ordinal: 0,
+            find_total: 0,
+            focus_find: false,
+            active_zoom_applied: None,
             settings_path_display,
             storage_notice,
             palette,
@@ -368,6 +384,9 @@ impl TesseraApp {
         let Some(url) = state.url.as_deref() else {
             return false;
         };
+        self.find_active_ordinal = state.find_active_ordinal;
+        self.find_total = state.find_count;
+        self.active_zoom_applied = state.zoom_applied;
         let changed =
             self.session
                 .sync_active_tab_from_engine(url, state.title.as_deref(), state.pending);
@@ -1494,6 +1513,12 @@ impl TesseraApp {
             ShellShortcut::Reload => self.reload_active(ctx),
             ShellShortcut::Back => self.go_back(),
             ShellShortcut::Forward => self.go_forward(),
+            ShellShortcut::Find => self.open_find_bar(ctx),
+            ShellShortcut::ZoomIn => self.adjust_zoom(ctx, true),
+            ShellShortcut::ZoomOut => self.adjust_zoom(ctx, false),
+            ShellShortcut::ZoomReset => self.reset_zoom(ctx),
+            ShellShortcut::Print => self.print_active(ctx),
+            ShellShortcut::CloseFind => self.close_find_bar(),
         }
         ctx.request_repaint();
     }
@@ -1511,9 +1536,19 @@ impl TesseraApp {
             back,
             forward,
             toggle_bookmark,
+            open_find,
+            zoom_in,
+            zoom_out,
+            zoom_reset,
+            print_page,
+            close_find,
         ) = ctx.input_mut(|input| {
             let prev = input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
             let next = input.consume_key(Modifiers::CTRL, Key::Tab);
+            let zoom_in = input.consume_key(Modifiers::CTRL, Key::Equals)
+                || input.consume_key(Modifiers::CTRL, Key::Plus)
+                || input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Plus);
+            let close_find = self.find_open && input.consume_key(Modifiers::NONE, Key::Escape);
             (
                 input.consume_key(Modifiers::CTRL, Key::T),
                 input.consume_key(Modifiers::CTRL, Key::W),
@@ -1527,6 +1562,12 @@ impl TesseraApp {
                 input.consume_key(Modifiers::ALT, Key::ArrowLeft),
                 input.consume_key(Modifiers::ALT, Key::ArrowRight),
                 input.consume_key(Modifiers::CTRL, Key::D),
+                input.consume_key(Modifiers::CTRL, Key::F),
+                zoom_in,
+                input.consume_key(Modifiers::CTRL, Key::Minus),
+                input.consume_key(Modifiers::CTRL, Key::Num0),
+                input.consume_key(Modifiers::CTRL, Key::P),
+                close_find,
             )
         });
 
@@ -1565,6 +1606,76 @@ impl TesseraApp {
         if toggle_bookmark {
             self.toggle_bookmark_active(ctx);
         }
+        if open_find {
+            self.open_find_bar(ctx);
+        }
+        if close_find {
+            self.close_find_bar();
+        }
+        if zoom_in {
+            self.adjust_zoom(ctx, true);
+        }
+        if zoom_out {
+            self.adjust_zoom(ctx, false);
+        }
+        if zoom_reset {
+            self.reset_zoom(ctx);
+        }
+        if print_page {
+            self.print_active(ctx);
+        }
+    }
+
+    fn open_find_bar(&mut self, ctx: &Context) {
+        if Engine::is_internal(self.session.active_url()) {
+            return;
+        }
+        self.find_open = true;
+        self.focus_find = true;
+        self.engine.set_find_bar_open(true);
+        ctx.request_repaint();
+    }
+
+    fn close_find_bar(&mut self) {
+        self.find_open = false;
+        self.engine.set_find_bar_open(false);
+        self.engine.stop_finding_active();
+    }
+
+    fn reset_zoom(&mut self, ctx: &Context) {
+        let Some(tab) = self.session.active_tab_mut() else {
+            return;
+        };
+        if Engine::is_internal(&tab.url) {
+            return;
+        }
+        tab.zoom_level = 0.0;
+        self.save_profile_session();
+        self.show_toast(ctx, "Zoom 100%", ToastKind::Info);
+    }
+
+    fn print_active(&mut self, ctx: &Context) {
+        if Engine::is_internal(self.session.active_url()) {
+            return;
+        }
+        if !self.engine.print_active() {
+            self.show_toast(ctx, "Nothing to print yet.", ToastKind::Warning);
+        }
+    }
+
+    /// Ctrl+= / Ctrl+-: step the active tab's zoom through the standard
+    /// percents; the frame-end activation check applies it.
+    fn adjust_zoom(&mut self, ctx: &Context, increase: bool) {
+        let Some(tab) = self.session.active_tab_mut() else {
+            return;
+        };
+        if Engine::is_internal(&tab.url) {
+            return;
+        }
+        tab.zoom_level = crate::core::zoom_step_level(tab.zoom_level, increase);
+        let percent = crate::core::zoom_percent_for_level(tab.zoom_level);
+        self.save_profile_session();
+        self.show_toast(ctx, format!("Zoom {percent:.0}%"), ToastKind::Info);
     }
 
     /// Ctrl+D: bookmark the active web tab, or remove its bookmark.
@@ -1693,6 +1804,16 @@ impl TesseraApp {
             .frame(egui::Frame::NONE.fill(palette.bg))
             .show(ui, |ui| self.toolbar_ui(ui));
 
+        // Find bar strip under the toolbar (chrome area only — see
+        // find_bar_ui for why it cannot overlay the web content).
+        if self.find_open {
+            egui::Panel::top("tessera_findbar")
+                .exact_size(38.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(palette.bg))
+                .show(ui, |ui| self.find_bar_ui(ui));
+        }
+
         // Draw the content area in the root-layer remaining rect instead of a
         // CentralPanel: a CentralPanel consumes the root Ui's available rect,
         // which makes egui report every pointer position in the area as "over
@@ -1721,6 +1842,19 @@ impl TesseraApp {
         self.reconcile_engine();
         if self.sync_engine_to_session() {
             ctx.request_repaint();
+        }
+        // Keep the active browser's applied zoom in step with the tab's
+        // desired level. The engine reports what it actually applied
+        // (None until a browser exists), so a request racing browser
+        // creation retries here instead of being silently lost.
+        if self.find_open && Engine::is_internal(self.session.active_url()) {
+            self.close_find_bar();
+        }
+        if let Some(tab) = self.session.active_tab() {
+            let level = tab.zoom_level;
+            if !Engine::is_internal(&tab.url) && self.active_zoom_applied != Some(level) {
+                self.engine.set_zoom_active(level);
+            }
         }
         self.sync_omnibox(&ctx);
         let window_title = self
