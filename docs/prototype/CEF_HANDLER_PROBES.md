@@ -827,3 +827,16 @@ after R1 core. Clear-browsing-data and import/export likewise not
 yet built. Test artifacts were removed from the real profile dir
 after verification (the known-folder `APPDATA` is not overridable,
 so live tests write the real `profile.db`).
+
+## R2: navigation scheme allowlist in on_before_browse (2026-12-19)
+
+`browse_scheme_allowed` permits http/https/file/data/blob/about for
+main-frame and subframe navigations alike; everything else
+(mailto:, tel:, custom schemes, unknown/empty) returns 1 (cancel)
+from `on_before_browse` before CEF acts. Probe logging gains a
+`before_browse_blocked` line. Pure predicate unit-tested.
+
+**Live-verified:** mailto link click → probe shows the request,
+then `before_browse_blocked scheme=mailto`; page title/content stay
+on the probe page (previously the tab navigated to the mailto error
+view). HTTPS link click immediately after loads normally.

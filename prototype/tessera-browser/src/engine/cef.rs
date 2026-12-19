@@ -1562,6 +1562,17 @@ fn url_scheme(url: &str) -> String {
     }
 }
 
+/// R2 navigation scheme allowlist, applied in `on_before_browse` to
+/// main-frame and subframe requests alike. Everything outside this
+/// set (mailto:, tel:, custom app schemes, unknown, empty) is canceled
+/// before CEF acts on it. `tessera://` never reaches CEF (shell-internal).
+fn browse_scheme_allowed(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "http" | "https" | "file" | "data" | "blob" | "about"
+    )
+}
+
 /// Fields of one `on_before_browse` observation, grouped so the probe
 /// line builder stays a single pure function.
 #[derive(Default)]
@@ -1723,15 +1734,23 @@ wrap_request_handler! {
             user_gesture: ::std::os::raw::c_int,
             is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
-            // Post-M1 Task 5 probe: log every browser navigation request
-            // (scheme/transition/redirect/gesture) and ALWAYS allow it
-            // (return 0). No allowlist/blocking policy yet — findings
-            // feed a later decision. The request is read-only here per
+            // R2 scheme allowlist (from the Task 5 probe): navigation
+            // requests outside {http, https, file, data, blob, about}
+            // are canceled here — mailto:/tel:/custom app schemes from
+            // page content never start a navigation (no OS hand-off,
+            // no error-page navigation). The request is read-only per
             // the CEF contract; we only read url/method/transition/
-            // resource-type and never mutate it.
+            // resource-type and never mutate it. Probe logging (Task 5)
+            // is unchanged aside from the new `blocked` outcome.
+            let url = request
+                .as_ref()
+                .map(|request| userfree_to_string(&request.url()))
+                .unwrap_or_default();
+            let scheme = url_scheme(&url);
+            let allowed = browse_scheme_allowed(&scheme);
             if request_probe_enabled() {
                 let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
-                let (url, method, transition, resource_type) = match request.as_ref() {
+                let (method, transition, resource_type) = match request.as_ref() {
                     Some(request) => {
                         let transition_type = request.transition_type();
                         let transition_raw: cef::sys::cef_transition_type_t =
@@ -1739,13 +1758,12 @@ wrap_request_handler! {
                         let resource = request.resource_type();
                         let resource_raw: cef::sys::cef_resource_type_t = *resource.as_ref();
                         (
-                            userfree_to_string(&request.url()),
                             userfree_to_string(&request.method()),
                             transition_raw as i32,
                             resource_raw as i32,
                         )
                     }
-                    None => (String::new(), String::new(), -1, -1),
+                    None => (String::new(), -1, -1),
                 };
                 eprintln!(
                     "{}",
@@ -1760,8 +1778,14 @@ wrap_request_handler! {
                         url,
                     })
                 );
+                if !allowed {
+                    eprintln!(
+                        "REQUEST_PROBE before_browse_blocked tab={} scheme={scheme}",
+                        self.tab_id
+                    );
+                }
             }
-            0
+            if allowed { 0 } else { 1 }
         }
 
         fn on_open_urlfrom_tab(
@@ -4160,6 +4184,26 @@ mod tests {
         // Zero/negative are treated as unavailable, not 1601-01-01.
         assert_eq!(basetime_ymd(Basetime { val: 0 }), None);
         assert_eq!(basetime_ymd(Basetime { val: -1 }), None);
+    }
+
+    #[test]
+    fn browse_scheme_allowlist_covers_web_and_blocks_external() {
+        for allowed in ["http", "https", "file", "data", "blob", "about"] {
+            assert!(super::browse_scheme_allowed(allowed), "{allowed}");
+        }
+        for blocked in [
+            "mailto",
+            "tel",
+            "sms",
+            "ftp",
+            "ws",
+            "wss",
+            "none",
+            "",
+            "custom-scheme",
+        ] {
+            assert!(!super::browse_scheme_allowed(blocked), "{blocked}");
+        }
     }
 
     #[test]
