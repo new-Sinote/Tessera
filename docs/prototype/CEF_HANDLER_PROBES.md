@@ -631,3 +631,50 @@ packaging restructure: split the app into a client DLL plus
 re-verify every handler/flow under it, and only then remove
 `no_sandbox`. Recorded for M6/R2; do not claim sandbox coverage until
 child command lines show no `--no-sandbox`.
+
+## Post-M1 hardening Task 5: OnBeforeBrowse probe (2026-12-19)
+
+Added a logging-only `on_before_browse` to `CefRequestHandler`:
+always returns 0 (allow), never mutates the read-only request. When
+`TESSERA_REQUEST_PROBE=1` it logs tab, main-frame flag, user gesture,
+redirect flag, raw transition type, resource type, method, scheme
+and URL (control chars flattened). Pure helpers `url_scheme` /
+`before_browse_probe_line` carry unit tests. No allowlist or blocking
+behavior was added.
+
+**Live evidence** (probe lines; transitions are raw `cef_transition_type_t`):
+
+- Omnibox typed nav: `main=true gesture=0 transition=33554433`
+  (TT_EXPLICIT | TT_DIRECT_LOAD_FLAG) `resource=0`.
+- In-page link click: `gesture=1 transition=0` (TT_LINK).
+- Toolbar reload: `gesture=0 transition=8` (TT_RELOAD).
+- Server redirect (301 directory): second request with `redirect=1`,
+  transition unchanged.
+- Meta refresh: `redirect=0` but `transition=1073741824`
+  (TT_CLIENT_REDIRECT_FLAG) — the `is_redirect` param alone does not
+  cover client redirects; check the transition qualifier too.
+- `window.open` popup: fires in the new popup tab's handler
+  (`gesture=1 transition=0`), so per-tab handlers see popup navigations.
+- Subframe loads also fire it: `main=false resource=1 transition=3`
+  (TT_AUTO_SUBFRAME, observed on a DuckDuckGo iframe). Any future
+  policy must decide explicitly whether subframes are in scope.
+- Downloads do NOT fire it: a `<a download>` click produced no line
+  (the file downloaded normally; downloads stay with the download
+  handler).
+- `view-source:` typed nav: CEF strips the scheme before this
+  callback — the request URL is the inner `http://…` URL with a
+  normal-navigation transition. OnBeforeBrowse cannot distinguish
+  view-source from a plain navigation by URL.
+- `mailto:` link click: fires as an ordinary main-frame navigation
+  (`scheme=mailto`, `gesture=1`); nothing handed off to a mail app
+  (no mail process appeared) and the tab ended on the resulting
+  error page. This is the choke point where a future scheme policy
+  could block external protocols before CEF acts on them.
+- Typed `mailto:…` never reaches CEF: the omnibox layer turns it into
+  a search (`https://duckduckgo.com/?q=mailto%3A…`). Typed
+  `tessera://settings` is an internal page, also no CEF navigation.
+
+Incidental (pre-existing, not Task 5): omnibox navigation out of the
+mailto error page and out of a view-source page did not navigate the
+CEF page (same wedge class as the Task 2 error-page bug); a fresh tab
+worked. Probe instance exited cleanly afterwards.

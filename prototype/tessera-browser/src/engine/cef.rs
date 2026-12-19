@@ -1368,6 +1368,63 @@ fn request_probe_enabled() -> bool {
     })
 }
 
+/// Scheme of `url` for probe classification: the parsed scheme when the
+/// URL parses, a lowercased scheme-like prefix before `:` when it does
+/// not, else `"none"`.
+fn url_scheme(url: &str) -> String {
+    if let Ok(parsed) = Url::parse(url) {
+        return parsed.scheme().to_owned();
+    }
+    match url.split_once(':') {
+        Some((prefix, _))
+            if !prefix.is_empty()
+                && prefix
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic())
+                && prefix
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) =>
+        {
+            prefix.to_ascii_lowercase()
+        }
+        _ => "none".to_owned(),
+    }
+}
+
+/// Fields of one `on_before_browse` observation, grouped so the probe
+/// line builder stays a single pure function.
+#[derive(Default)]
+struct BrowseProbeFields {
+    tab_id: u64,
+    is_main: bool,
+    user_gesture: i32,
+    is_redirect: i32,
+    transition: i32,
+    resource_type: i32,
+    method: String,
+    url: String,
+}
+
+/// One `before_browse` probe line. Pure so the format (incl. scheme
+/// extraction and control-character flattening) is unit-testable.
+fn before_browse_probe_line(fields: &BrowseProbeFields) -> String {
+    format!(
+        "REQUEST_PROBE before_browse tab={} main={} gesture={} \
+         redirect={} transition={} resource={} \
+         method={} scheme={} url={}",
+        fields.tab_id,
+        fields.is_main,
+        fields.user_gesture,
+        fields.is_redirect,
+        fields.transition,
+        fields.resource_type,
+        clean_cert_name(fields.method.clone()),
+        url_scheme(&fields.url),
+        clean_cert_name(fields.url.clone())
+    )
+}
+
 /// What a certificate error code means for the user-facing message. The
 /// numeric code is CEF's `cef_errorcode_t`; `details` carries the
 /// presented certificate's subject/issuer/expiry when CEF provides
@@ -1488,6 +1545,55 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            user_gesture: ::std::os::raw::c_int,
+            is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            // Post-M1 Task 5 probe: log every browser navigation request
+            // (scheme/transition/redirect/gesture) and ALWAYS allow it
+            // (return 0). No allowlist/blocking policy yet — findings
+            // feed a later decision. The request is read-only here per
+            // the CEF contract; we only read url/method/transition/
+            // resource-type and never mutate it.
+            if request_probe_enabled() {
+                let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
+                let (url, method, transition, resource_type) = match request.as_ref() {
+                    Some(request) => {
+                        let transition_type = request.transition_type();
+                        let transition_raw: cef::sys::cef_transition_type_t =
+                            *transition_type.as_ref();
+                        let resource = request.resource_type();
+                        let resource_raw: cef::sys::cef_resource_type_t = *resource.as_ref();
+                        (
+                            userfree_to_string(&request.url()),
+                            userfree_to_string(&request.method()),
+                            transition_raw as i32,
+                            resource_raw as i32,
+                        )
+                    }
+                    None => (String::new(), String::new(), -1, -1),
+                };
+                eprintln!(
+                    "{}",
+                    before_browse_probe_line(&BrowseProbeFields {
+                        tab_id: self.tab_id,
+                        is_main,
+                        user_gesture,
+                        is_redirect,
+                        transition,
+                        resource_type,
+                        method,
+                        url,
+                    })
+                );
+            }
+            0
+        }
+
         fn on_open_urlfrom_tab(
             &self,
             _browser: Option<&mut Browser>,
@@ -3633,8 +3739,9 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        basetime_ymd, cert_error_message, open_urlfrom_tab_action, sanitize_download_name,
-        should_create_browser, should_navigate_to_session, unique_download_path, OpenUrlAction,
+        basetime_ymd, before_browse_probe_line, cert_error_message, open_urlfrom_tab_action,
+        sanitize_download_name, should_create_browser, should_navigate_to_session,
+        unique_download_path, url_scheme, OpenUrlAction,
     };
 
     const A: &str = "https://www.youtube.com/";
@@ -3796,6 +3903,51 @@ mod tests {
         // Zero/negative are treated as unavailable, not 1601-01-01.
         assert_eq!(basetime_ymd(Basetime { val: 0 }), None);
         assert_eq!(basetime_ymd(Basetime { val: -1 }), None);
+    }
+
+    #[test]
+    fn url_scheme_extracts_parsed_and_fallback_schemes() {
+        assert_eq!(url_scheme("https://example.com/a"), "https");
+        assert_eq!(
+            url_scheme("view-source:https://example.com/"),
+            "view-source"
+        );
+        assert_eq!(url_scheme("mailto:someone@example.com"), "mailto");
+        assert_eq!(url_scheme("tessera://settings"), "tessera");
+        assert_eq!(url_scheme(""), "none");
+        assert_eq!(url_scheme("/relative/path"), "none");
+        assert_eq!(url_scheme("1bad://x"), "none");
+    }
+
+    #[test]
+    fn before_browse_probe_line_flattens_controls_and_classifies() {
+        use super::BrowseProbeFields;
+        assert_eq!(
+            before_browse_probe_line(&BrowseProbeFields {
+                tab_id: 7,
+                is_main: true,
+                user_gesture: 1,
+                transition: 1,
+                method: "GET".to_owned(),
+                url: "https://example.com/a?b=1".to_owned(),
+                ..Default::default()
+            }),
+            "REQUEST_PROBE before_browse tab=7 main=true gesture=1 redirect=0 \
+             transition=1 resource=0 method=GET scheme=https url=https://example.com/a?b=1"
+        );
+        // Embedded newlines in url/method cannot split the log line.
+        let line = before_browse_probe_line(&BrowseProbeFields {
+            tab_id: 7,
+            user_gesture: 0,
+            is_redirect: 1,
+            transition: 1073741825,
+            method: "GE\nT".to_owned(),
+            url: "https://example.com/\nFORGED".to_owned(),
+            ..Default::default()
+        });
+        assert!(!line.contains('\n'));
+        assert!(line.contains("redirect=1"));
+        assert!(line.contains("scheme=https"));
     }
 
     #[test]
