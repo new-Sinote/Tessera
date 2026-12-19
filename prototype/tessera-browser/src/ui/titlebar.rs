@@ -72,8 +72,11 @@ impl TesseraApp {
         let brand = ui.interact(
             brand_rect,
             ui.scope_id().with("titlebar_brand"),
-            Sense::click(),
+            Sense::click_and_drag(),
         );
+        if brand.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
         let glyph_size = 16.0;
         let glyph_x = rect.left() + 14.0;
         brand_glyph(
@@ -137,8 +140,13 @@ impl TesseraApp {
             let body = ui.interact(
                 tab_rect,
                 ui.scope_id().with(("tab", tab.id)),
-                Sense::click(),
+                Sense::click_and_drag(),
             );
+            if body.drag_started() {
+                // Grabbing the window by a tab drags the window (the
+                // empty-area drag layer is covered by tab widgets).
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
             let hover_t = ui
                 .ctx()
                 .animate_bool(body.id.with("hover"), body.hovered() && !is_active);
