@@ -146,12 +146,14 @@ impl UiWaker {
         opener_tab_id: u64,
         url: String,
         activate: bool,
+        private: bool,
     ) -> bool {
         self.send(UserEvent::OpenPopupTab {
             tab_id,
             opener_tab_id,
             url,
             activate,
+            private,
         })
     }
 
@@ -339,6 +341,7 @@ pub enum ShellShortcut {
     ZoomReset,
     Print,
     CloseFind,
+    NewPrivateTab,
 }
 
 impl ShellShortcut {
@@ -358,6 +361,7 @@ impl ShellShortcut {
         const VK_B: u32 = 0x42;
         const VK_OEM_COMMA: u32 = 0xBC;
         const VK_F: u32 = 0x46;
+        const VK_N: u32 = 0x4E;
         const VK_P: u32 = 0x50;
         const VK_0: u32 = 0x30;
         const VK_OEM_PLUS: u32 = 0xBB;
@@ -367,6 +371,7 @@ impl ShellShortcut {
             return match virtual_key {
                 VK_TAB if shift => Some(Self::PrevTab),
                 VK_TAB => Some(Self::NextTab),
+                VK_N if shift => Some(Self::NewPrivateTab),
                 VK_L => Some(Self::FocusOmnibox),
                 VK_T => Some(Self::NewTab),
                 VK_W => Some(Self::CloseTab),
@@ -502,6 +507,11 @@ impl Engine {
 
     pub fn download_resume(&self, tab_id: u64, id: u32) {
         cef::download_action(tab_id, id, cef::DownloadAction::Resume);
+    }
+
+    /// Mark a tab private before its browser is created (R1 #10).
+    pub fn set_tab_private(&mut self, tab_id: u64) {
+        self.inner.set_tab_private(tab_id);
     }
 
     pub fn set_find_bar_open(&mut self, open: bool) {

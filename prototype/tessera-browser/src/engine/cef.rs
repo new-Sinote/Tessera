@@ -159,12 +159,14 @@ fn register_popup_shared_state(
     popup_url: &str,
     opener_bounds: Option<(i32, i32, i32, i32)>,
     create_posted: bool,
+    private: bool,
 ) -> Arc<Mutex<SharedState>> {
     let shared = Arc::new(Mutex::new(SharedState {
         expected_url: Some(popup_url.to_owned()),
         last_session_url: Some(popup_url.to_owned()),
         create_posted,
         bounds: opener_bounds,
+        private,
         ..SharedState::default()
     }));
     lock_popup_shared_states().insert(popup_tab_id, Arc::clone(&shared));
@@ -223,6 +225,9 @@ struct SharedState {
     /// has been zoomed; reset on close so recreation re-applies.
     desired_zoom_level: f64,
     applied_zoom_level: Option<f64>,
+    /// Private tab (R1 #10): browser is created in the shared ephemeral
+    /// request context (no persistent cookies/cache/storage).
+    private: bool,
 }
 
 impl Default for SharedState {
@@ -255,6 +260,7 @@ impl Default for SharedState {
             find_bar_open: false,
             desired_zoom_level: 0.0,
             applied_zoom_level: None,
+            private: false,
         }
     }
 }
@@ -546,7 +552,11 @@ wrap_client! {
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(CefDownloadHandler::new(self.tab_id, self.waker.clone()))
+            Some(CefDownloadHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
         }
 
         fn drag_handler(&self) -> Option<DragHandler> {
@@ -1361,6 +1371,7 @@ fn default_download_dir() -> std::path::PathBuf {
 wrap_download_handler! {
     struct CefDownloadHandler {
         tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
     }
 
@@ -1501,6 +1512,9 @@ wrap_download_handler! {
             let complete = item.is_complete() != 0;
             let canceled = item.is_canceled() != 0;
             let interrupted = item.is_interrupted() != 0;
+            // Private tabs: downloads still happen (explicit user
+            // action) but are never recorded or listed — no DB trace.
+            let is_private = lock_state(&self.shared).private;
             if download_probe_enabled() {
                 eprintln!(
                     "DOWNLOAD_PROBE updated tab={} id={} received={} total={} complete={complete} canceled={canceled} interrupted={interrupted}",
@@ -1524,6 +1538,11 @@ wrap_download_handler! {
                 }
             }
             if complete || canceled || interrupted {
+                if is_private {
+                    lock_download_active().remove(&(self.tab_id, item.id()));
+                    self.waker.engine_wake();
+                    return;
+                }
                 lock_download_active().remove(&(self.tab_id, item.id()));
                 // Queue a terminal record for the shell to persist on
                 // the main thread (CEF threads never touch the DB).
@@ -1543,7 +1562,7 @@ wrap_download_handler! {
                     updated_at_ms: download_now_ms(),
                 });
                 self.waker.engine_wake();
-            } else if let Some(callback) = callback {
+            } else if let Some(callback) = callback.filter(|_| !is_private) {
                 // Track in-progress downloads (latest callback wins) so
                 // the downloads page can show progress and offer
                 // pause/resume/cancel.
@@ -2169,15 +2188,27 @@ wrap_request_handler! {
                 OpenUrlAction::CancelOnly => 1,
                 OpenUrlAction::Intercept => {
                     let popup_tab_id = crate::core::allocate_tab_id();
-                    let opener_bounds = lock_state(&self.shared).bounds;
+                    let (opener_bounds, opener_private) = {
+                        let state = lock_state(&self.shared);
+                        (state.bounds, state.private)
+                    };
                     // No CEF-created browser here: the shell create path
                     // builds it after adoption (create_posted=false).
-                    register_popup_shared_state(popup_tab_id, &url, opener_bounds, false);
+                    register_popup_shared_state(
+                        popup_tab_id,
+                        &url,
+                        opener_bounds,
+                        false,
+                        opener_private,
+                    );
                     let activate = disposition != 4; // not NEW_BACKGROUND_TAB
-                    if !self
-                        .waker
-                        .open_popup_tab(popup_tab_id, self.tab_id, url, activate)
-                    {
+                    if !self.waker.open_popup_tab(
+                        popup_tab_id,
+                        self.tab_id,
+                        url,
+                        activate,
+                        opener_private,
+                    ) {
                         // Shell loop gone: roll back the registration so
                         // it cannot leak; the navigation is still canceled.
                         cleanup_popup_registration(popup_tab_id);
@@ -2989,11 +3020,19 @@ wrap_life_span_handler! {
             } else {
                 url
             };
-            let opener_bounds = lock_state(&self.shared).bounds;
+            let (opener_bounds, opener_private) = {
+                let state = lock_state(&self.shared);
+                (state.bounds, state.private)
+            };
             // CEF is creating this browser now; reconcile must not queue
             // a second creation for the adopted tab.
-            let popup_shared =
-                register_popup_shared_state(popup_tab_id, &popup_url, opener_bounds, true);
+            let popup_shared = register_popup_shared_state(
+                popup_tab_id,
+                &popup_url,
+                opener_bounds,
+                true,
+                opener_private,
+            );
             lock_popup_pending().insert(popup_id, (popup_tab_id, self.tab_id));
             // CEF creates the popup browser (preserving window.opener and
             // postMessage) using this dedicated client with its own state —
@@ -3024,8 +3063,13 @@ wrap_life_span_handler! {
                 *info = child;
             }
             let activate = disposition != 4; // not NEW_BACKGROUND_TAB
-            self.waker
-                .open_popup_tab(popup_tab_id, self.tab_id, popup_url, activate);
+            self.waker.open_popup_tab(
+                popup_tab_id,
+                self.tab_id,
+                popup_url,
+                activate,
+                opener_private,
+            );
             0
         }
 
@@ -3599,6 +3643,24 @@ wrap_task! {
     }
 }
 
+/// Shared ephemeral request context for private tabs (R1 #10):
+/// no persistent cookies, empty cache path (in-memory). Created
+/// lazily on the CEF UI thread (first private browser creation);
+/// clones are refcounted wrappers.
+static PRIVATE_CONTEXT: OnceLock<Option<RequestContext>> = OnceLock::new();
+
+fn private_request_context() -> Option<RequestContext> {
+    PRIVATE_CONTEXT
+        .get_or_init(|| {
+            let settings = RequestContextSettings {
+                persist_session_cookies: 0,
+                ..Default::default()
+            };
+            request_context_create_context(Some(&settings), None)
+        })
+        .clone()
+}
+
 fn create_browser(
     tab_id: u64,
     shared: &Arc<Mutex<SharedState>>,
@@ -3606,14 +3668,15 @@ fn create_browser(
     url: &str,
     waker: &UiWaker,
 ) {
-    {
+    let is_private = {
         let state = lock_state(shared);
         // Load errors must not block (re)creation of a not-yet-created
         // browser; creation failures live in create_error instead.
         if state.closed || state.created || state.hwnd.is_some() {
             return;
         }
-    }
+        state.private
+    };
 
     let runtime = RuntimeStyle::ALLOY;
     let window_info = WindowInfo {
@@ -3641,13 +3704,32 @@ fn create_browser(
     );
     let url_string = CefString::from(url);
     let browser_settings = BrowserSettings::default();
+    let mut private_context = if is_private {
+        match private_request_context() {
+            Some(context) => Some(context),
+            None => {
+                // Fail closed: never fall back to the persistent global
+                // context for a private tab.
+                let mut state = lock_state(shared);
+                if !state.created {
+                    state.create_error = Some("private browsing context unavailable".to_owned());
+                    state.create_posted = false;
+                }
+                drop(state);
+                waker.engine_wake();
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let result = browser_host_create_browser(
         Some(&window_info),
         Some(&mut client),
         Some(&url_string),
         Some(&browser_settings),
         None,
-        None,
+        private_context.as_mut(),
     );
     if result == 0 {
         let mut state = lock_state(shared);
@@ -3802,6 +3884,9 @@ pub struct CefEngine {
     parent_hwnd: isize,
     waker: UiWaker,
     tabs: HashMap<u64, CefTab>,
+    /// Tab ids marked private by the shell before their engine entry
+    /// exists (applied at registration, which may lag a frame).
+    pending_private: Vec<u64>,
     active_tab: Option<u64>,
     focus: FocusState,
     window_title: String,
@@ -3824,12 +3909,34 @@ impl CefEngine {
             parent_hwnd,
             waker,
             tabs: HashMap::new(),
+            pending_private: Vec::new(),
             active_tab: None,
             focus: FocusState::new(),
             window_title: "Tessera".to_owned(),
             last_focus_epoch: 0,
             shutting_down: false,
         })
+    }
+
+    /// Mark a shell tab private (R1 #10). Applied immediately when the
+    /// engine entry exists, otherwise at registration in reconcile.
+    /// Must be called before the tab's browser is created to take
+    /// effect for that browser.
+    pub fn set_tab_private(&mut self, tab_id: u64) {
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            lock_state(&tab.shared).private = true;
+        } else if !self.pending_private.contains(&tab_id) {
+            self.pending_private.push(tab_id);
+        }
+    }
+
+    fn take_pending_private(&mut self, tab_id: u64) -> bool {
+        if let Some(index) = self.pending_private.iter().position(|id| *id == tab_id) {
+            self.pending_private.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn display_version(&self) -> String {
@@ -3909,6 +4016,9 @@ impl CefEngine {
         let active_id = active.map(|(id, _)| id);
         let mut changed = false;
 
+        // Drop pending-private marks for tabs that no longer exist
+        // (e.g. closed while still an internal page, never registered).
+        self.pending_private.retain(|id| valid_tabs.contains(id));
         let removed: Vec<u64> = self
             .tabs
             .keys()
@@ -3929,6 +4039,9 @@ impl CefEngine {
         for id in valid_tabs {
             if !self.tabs.contains_key(id) {
                 if let Some(shared) = take_popup_shared(*id) {
+                    if self.take_pending_private(*id) {
+                        lock_state(&shared).private = true;
+                    }
                     self.tabs.insert(*id, CefTab { shared });
                     changed = true;
                 }
@@ -3999,6 +4112,9 @@ impl CefEngine {
                                 ..SharedState::default()
                             }))
                         });
+                        if self.take_pending_private(tab_id) {
+                            lock_state(&shared).private = true;
+                        }
                         let tab = CefTab { shared };
                         self.tabs.insert(tab_id, tab);
                         changed = true;
@@ -4506,6 +4622,7 @@ impl CefEngine {
     /// Drop a tab, marking its CEF browser closed and closing it on the CEF UI
     /// thread.
     fn drop_tab(&mut self, id: u64) {
+        self.pending_private.retain(|pending| *pending != id);
         if let Some(tab) = self.tabs.remove(&id) {
             {
                 let mut state = lock_state(&tab.shared);

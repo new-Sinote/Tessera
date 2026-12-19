@@ -44,6 +44,7 @@ pub enum UserEvent {
         opener_tab_id: u64,
         url: String,
         activate: bool,
+        private: bool,
     },
     PageClosedTab(u64),
     JsDialog(crate::engine::JsDialogEvent),
@@ -122,7 +123,8 @@ impl ApplicationHandler<UserEvent> for App {
                 opener_tab_id,
                 url,
                 activate,
-            } => runtime.on_open_popup_tab(tab_id, opener_tab_id, url, activate),
+                private,
+            } => runtime.on_open_popup_tab(tab_id, opener_tab_id, url, activate, private),
             UserEvent::PageClosedTab(tab_id) => runtime.on_page_closed_tab(tab_id),
             UserEvent::JsDialog(event) => runtime.on_js_dialog(event),
             UserEvent::JsDialogCancelled(request_id) => runtime.on_js_dialog_cancelled(request_id),
@@ -245,9 +247,22 @@ impl Runtime {
         self.window.request_redraw();
     }
 
-    fn on_open_popup_tab(&mut self, tab_id: u64, opener_tab_id: u64, url: String, activate: bool) {
-        self.app
-            .handle_open_popup_tab(&self.egui.egui_ctx, tab_id, opener_tab_id, url, activate);
+    fn on_open_popup_tab(
+        &mut self,
+        tab_id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+        private: bool,
+    ) {
+        self.app.handle_open_popup_tab(
+            &self.egui.egui_ctx,
+            tab_id,
+            opener_tab_id,
+            url,
+            activate,
+            private,
+        );
         self.window.request_redraw();
     }
 

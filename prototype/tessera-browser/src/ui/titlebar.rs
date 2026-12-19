@@ -207,8 +207,17 @@ impl TesseraApp {
                 mix(p.text_secondary, p.text_primary, hover_t)
             };
             if title_max_w >= 8.0 {
-                let shown =
-                    widgets::ellipsize(ui.painter(), &tab.title, title_font.clone(), title_max_w);
+                let display_title = if tab.private {
+                    format!("{} · private", tab.title)
+                } else {
+                    tab.title.clone()
+                };
+                let shown = widgets::ellipsize(
+                    ui.painter(),
+                    &display_title,
+                    title_font.clone(),
+                    title_max_w,
+                );
                 if !shown.is_empty() {
                     let galley = ui.painter().layout_no_wrap(shown, title_font, title_color);
                     ui.painter().galley(

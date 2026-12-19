@@ -820,13 +820,32 @@ model, like other shell shortcuts); downloaded `safe.txt` listed
 active tab (Downloads) and all DB content were restored. 76 unit
 tests pass (8 new storage + session blob round-trip/garbage cases).
 
-Deferred within R1: per-profile/private request contexts (#10) —
-needs per-tab CEF request-context plumbing through browser creation
-plus a private-window UX in the shell; scheduled as its own task
-after R1 core. Clear-browsing-data and import/export likewise not
-yet built. Test artifacts were removed from the real profile dir
-after verification (the known-folder `APPDATA` is not overridable,
-so live tests write the real `profile.db`).
+Private request contexts (#10) landed after R1 core (see below).
+Clear-browsing-data and import/export likewise not yet built. Test
+artifacts were removed from the real profile dir after verification
+(the known-folder `APPDATA` is not overridable, so live tests write
+the real `profile.db`).
+
+## R1 #10: private tabs with ephemeral request context (2026-12-19)
+
+Ctrl+Shift+N (also forwarded from page focus) opens a private tab:
+`Tab.private` + engine `SharedState.private`, applied before browser
+creation via a pending-private set in the engine (registration may
+lag a frame). `create_browser` passes a shared singleton
+`cef_request_context_create_context` (empty cache path,
+`persist_session_cookies = 0`) for private tabs — cookies/cache/
+storage live only in memory for that context. Private tabs are
+excluded from history recording, bookmarks (guarded with a toast),
+download recording/active-tracking, and the session blob (filtered
+at serialize time with active-index remap). Popups inherit privacy
+from the opener (both CEF-created and shell-intercepted paths).
+Tab strip shows a "· private" suffix.
+
+**Live-verified (bundled build):** Ctrl+Shift+N → tab badge visible,
+example.com loads in the private tab, `visits` table stays empty,
+and the persisted session blob after close contains only the six
+starter tabs (private tab excluded). 80 unit tests pass (incl.
+private-exclusion round-trip).
 
 ## R2: navigation scheme allowlist in on_before_browse (2026-12-19)
 

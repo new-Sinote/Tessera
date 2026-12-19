@@ -126,6 +126,9 @@ pub struct PermissionPromptRequest {
     pub(super) origin: String,
     pub(super) permissions: u32,
     pub(super) media: bool,
+    /// Prompt came from a private tab: never consult or persist
+    /// decisions (memory or DB) for it.
+    pub(super) private: bool,
     pub(super) focus_given: bool,
 }
 
@@ -416,6 +419,9 @@ impl TesseraApp {
         let Some(tab) = self.session.active_tab() else {
             return;
         };
+        if tab.private {
+            return;
+        }
         if self
             .last_recorded_visit
             .as_ref()
@@ -528,6 +534,20 @@ impl TesseraApp {
         self.show_toast(ctx, "Settings restored to defaults", ToastKind::Info);
     }
 
+    /// Ctrl+Shift+N: open a private tab (ephemeral request context;
+    /// not recorded in history/bookmarks/session — see core::Tab).
+    pub(super) fn new_private_tab(&mut self, ctx: &Context) {
+        let id = self.session.new_private_tab();
+        self.engine.set_tab_private(id);
+        self.refresh_omnibox_from_tab();
+        self.focus_omnibox = true;
+        self.show_toast(
+            ctx,
+            "Private tab: nothing is saved to history or this device's profile.",
+            ToastKind::Info,
+        );
+    }
+
     pub(super) fn new_tab(&mut self, ctx: &Context, focus_omnibox: bool) {
         let _ = self.session.new_tab();
         self.refresh_omnibox_from_tab();
@@ -545,9 +565,13 @@ impl TesseraApp {
         opener_tab_id: u64,
         url: String,
         activate: bool,
+        private: bool,
     ) {
         self.session
-            .open_popup_tab(tab_id, opener_tab_id, url, activate);
+            .open_popup_tab(tab_id, opener_tab_id, url, activate, private);
+        if private {
+            self.engine.set_tab_private(tab_id);
+        }
         self.refresh_omnibox_from_tab();
         if activate {
             self.focus_omnibox = false;
@@ -614,9 +638,21 @@ impl TesseraApp {
     /// Queue a permission prompt from the engine, or answer it silently
     /// from this session's in-memory decisions when one already exists
     /// for the exact (origin, mask) pair.
+    fn tab_is_private(&self, tab_id: u64) -> bool {
+        self.session
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .any(|tab| tab.id == tab_id && tab.private)
+    }
+
     pub(crate) fn handle_permission_prompt(&mut self, ctx: &Context, event: PermissionPromptEvent) {
+        // Private tabs never consult or persist decisions (memory or
+        // DB): an answer given there must not pre-grant later normal
+        // tabs, and prior normal decisions must not leak in silently.
+        let private = self.tab_is_private(event.tab_id);
         let key = (event.origin.clone(), event.media, event.permissions);
-        if !event.origin.is_empty() {
+        if !private && !event.origin.is_empty() {
             if let Some(allowed) = self.permission_decisions.get(&key).copied() {
                 self.engine.answer_permission_prompt(
                     event.request_id,
@@ -659,6 +695,7 @@ impl TesseraApp {
             origin: event.origin,
             permissions: event.permissions,
             media: event.media,
+            private,
             focus_given: is_active,
         });
         if is_active {
@@ -753,7 +790,7 @@ impl TesseraApp {
         let Some(req) = self.permission_prompts.remove(index) else {
             return;
         };
-        if store_decision && !req.origin.is_empty() {
+        if store_decision && !req.origin.is_empty() && !req.private {
             self.permission_decisions
                 .insert((req.origin.clone(), req.media, req.permissions), allowed);
             let kind = if req.media { 1 } else { 0 };
@@ -1362,7 +1399,11 @@ impl TesseraApp {
                 self.answer_context_menu_by_id(req.request_id, Some(0));
             }
             MenuAction::OpenLink => {
-                self.session.new_tab_with_url(req.link_url.clone());
+                let private = self.tab_is_private(req.tab_id);
+                let id = self.session.new_tab_with_url(req.link_url.clone(), private);
+                if private {
+                    self.engine.set_tab_private(id);
+                }
                 self.refresh_omnibox_from_tab();
                 self.answer_context_menu_by_id(req.request_id, Some(0));
             }
@@ -1377,7 +1418,13 @@ impl TesseraApp {
                 self.answer_context_menu_by_id(req.request_id, Some(0));
             }
             MenuAction::OpenImage => {
-                self.session.new_tab_with_url(req.source_url.clone());
+                let private = self.tab_is_private(req.tab_id);
+                let id = self
+                    .session
+                    .new_tab_with_url(req.source_url.clone(), private);
+                if private {
+                    self.engine.set_tab_private(id);
+                }
                 self.refresh_omnibox_from_tab();
                 self.answer_context_menu_by_id(req.request_id, Some(0));
             }
@@ -1519,6 +1566,7 @@ impl TesseraApp {
             ShellShortcut::ZoomReset => self.reset_zoom(ctx),
             ShellShortcut::Print => self.print_active(ctx),
             ShellShortcut::CloseFind => self.close_find_bar(),
+            ShellShortcut::NewPrivateTab => self.new_private_tab(ctx),
         }
         ctx.request_repaint();
     }
@@ -1542,6 +1590,7 @@ impl TesseraApp {
             zoom_reset,
             print_page,
             close_find,
+            new_private,
         ) = ctx.input_mut(|input| {
             let prev = input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
             let next = input.consume_key(Modifiers::CTRL, Key::Tab);
@@ -1568,6 +1617,7 @@ impl TesseraApp {
                 input.consume_key(Modifiers::CTRL, Key::Num0),
                 input.consume_key(Modifiers::CTRL, Key::P),
                 close_find,
+                input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::N),
             )
         });
 
@@ -1623,6 +1673,9 @@ impl TesseraApp {
         }
         if print_page {
             self.print_active(ctx);
+        }
+        if new_private {
+            self.new_private_tab(ctx);
         }
     }
 
@@ -1684,6 +1737,10 @@ impl TesseraApp {
             return;
         };
         if tab.url.starts_with("tessera://") || tab.url.is_empty() || tab.url == "about:blank" {
+            return;
+        }
+        if tab.private {
+            self.show_toast(ctx, "Private tabs are not bookmarked.", ToastKind::Warning);
             return;
         }
         let Some(store) = &mut self.profile else {

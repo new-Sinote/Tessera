@@ -357,6 +357,9 @@ pub struct Tab {
     /// CEF zoom level for this tab (0.0 = 100%); persisted in the
     /// session blob and applied on activation.
     pub zoom_level: f64,
+    /// Private tab (R1 #10): browser runs in an ephemeral CEF request
+    /// context; excluded from history/bookmarks/session persistence.
+    pub private: bool,
     engine_name: &'static str,
 }
 
@@ -410,6 +413,7 @@ impl Tab {
             history: vec![url],
             history_index: 0,
             zoom_level: 0.0,
+            private: false,
             engine_name,
         }
     }
@@ -566,6 +570,18 @@ impl Session {
         self.spaces.iter().map(|space| space.tabs.len()).sum()
     }
 
+    /// Opens a fresh private New Tab in the active Space and selects it.
+    pub fn new_private_tab(&mut self) -> u64 {
+        let id = allocate_tab_id();
+        let engine_name = self.engine_name;
+        let mut tab = Tab::new(id, NEWTAB_URL.to_owned(), engine_name);
+        tab.private = true;
+        let space = self.active_space_mut();
+        space.tabs.push(tab);
+        space.active_tab = space.tabs.len().saturating_sub(1);
+        id
+    }
+
     /// Opens a fresh New Tab in the active Space and selects it.
     pub fn new_tab(&mut self) -> u64 {
         let id = allocate_tab_id();
@@ -582,7 +598,14 @@ impl Session {
     /// `id` was allocated engine-side (see `allocate_tab_id`); duplicate ids
     /// are ignored. The popup tab is selected only when `activate` is set
     /// (foreground dispositions); background popups stay unselected.
-    pub fn open_popup_tab(&mut self, id: u64, opener_tab_id: u64, url: String, activate: bool) {
+    pub fn open_popup_tab(
+        &mut self,
+        id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+        private: bool,
+    ) {
         if self
             .spaces
             .iter()
@@ -602,19 +625,25 @@ impl Session {
         if activate {
             self.active_space = space_index;
         }
-        space.tabs.push(Tab::new(id, url, engine_name));
+        let mut tab = Tab::new(id, url, engine_name);
+        tab.private = private;
+        space.tabs.push(tab);
         if activate {
             space.active_tab = space.tabs.len().saturating_sub(1);
         }
     }
 
     /// Opens a new tab at `url` in the active Space and selects it
-    /// (context-menu "Open link in new tab").
-    pub fn new_tab_with_url(&mut self, url: String) -> u64 {
+    /// (context-menu "Open link in new tab"). `private` inherits the
+    /// source tab's privacy (context-menu opens from a private tab
+    /// stay private).
+    pub fn new_tab_with_url(&mut self, url: String, private: bool) -> u64 {
         let id = allocate_tab_id();
         let engine_name = self.engine_name;
+        let mut tab = Tab::new(id, url, engine_name);
+        tab.private = private;
         let space = self.active_space_mut();
-        space.tabs.push(Tab::new(id, url, engine_name));
+        space.tabs.push(tab);
         space.active_tab = space.tabs.len().saturating_sub(1);
         id
     }
@@ -822,33 +851,51 @@ impl Session {
 /// the JSON blob stored in the profile DB. Tab ids are process-local
 /// and intentionally not persisted; restore allocates fresh ones.
 pub fn serialize_session(session: &Session) -> String {
+    // Private tabs are session-only: excluded from the blob entirely
+    // (and spaces left empty by the filter are dropped). The stored
+    // active_tab index is recomputed over the kept tabs.
+    let mut active_space_out = 0_usize;
+    let mut kept_space_count = 0_usize;
     let spaces: Vec<serde_json::Value> = session
         .spaces
         .iter()
-        .map(|space| {
+        .enumerate()
+        .filter_map(|(space_index, space)| {
             let color = match space.color {
                 SpaceColor::Amber => "amber",
                 SpaceColor::Teal => "teal",
                 SpaceColor::Violet => "violet",
             };
-            serde_json::json!({
+            let kept: Vec<&Tab> = space.tabs.iter().filter(|tab| !tab.private).collect();
+            if kept.is_empty() {
+                return None;
+            }
+            if space_index == session.active_space {
+                active_space_out = kept_space_count;
+            }
+            kept_space_count += 1;
+            let active_tab = space
+                .active_tab()
+                .and_then(|active| kept.iter().position(|tab| tab.id == active.id))
+                .unwrap_or(0);
+            Some(serde_json::json!({
                 "name": space.name,
                 "color": color,
                 "description": space.description,
-                "active_tab": space.active_tab,
-                "tabs": space.tabs.iter().map(|tab| serde_json::json!({
+                "active_tab": active_tab,
+                "tabs": kept.iter().map(|tab| serde_json::json!({
                     "url": tab.url,
                     "title": tab.title,
                     "history": tab.history,
                     "history_index": tab.history_index,
                     "zoom_level": tab.zoom_level,
                 })).collect::<Vec<_>>(),
-            })
+            }))
         })
         .collect();
     serde_json::json!({
         "v": 1,
-        "active_space": session.active_space,
+        "active_space": active_space_out,
         "spaces": spaces,
     })
     .to_string()
@@ -925,6 +972,7 @@ pub fn restore_session(blob: &str) -> Option<Session> {
                 history,
                 history_index,
                 zoom_level,
+                private: false,
                 engine_name: "CEF",
             });
         }
@@ -999,6 +1047,38 @@ mod tests {
     use super::*;
 
     const TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
+
+    #[test]
+    fn private_tabs_are_excluded_from_session_blob() {
+        let mut session = Session::starter();
+        session.new_private_tab();
+        let blob = serialize_session(&session);
+        assert!(
+            !blob.contains("private"),
+            "blob leaked private marker: {blob}"
+        );
+        let restored = restore_session(&blob).expect("restores without private tab");
+        assert_eq!(restored.total_tabs(), session.total_tabs() - 1);
+        assert!(restored
+            .spaces
+            .iter()
+            .flat_map(|s| &s.tabs)
+            .all(|t| !t.private));
+    }
+
+    #[test]
+    fn serialize_remaps_active_space_when_earlier_space_dropped() {
+        let mut session = Session::starter();
+        // Make the first space all-private so it drops out entirely.
+        for tab in &mut session.spaces[0].tabs {
+            tab.private = true;
+        }
+        session.active_space = 1;
+        let blob = serialize_session(&session);
+        let restored = restore_session(&blob).expect("restores");
+        assert_eq!(restored.active_space(), &restored.spaces[0]);
+        assert_eq!(restored.spaces[0].name, "Research");
+    }
 
     #[test]
     fn zoom_steps_through_standard_percents() {
@@ -1329,6 +1409,7 @@ mod tests {
             opener_id,
             "https://example.com/popup".to_owned(),
             true,
+            false,
         );
         assert_eq!(
             session.active_space, 1,
@@ -1347,12 +1428,19 @@ mod tests {
             opener_id,
             "https://example.com/other".to_owned(),
             true,
+            false,
         );
         assert_eq!(session.spaces[1].tabs.len(), 3);
         // Background popup does not steal activation.
         let bg_id = allocate_tab_id();
         session.switch_space(0);
-        session.open_popup_tab(bg_id, opener_id, "https://example.com/bg".to_owned(), false);
+        session.open_popup_tab(
+            bg_id,
+            opener_id,
+            "https://example.com/bg".to_owned(),
+            false,
+            false,
+        );
         assert_eq!(session.active_space, 0);
         assert_eq!(session.spaces[1].tabs.len(), 4);
     }
@@ -1361,7 +1449,7 @@ mod tests {
     fn new_tab_with_url_opens_selected_tab_at_url() {
         let mut session = Session::starter();
         let before = session.active_space().tabs.len();
-        let id = session.new_tab_with_url("https://example.com/linked".to_owned());
+        let id = session.new_tab_with_url("https://example.com/linked".to_owned(), false);
         let space = session.active_space();
         assert_eq!(space.tabs.len(), before + 1);
         assert_eq!(space.tabs[space.active_tab].id, id);
