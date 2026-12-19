@@ -67,7 +67,13 @@ All access dates are **2026-12-17** unless stated otherwise. Release dates, star
 | [VIVALDI_RESEARCH.md](research/VIVALDI_RESEARCH.md) | Vivaldi | Customization benchmark (stacks, workspaces, command chains, hibernation); closed HTML/JS UI over Chromium. |
 | [ARC_RESEARCH.md](research/ARC_RESEARCH.md) | Arc | Primary UX inspiration (Spaces, sidebar, command bar, splits); sunset 2026-12-22, cautionary tale on closed platforms. |
 | [DIA_RESEARCH.md](research/DIA_RESEARCH.md) | Dia | Chromium-based successor to Arc; work-oriented UX inspiration; proprietary engine is not reusable. |
-| [ZEN_RESEARCH.md](research/ZEN_RESEARCH.md) | Zen Browser | Firefox fork; calm design, Workspaces, Compact Mode, Glance, Split View, Zen Mods; UI inspiration. |
+| [ZEN_RESEARCH.md](research/ZEN_RESEARCH.md) | Zen Browser | Firefox fork; calm design, Workspaces, Compact Mode, Glance, Split View, Zen Mods; UI inspiration. Refreshed 2026-12-19 (1.27.1b / Firefox 162.0.1). |
+| [MAGNETITE_RESEARCH.md](research/MAGNETITE_RESEARCH.md) | Magnetite | Closest architectural peer: Rust shell on its own CEF build; Spaces, 4-pane split, archive-on-close, unloading, per-Space logins, E2E sync. EUPL-1.2 - ideas only. |
+| [OYA_RESEARCH.md](research/OYA_RESEARCH.md) | Oya | Two same-named projects: `Jatwaa/oya-browser` (egui + WebView2, MIT/Apache, security-first shell: Hello consent gates, sealed settings, DPAPI vault) and the org Oya AI-agent product (context only). |
+| [WOVEN_RESEARCH.md](research/WOVEN_RESEARCH.md) | Woven | Arc-style ungoogled-chromium + GPUI Rust UI; Windows uses chrome.exe + Browser.dll (same bootstrap pattern we ship); agent threads with permission modes. GPL-3.0 - ideas only. |
+| [IMC_BROWSE_RESEARCH.md](research/IMC_BROWSE_RESEARCH.md) | IMC-Browse | Practical Windows CEF browser: sandbox, hibernation, ghost tabs, extensions, signed updates; also bootstrap+DLL layout. Unlicensed - ideas only. |
+| [FLOORP_RESEARCH.md](research/FLOORP_RESEARCH.md) | Floorp | Firefox fork with signed installer, notarized macOS, broad packaging, sponsorship model; release-engineering reference. MPL-2.0. |
+| [FERRITE_RUSTCHROME_RESEARCH.md](research/FERRITE_RUSTCHROME_RESEARCH.md) | Ferrite / RustChrome | Lightweight implementations: Ferrite (from-scratch Rust engine, GPUI, no licence); RustChrome (MIT shell on WebKitGTK/WebView2, privacy-by-default, claim-by-claim verification docs). |
 | [QUTEBROWSER_RESEARCH.md](research/QUTEBROWSER_RESEARCH.md) | qutebrowser | Included to study its very low RAM usage/memory behaviour as a QtWebEngine browser; not a UI or keyboard inspiration. |
 
 ### Technical research

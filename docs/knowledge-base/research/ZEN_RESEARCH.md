@@ -1,7 +1,22 @@
 # Zen Browser - Competitive Research
 
-**Accessed:** 2026-12-17
-**Labels:** **[Verified]** = checked against official site/repo/release notes on 2026-12-17. **[Project claim]** = stated by Zen. **[Interpretation]** = our analysis.
+**Accessed:** 2026-12-17; **refreshed 2026-12-19** (release notes re-read from zen-browser.app/release-notes)
+**Labels:** **[Verified]** = checked against official site/repo/release notes. **[Project claim]** = stated by Zen. **[Interpretation]** = our analysis.
+
+## Refresh 2026-12-19 (what changed since the first pass)
+
+- **Current version: 1.27.1b (2026-12-19), on Firefox 162.0.1.** 1.27b shipped 2026-12-16; 1.26b (the version recorded below) shipped 2026-12-08 on Firefox 162.0. The project still labels builds beta and ships rapid releases. **[Verified]**
+- **New features now shipped or in beta:**
+  - **Integrations (1.27b):** hovering a pinned tab/Essential shows live previews (Google Calendar events, Gmail unread, Notion pages, Figma files, GitHub PR checks) and can act from the preview, using each tab's own session; per-integration switches. **[Project claim]**
+  - **Site search:** type a site name/address and press Tab in the address bar. **[Project claim]**
+  - **Split views can be pinned to Essentials** as one tile. **[Project claim]**
+  - **Pin to Folder** from the command bar; library-wide tab moves; rename-tab shortcut. **[Project claim]**
+  - **Space locking (1.26b):** lock a Space behind Touch ID / Windows Hello / PIN; relocks on sleep or 5 min idle. **[Project claim]**
+  - **Split view rework (1.26b):** per-pane toolbars, stacked or side-by-side, separate panes, page-tinted toolbars. **[Project claim]**
+  - **Developer Mode (1.26b):** localhost pages get a URL toolbar with Inspector/Console/Network quick access. **[Project claim]**
+  - **Little Zen (1.25b):** a small always-available window for quick lookups; **own settings window** replacing Firefox's preferences page; **Library** page (1.23b) for history/media/downloads/spaces. **[Project claim]**
+  - Reliability work directly relevant as lessons: session-backup recovery, tabs in split/glance views not being unloaded when memory is low, new-tab-page preload skipping for memory. **[Project claim]**
+- **Correction to the Rust premise:** Zen is a Firefox fork - its chrome code is JavaScript/TypeScript/CSS on top of Mozilla's C++ engine. There is **no Rust engineering in Zen to learn from**; its value to us is purely UX/product/process. **[Verified/Interpretation]**
 
 ## What it is
 
@@ -25,7 +40,7 @@ GitHub API and official site, 2026-12-17:
 - **Preferences/mods:** Zen exposes many UI behaviors as preferences and **Zen Mods**, CSS-based customizations installed from a community mods marketplace. Firefox themes are not supported; extensions come from addons.mozilla.org. **[Verified per summary from Zen docs]**
 - **Release relationship to Firefox:** Zen 1.26b is based on Firefox 162.0, showing it tracks Firefox releases closely. **[Verified from release notes]**
 
-Building on Firefox gives Zen years of web compatibility and extensions for free; the cost is inheriting a large C++ codebase and Mozilla's release cadence. For us, Zen is a pattern for shell/UX, not an engine choice: our engine is Servo. **[Interpretation]**
+Building on Firefox gives Zen years of web compatibility and extensions for free; the cost is inheriting a large C++ codebase and Mozilla's release cadence. For us, Zen is a pattern for shell/UX, not an engine choice: our engine is CEF (Chromium). **[Interpretation]**
 
 ## Features (official descriptions)
 
@@ -74,7 +89,7 @@ Zen is arguably the closest UX template for our desired look and feel. Adopt the
 
 ## What not to copy
 
-- Do not fork Firefox or embed Gecko. Build the shell in Rust on Servo.
+- Do not fork Firefox or embed Gecko. Build the shell in Rust on CEF.
 - Do not imitate Zen's trade dress; build an original identity inspired by its calmness.
 - Do not make CSS mods execute arbitrary unsafe code in the privileged shell; keep them declarative, sandboxed, and validated. **[Recommendation, stronger than Zen's own model]**
 - Do not ship beta-only churn to mainstream users without stable channels.
@@ -86,6 +101,6 @@ MPL-2.0 for Zen's own code (and Firefox's MPL-2.0 for inherited code). If we reu
 ## Sources
 
 - Zen official site: https://zen-browser.app/ (accessed 2026-12-17)
-- Zen release notes: https://zen-browser.app/release-notes/ (1.26b dated 8 December 2026; 1.27t Twilight, accessed 2026-12-17)
+- Zen release notes: https://zen-browser.app/release-notes/ (1.26b 2026-12-08; 1.27b 2026-12-16; 1.27.1b 2026-12-19 - refreshed 2026-12-19)
 - Zen GitHub repository: https://github.com/zen-browser/desktop (README on `dev`; accessed 2026-12-17)
-- GitHub API metadata and latest release 1.26b (queried 2026-12-17)
+- GitHub API metadata and latest release (queried 2026-12-17)
