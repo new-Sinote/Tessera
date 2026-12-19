@@ -43,21 +43,29 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
   windowed native child HWND per web tab inside the content rect,
   `multi_threaded_message_loop=1`, helper processes are the same exe
   (`--type=...`), profile/cache at `%LOCALAPPDATA%\Tessera\cef-cache`.
-  Deliberate prototype compromises: `no_sandbox=1` and `--disable-gpu`
-  appended (GPU helper crashed `0x80000003` in the test environment) — see
-  traps below. `--engine` accepts only `cef`/`chromium`/omitted; `servo` and
-  `webview2` fail with explicit removal errors (never silent substitution).
-- **Delivered exe:** `docs/prototype/bin/tessera-browser.exe` (8,838,144 bytes
-  at last build) **plus CEF runtime files beside it** (~443 MB total;
-  `libcef.dll` alone is 302 MB, over GitHub's limit — all of `bin/` runtime
-  artifacts are gitignored and rebuilt with `cargo build --release`).
+  Sandbox is ON in the bundled layout (bootstrap.exe +
+  `tessera_browser.dll`, `sandbox` default feature; child command
+  lines verified free of `--no-sandbox`); `--no-default-features`
+  builds the plain binary with `no_sandbox=1` as escape hatch.
+  Hardware GPU is attempted by default (`--disable-gpu` only with
+  `TESSERA_DISABLE_GPU=1`). `--engine` accepts only `cef`/`chromium`/
+  omitted; `servo` and `webview2` fail with explicit removal errors
+  (never silent substitution).
+- **Delivered bundle:** `docs/prototype/bin/tessera_browser.exe`
+  (CEF bootstrap) + `tessera_browser.dll` client + CEF runtime files
+  (~443 MB total; `libcef.dll` alone is 302 MB, over GitHub's limit —
+  all of `bin/` runtime artifacts are gitignored; rebuild with
+  `cargo build --release` + `docs/prototype/bundle-sandbox.ps1 -Release`).
 
 ## Architecture map (`prototype/tessera-browser/src/`)
 
-- `main.rs` — winit event loop + `Runtime` (window, `WindowGl`, `EguiGlow`,
-  `TesseraApp`); paint = make-current → egui run → focus/IME/cursor sync →
-  paint → swap buffers; `Drop` order: egui destroy → engine shutdown.
-  `#![deny(unsafe_code)]` at crate root.
+- `lib.rs`/`app.rs`/`main.rs` — `lib.rs` declares the modules and the
+  sandbox `RunWinMain` export; `app.rs` holds the winit event loop +
+  `Runtime` (window, `WindowGl`, `EguiGlow`, `TesseraApp`); paint =
+  make-current → egui run → focus/IME/cursor sync → paint → swap
+  buffers; `Drop` order: egui destroy → engine shutdown. `main.rs` is
+  a thin bin (direct run with `--no-default-features`, placeholder
+  error under the sandbox feature). `#![deny(unsafe_code)]` at lib root.
 - `gl_context.rs` — glutin WGL/EGL context + surface + `glow` handle
   (`#[allow(unsafe_code)]`, `// SAFETY:` per block). Replaced Servo's
   `WindowRenderingContext` in the CEF pivot.
@@ -93,7 +101,9 @@ cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 $env:HTTP_PROXY=$null; $env:HTTPS_PROXY=$null; $env:ALL_PROXY=$null   # + lowercase variants
 cd prototype\tessera-browser
 cargo build --offline --release
-.\target\release\tessera-browser.exe   # CEF runtime DLLs land beside it automatically
+powershell -File ..\..\docs\prototype\bundle-sandbox.ps1 -Release
+.\target\bundled-release\tessera_browser.exe   # sandboxed bundle (bootstrap + client DLL)
+# Plain direct binary (unsandboxed escape hatch): cargo build --offline --no-default-features
 ```
 
 - Toolchain: `rust-version = "1.95"`, verified with rustc/cargo 1.100.1.
@@ -110,7 +120,7 @@ Gate after any code change, from `prototype/tessera-browser` (VS env loaded):
 ```sh
 cargo fmt --check
 cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline        # 52 tests at last count
+cargo test --offline        # 79 tests at last count
 cargo build --offline --release
 ```
 
@@ -164,12 +174,13 @@ running user instance). Never claim untested results; never weaken tests.
   the top-level parent, wait `on_before_close`, then `cef::shutdown()` on the
   main thread. 5s fallback logs + `process::exit(0)` (exit code is always 0;
   clean path is usual but racy in release — pre-existing).
-- **Known limits:** sandbox off + `--disable-gpu` (software compositing in
-  the test env; GPU path untested elsewhere); no `on_before_popup` handling
+- **Known limits:** plain-binary builds (`--no-default-features`) run
+  unsandboxed — use the bundled layout for sandboxing; GPU path
+  verified on the dev machine only; no `on_before_popup` handling
   (genuine `window.open` flows untested); no AccessKit page tree; tab title
   can lag the page title after link navigations (cosmetic); IME/150% scaling
-  untested; no storage/downloads/extensions/media; **do not enter real
-  passwords** in this prototype while the sandbox is off.
+  untested; no extensions/media yet (storage/downloads now exist, R1);
+  plain-binary builds are unsandboxed — prefer the bundled layout.
 
 ## Repo map
 

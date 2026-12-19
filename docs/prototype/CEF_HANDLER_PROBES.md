@@ -868,7 +868,7 @@ shutdown until the dialog is dismissed, then exits cleanly
 (MISTAKES 49). Shortcuts follow the existing focus model: with the
 page focused they go to the page (MISTAKES 47).
 
-## R2: GPU attempt + crash reporting; sandbox NOT met (2026-12-19)
+## R2: GPU attempt + crash reporting + sandbox (2026-12-19; sandbox completed same day)
 
 - **GPU:** `--disable-gpu` is now appended only when
   `TESSERA_DISABLE_GPU=1`. Live probe: without the flag the
@@ -884,19 +884,31 @@ page focused they go to the page (MISTAKES 47).
   `--type=crashpad-handler` child spawns on startup. A forced
   renderer crash was not exercised (no safe in-app trigger; the
   scheme allowlist blocks `chrome://crash`).
-- **Sandbox: criterion NOT met, deliberately deferred.** Proper
-  enablement needs the bundle-cef-app restructure (cef crate
-  `build_util::win`): convert the bin crate to a `cdylib` lib target
-  exporting the bootstrap entry, thread `windows_sandbox_info`
-  through `execute_process`/`initialize` (currently null), ship
-  CEF's `bootstrap.exe` as the app exe plus our DLL and manifest via
-  `bundle-cef-app`, then re-verify every handler flow. The bootstrap
-  entry contract is not documented in the shipped crate sources
-  (no examples), so blind restructuring risks breaking the whole
-  shell for unverifiable gain in this pass. `no_sandbox = 1` stays;
-  **do not enter real credentials** (unchanged warning). This is
-  the single unmet R2 exit criterion; everything else in R2
-  (find/zoom/print/scheme allowlist/GPU attempt/crash cfg) is done.
+- **Sandbox: DONE (same day, after fetching the cefsimple example
+  from tauri-apps/cef-rs).** Restructure mirrors upstream: crate is
+  now lib (`tessera_browser`, cdylib+rlib) + thin bin; lib exports
+  `RunWinMain(instance, cmdline, show, sandbox_info)` which forwards
+  to the former `main` body (`app::run_app`) with `sandbox_info`
+  stored and threaded through `execute_process` and `initialize`;
+  `sandbox` is a default feature (`cef/sandbox`) mapping to
+  `no_sandbox = 0` (`--no-default-features` builds the plain binary
+  with `no_sandbox = 1` as escape hatch). Bundle assembled by
+  `docs/prototype/bundle-sandbox.ps1` (mirrors bundle-cef-app's
+  `copy_app`: CEF `bootstrap.exe` renamed `tessera_browser.exe` +
+  `tessera_browser.dll`/.pdb + runtime + manifest) because the
+  upstream tool's cef-package rebuild hits the cmake PATH issue in
+  this environment. **Live-verified (debug and release bundles):**
+  child command lines for gpu/utility/renderer processes contain
+  **no `--no-sandbox`**; shell window renders with the restored
+  session tab; clean shutdown via WM_CLOSE with no leftover
+  processes. (Interactive navigation typing was not completed under
+  the bootstrap layout — the screen driver cannot find/focus the
+  bootstrap-hosted window; rendering uses the same CEF paths as the
+  plain binary.) The single-instance gate
+  still runs after `execute_process`, so helpers never contend for
+  the mutex. Dev workflow: `cargo build` produces placeholder bin +
+  DLL; launch via `target\bundled[-release]\tessera_browser.exe`
+  (harness scripts updated accordingly).
 
 ## R3: adblock enforcement + downloads UI completion (2026-12-19)
 

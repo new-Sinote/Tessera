@@ -17,9 +17,10 @@
 //! * CEF's raw helper-process entry point (`cef::execute_process`) and
 //!   initialization are called through the safe `cef` crate API.
 //!
-//! CEF's Windows sandbox is deliberately disabled (`no_sandbox = 1`) for this
-//! prototype because the sandbox bootstrap library is not shipped or
-//! configured; this is a documented limitation, not a production default.
+//! The Windows sandbox is enabled in the bundled layout
+//! (`bootstrap.exe` + client DLL, `sandbox` feature, `no_sandbox = 0`);
+//! plain-binary builds (`--no-default-features`) keep `no_sandbox = 1`
+//! because a directly launched exe receives no sandbox token.
 
 #![allow(unsafe_code)]
 
@@ -312,6 +313,21 @@ fn pin_api_version() {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
 }
 
+/// Windows sandbox context handed over by CEF's `bootstrap.exe` via
+/// the client DLL's `RunWinMain` entry (sandbox feature). Stored as
+/// `usize` because the raw pointer must cross the entry boundary into
+/// `execute_process`/`initialize` calls made later on this thread.
+/// Null in the plain (non-sandbox) binary path.
+static SANDBOX_INFO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_sandbox_info(info: *mut u8) {
+    SANDBOX_INFO.store(info as usize, Ordering::Release);
+}
+
+fn sandbox_info() -> *mut u8 {
+    SANDBOX_INFO.load(Ordering::Acquire) as *mut u8
+}
+
 /// Process-wide CEF helper check. Must be called before any winit window or
 /// event loop exists: CEF launches helper processes by re-running this
 /// executable with `--type=...`, and `execute_process` runs them.
@@ -326,7 +342,7 @@ pub fn preflight() -> Option<i32> {
     }
     pin_api_version();
     let args = Args::new();
-    let code = execute_process(Some(args.as_main_args()), None, std::ptr::null_mut());
+    let code = execute_process(Some(args.as_main_args()), None, sandbox_info());
     if code >= 0 {
         Some(code)
     } else {
@@ -371,8 +387,9 @@ fn ensure_initialized() -> Result<(), String> {
         let _ = ADBLOCK_ENGINE.get_or_init(|| load_adblock_engine(&cache_dir));
 
         let settings = Settings {
-            // Prototype only: the CEF sandbox bootstrap is not configured.
-            no_sandbox: 1,
+            // Sandbox builds (bootstrap.exe + client DLL) run with the
+            // Chromium sandbox; plain binary builds cannot (no token).
+            no_sandbox: if cfg!(feature = "sandbox") { 0 } else { 1 },
             multi_threaded_message_loop: 1,
             cache_path: CefString::from(cache_path.as_str()),
             root_cache_path: CefString::from(cache_path.as_str()),
@@ -392,7 +409,7 @@ fn ensure_initialized() -> Result<(), String> {
             Some(args.as_main_args()),
             Some(&settings),
             Some(&mut app),
-            std::ptr::null_mut(),
+            sandbox_info(),
         );
         // CEF's C API returns 1 (true) on success and 0 on failure.
         if code == 0 {

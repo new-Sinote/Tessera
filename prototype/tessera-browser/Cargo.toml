@@ -6,6 +6,18 @@ rust-version = "1.95"
 description = "Tessera browser prototype (Phase 2) - egui shell with CEF web content"
 publish = false
 
+[lib]
+name = "tessera_browser"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Default (like the cefsimple example): the bundle-cef-app tool
+# rebuilds the lib with plain `cargo build --lib`, so the sandbox
+# feature must be on by default for the client DLL to export
+# RunWinMain. `--no-default-features` builds the plain direct binary.
+default = ["sandbox"]
+sandbox = ["cef/sandbox"]
+
 [dependencies]
 egui = { version = "0.38.1", features = ["default_fonts"] }
 egui_glow = { version = "0.38.1", features = ["winit", "clipboard"] }

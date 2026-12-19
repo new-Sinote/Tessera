@@ -1,0 +1,43 @@
+# Assemble the CEF sandbox bundle (bootstrap.exe + client DLL +
+# runtime) into target\bundled-<profile>, mirroring cef's
+# bundle-cef-app copy_app step for Windows (runtime file set is the
+# shipped subset; CREDITS.html/CMakeLists/libcef.lib from the dist
+# are omitted as non-runtime). The upstream tool fails in this
+# environment (it rebuilds the cef package and hits the cmake PATH
+# issue), so we assemble its output layout by hand:
+#   bootstrap.exe        -> tessera_browser.exe
+#   tessera_browser.dll  <- cargo build --lib output (sandbox feature)
+#   tessera_browser.exe.manifest (from cef build_util)
+#   CEF runtime files + locales copied beside them.
+# Prereq: cargo build (debug) or cargo build --release, with the
+# default `sandbox` feature on.
+param(
+  [switch]$Release,
+  [string]$OutDir = ''
+)
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$root = Join-Path $repoRoot 'prototype\tessera-browser'
+$profile = if ($Release) { 'release' } else { 'debug' }
+if (-not $OutDir) { $OutDir = Join-Path $root "target\bundled-$profile" }
+$cefdist = Get-ChildItem (Join-Path $root "target\$profile\build\cef-dll-sys\*\out\cef_windows_x86_64") -Directory |
+  Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+if (-not $cefdist) { throw "CEF distribution not found under target\$profile\build\cef-dll-sys" }
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+foreach ($f in 'libcef.dll', 'chrome_elf.dll', 'd3dcompiler_47.dll', 'dxcompiler.dll',
+               'vk_swiftshader.dll', 'vulkan-1.dll', 'icudtl.dat', 'resources.pak',
+               'chrome_100_percent.pak', 'chrome_200_percent.pak',
+               'v8_context_snapshot.bin', 'vk_swiftshader_icd.json') {
+  Copy-Item (Join-Path $cefdist $f) $OutDir -Force
+}
+Copy-Item (Join-Path $cefdist 'locales') $OutDir -Recurse -Force
+Copy-Item (Join-Path $root "target\$profile\tessera_browser.dll") $OutDir -Force
+Copy-Item (Join-Path $root "target\$profile\tessera_browser.pdb") $OutDir -Force -ErrorAction SilentlyContinue
+Copy-Item (Join-Path $cefdist 'bootstrap.exe') (Join-Path $OutDir 'tessera_browser.exe') -Force
+$manifestSrc = Get-ChildItem (Join-Path $env:USERPROFILE '.cargo\registry\src') -Recurse -Depth 6 -Filter 'cef-app.exe.manifest' -ErrorAction SilentlyContinue |
+  Select-Object -First 1 -ExpandProperty FullName
+if ($manifestSrc) {
+  Copy-Item $manifestSrc (Join-Path $OutDir 'tessera_browser.exe.manifest') -Force
+}
+Write-Output "bundled -> $OutDir"
+Write-Output "launch: $(Join-Path $OutDir 'tessera_browser.exe') --engine=cef"
