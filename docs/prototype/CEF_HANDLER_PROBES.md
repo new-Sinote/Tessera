@@ -678,3 +678,82 @@ Incidental (pre-existing, not Task 5): omnibox navigation out of the
 mailto error page and out of a view-source page did not navigate the
 CEF page (same wedge class as the Task 2 error-page bug); a fresh tab
 worked. Probe instance exited cleanly afterwards.
+
+## Post-M1 hardening Task 6: finite shutdown — harness-verified (2026-12-19)
+
+Current sequence (`Runtime::drop` → `CefEngine::shutdown`):
+1. `ENGINE_SHUTTING_DOWN = true`; mark every tab `closed`.
+2. Post one `CloseTabTask` per tab to CEF's UI thread →
+   `host.close_browser(1)` (force; JS unload prompts skipped;
+   no-op for tabs with no browser/host).
+3. Main thread waits ≤2 s for the expected `do_close` count
+   (`DO_CLOSE_COUNT`, one per tab — see bounded-latency note below)
+   or `OPEN_BROWSERS == 0`, whichever first.
+4. Destroy the winit parent HWND (destroys CEF child windows, which
+   drives `on_before_close` on CEF's UI thread while the main thread
+   is blocked — `do_close` returns 1, so the app owns teardown).
+5. Wait ≤5 s for `OPEN_BROWSERS == 0`; then `cef::shutdown()`
+   (once, via the `SHUTDOWN_DONE` guard). If browsers remain after
+   5 s: log + `process::exit(0)` without CEF shutdown (the bounded
+   last resort — `cef::shutdown()` with live browsers blocks forever).
+
+Known bounded latency: step 3 expects one `do_close` per *tab*,
+including tabs whose browser was never created (failed creation,
+internal pages), whose `CloseTabTask` returns without `do_close`.
+The unreachable quota normally doesn't matter — the loop also exits
+on `OPEN_BROWSERS == 0` — but with an orphan/hostless browser
+keeping `OPEN_BROWSERS > 0` it can burn the full 2 s. A
+snapshot-`min(tabs, open)` fix was tried and reverted on review:
+the non-atomic snapshot makes late-created browsers (created after
+the snapshot, before their tab is marked closed) miss the quota,
+trading a narrow latency case for an early-parent-destroy race.
+Bounded 2 s latency kept deliberately; revisit only with a
+lifecycle-driven (not snapshot-driven) wait.
+
+Lifecycle notes (pinned headers): `try_close_browser()` is
+`close_browser(false)` + a status return reflecting whether close
+will be delayed (JS unload handlers pending); our Alloy `do_close`
+returning 1 already puts
+teardown ownership on the app, and app-shutdown force-close is the
+intended semantic (window close already requested by the user), so
+`CloseTabTask`'s force close stands. `is_ready_to_be_closed` matters
+for mandatory-close partial states; with `do_close == 1` + parent
+destroy, step 4 is our mandatory-close completion.
+
+Repeatable harness: `docs/prototype/shutdown-harness.ps1`
+(launch → WM_CLOSE cycles per live-browser scenario below; per-cycle
+exit path gated on stderr fallback/`startup failed` absence + exit
+code 0 + expected navigation/browsers verified via the Task 5 probe).
+
+Scenarios are defined by *live browsers*, not shell tabs (internal
+`tessera://` tabs create no browser): single = 0 browsers (gated:
+zero `before_browse` tab ids in the probe log), multi = 3 web tabs
+= 3 live browsers (gated: ≥3 distinct tab ids), pending = 1 browser
+whose navigation to an unroutable host started (gated:
+`before_browse` for the URL fired and ≥1 tab id seen; still-in-flight
+at close is inferred by construction — the driver returns ~2 s after
+Enter, far inside a typical unroutable-connect failure — rather than
+proven by a load-state assertion, and a fail-fast nav error before
+close would still classify clean).
+
+**Results:** final gated run (on the rebuilt debug binary; `src/` is
+unchanged by Task 6) **11/11 clean exits** (no fallback line, no
+`startup failed`, exit code 0 via `GetExitCodeProcess`, scenario
+gates above met), each ≤0.25 s: single 0.12–0.25 s,
+multi (3 browsers) 0.19 s, pending 0.17–0.19 s. Residual inference,
+stated honestly: no shutdown-path marker is logged, so
+"via `cef::shutdown()`" is inferred from exit-0-without-fallback
+plus the scenario gates (strongest for multi, weaker for
+single/pending). Earlier ungated runs (22 cycles, same timings)
+corroborate; 0 fallback exits and 0 timeouts across every run.
+
+Decision: no shutdown-sequence code change (changing the
+`do_close == 1` / parent-destroy model without a failing case would
+be risk without evidence; the one candidate fix was reverted, see
+above). The 5 s `process::exit(0)` fallback is retained
+deliberately: it is the finiteness guarantee. Removing it would
+make a genuinely wedged browser hang shutdown forever
+(`cef::shutdown()` blocks); keeping a never-taken bounded exit is
+the safer finite bound. Re-run the harness after any future
+shutdown-path change; investigate first if `FALLBACK-exit`,
+`BAD-exit`, or `TIMEOUT` ever appears.
