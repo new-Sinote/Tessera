@@ -175,6 +175,8 @@ pub struct PermissionPromptRequest {
     pub(super) origin: String,
     pub(super) permissions: u32,
     pub(super) media: bool,
+    /// Owning Space at prompt time (R4d): decisions are scoped to it.
+    pub(super) space_key: String,
     /// Prompt came from a private tab: never consult or persist
     /// decisions (memory or DB) for it.
     pub(super) private: bool,
@@ -264,7 +266,9 @@ pub struct TesseraApp {
     /// (origin, media, mask): media and general-prompt masks are
     /// different bit spaces and must never share a remembered decision.
     /// Empty-origin requests are never remembered or memory-answered.
-    pub(super) permission_decisions: HashMap<(String, bool, u32), bool>,
+    /// (origin, space_key, media, mask) -> allowed (R4d scoping; the
+    /// legacy Space's key is its name, DB hosts stay plain there).
+    pub(super) permission_decisions: HashMap<(String, String, bool, u32), bool>,
     pub(super) toast: Option<Toast>,
     pub(super) save_state: SaveState,
     pub(super) save_error: Option<String>,
@@ -517,6 +521,15 @@ impl TesseraApp {
                 }
             }
         }
+        // R4d: keep every tab's owning Space in step engine-side so
+        // browser creation picks the per-Space request context.
+        let space_keys: Vec<(u64, String)> = self
+            .session
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().map(|tab| (tab.id, space.name.clone())))
+            .collect();
+        self.engine.sync_space_keys(&space_keys);
         self.engine.reconcile(&valid_tabs, active, &panes);
     }
 
@@ -1003,7 +1016,17 @@ impl TesseraApp {
         // DB): an answer given there must not pre-grant later normal
         // tabs, and prior normal decisions must not leak in silently.
         let private = self.tab_is_private(event.tab_id);
-        let key = (event.origin.clone(), event.media, event.permissions);
+        let space_key = self
+            .session
+            .space_name_of_tab(event.tab_id)
+            .unwrap_or_default();
+        let db_host = crate::core::permission_db_host(&space_key, &event.origin);
+        let key = (
+            event.origin.clone(),
+            space_key.clone(),
+            event.media,
+            event.permissions,
+        );
         if !private && !event.origin.is_empty() {
             if let Some(allowed) = self.permission_decisions.get(&key).copied() {
                 self.engine.answer_permission_prompt(
@@ -1022,7 +1045,7 @@ impl TesseraApp {
                 .as_ref()
                 .and_then(|store| {
                     store
-                        .permission_decision(&event.origin, kind, event.permissions)
+                        .permission_decision(&db_host, kind, event.permissions)
                         .ok()
                 })
                 .flatten();
@@ -1047,6 +1070,7 @@ impl TesseraApp {
             origin: event.origin,
             permissions: event.permissions,
             media: event.media,
+            space_key,
             private,
             focus_given: is_active,
         });
@@ -1143,12 +1167,20 @@ impl TesseraApp {
             return;
         };
         if store_decision && !req.origin.is_empty() && !req.private {
-            self.permission_decisions
-                .insert((req.origin.clone(), req.media, req.permissions), allowed);
+            self.permission_decisions.insert(
+                (
+                    req.origin.clone(),
+                    req.space_key.clone(),
+                    req.media,
+                    req.permissions,
+                ),
+                allowed,
+            );
             let kind = if req.media { 1 } else { 0 };
+            let db_host = crate::core::permission_db_host(&req.space_key, &req.origin);
             if let Some(store) = &mut self.profile {
                 if let Err(err) =
-                    store.record_permission(&req.origin, kind, req.permissions, allowed, now_ms())
+                    store.record_permission(&db_host, kind, req.permissions, allowed, now_ms())
                 {
                     eprintln!("tessera: permission persist failed: {err}");
                 }

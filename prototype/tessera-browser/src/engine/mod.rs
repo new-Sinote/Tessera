@@ -541,6 +541,12 @@ impl Engine {
         self.inner.set_tab_private(tab_id);
     }
 
+    /// Sync tab-id -> owning Space name for per-Space request contexts
+    /// (R4d). Called from shell reconcile with every tab's Space.
+    pub fn sync_space_keys(&mut self, keys: &[(u64, String)]) {
+        self.inner.sync_space_keys(keys);
+    }
+
     pub fn set_find_bar_open(&mut self, open: bool) {
         self.inner.set_find_bar_open(open);
     }

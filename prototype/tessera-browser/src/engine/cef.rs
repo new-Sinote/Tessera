@@ -160,6 +160,7 @@ fn register_popup_shared_state(
     opener_bounds: Option<(i32, i32, i32, i32)>,
     create_posted: bool,
     private: bool,
+    space_key: Option<String>,
 ) -> Arc<Mutex<SharedState>> {
     let shared = Arc::new(Mutex::new(SharedState {
         expected_url: Some(popup_url.to_owned()),
@@ -167,6 +168,7 @@ fn register_popup_shared_state(
         create_posted,
         bounds: opener_bounds,
         private,
+        space_key,
         ..SharedState::default()
     }));
     lock_popup_shared_states().insert(popup_tab_id, Arc::clone(&shared));
@@ -228,6 +230,10 @@ struct SharedState {
     /// Private tab (R1 #10): browser is created in the shared ephemeral
     /// request context (no persistent cookies/cache/storage).
     private: bool,
+    /// Owning Space name (R4d): non-legacy Spaces create their browser
+    /// in a per-Space request context. None/legacy = global context.
+    /// Survives discard (same SharedState), so recreation reuses it.
+    space_key: Option<String>,
     /// Discarded by the R4a policy: browser closed by the shell, tab
     /// kept; recreated on next activation. Cleared when a fresh
     /// browser is created for this tab.
@@ -267,6 +273,7 @@ impl Default for SharedState {
             desired_zoom_level: 0.0,
             applied_zoom_level: None,
             private: false,
+            space_key: None,
             discarded: false,
             audible: false,
         }
@@ -2204,9 +2211,9 @@ wrap_request_handler! {
                 OpenUrlAction::CancelOnly => 1,
                 OpenUrlAction::Intercept => {
                     let popup_tab_id = crate::core::allocate_tab_id();
-                    let (opener_bounds, opener_private) = {
+                    let (opener_bounds, opener_private, opener_space_key) = {
                         let state = lock_state(&self.shared);
-                        (state.bounds, state.private)
+                        (state.bounds, state.private, state.space_key.clone())
                     };
                     // No CEF-created browser here: the shell create path
                     // builds it after adoption (create_posted=false).
@@ -2216,6 +2223,7 @@ wrap_request_handler! {
                         opener_bounds,
                         false,
                         opener_private,
+                        opener_space_key,
                     );
                     let activate = disposition != 4; // not NEW_BACKGROUND_TAB
                     if !self.waker.open_popup_tab(
@@ -3069,9 +3077,9 @@ wrap_life_span_handler! {
             } else {
                 url
             };
-            let (opener_bounds, opener_private) = {
+            let (opener_bounds, opener_private, opener_space_key) = {
                 let state = lock_state(&self.shared);
-                (state.bounds, state.private)
+                (state.bounds, state.private, state.space_key.clone())
             };
             // CEF is creating this browser now; reconcile must not queue
             // a second creation for the adopted tab.
@@ -3081,6 +3089,7 @@ wrap_life_span_handler! {
                 opener_bounds,
                 true,
                 opener_private,
+                opener_space_key,
             );
             lock_popup_pending().insert(popup_id, (popup_tab_id, self.tab_id));
             // CEF creates the popup browser (preserving window.opener and
@@ -3711,6 +3720,61 @@ fn private_request_context() -> Option<RequestContext> {
         .clone()
 }
 
+/// Per-Space request contexts (R4d): each non-legacy Space gets its own
+/// persistent context under `cef-cache/spaces/<slug>-<hash8>/` (identity
+/// is the cache path — CEF has no context name). The legacy Space keeps
+/// the global context so pre-R4d cookies/storage stay valid. Created
+/// lazily on the CEF UI thread; `None` results are cached too (fail
+/// closed at the call site, never silently global).
+static SPACE_CONTEXTS: OnceLock<Mutex<std::collections::HashMap<String, Option<RequestContext>>>> =
+    OnceLock::new();
+
+fn space_cache_dir(space_name: &str) -> std::path::PathBuf {
+    // FNV-1a (stable across runs/builds, unlike SipHash): disambiguates
+    // slugs that collide after sanitizing ("My Space" vs "my-space").
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in space_name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let slug: String = space_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    cef_cache_dir()
+        .join("spaces")
+        .join(format!("{slug}-{hash:08x}"))
+}
+
+fn space_request_context(space_name: &str) -> Option<RequestContext> {
+    let contexts = SPACE_CONTEXTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = match contexts.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(cached) = guard.get(space_name) {
+        return cached.clone();
+    }
+    let cache_dir = space_cache_dir(space_name);
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_path_string = cache_dir.to_string_lossy().into_owned();
+    let settings = RequestContextSettings {
+        cache_path: cef::CefString::from(cache_path_string.as_str()),
+        persist_session_cookies: 0,
+        ..Default::default()
+    };
+    let created = request_context_create_context(Some(&settings), None);
+    guard.insert(space_name.to_owned(), created.clone());
+    created
+}
+
 fn create_browser(
     tab_id: u64,
     shared: &Arc<Mutex<SharedState>>,
@@ -3718,14 +3782,14 @@ fn create_browser(
     url: &str,
     waker: &UiWaker,
 ) {
-    let is_private = {
+    let (is_private, space_key) = {
         let state = lock_state(shared);
         // Load errors must not block (re)creation of a not-yet-created
         // browser; creation failures live in create_error instead.
         if state.closed || state.created || state.hwnd.is_some() {
             return;
         }
-        state.private
+        (state.private, state.space_key.clone())
     };
 
     let runtime = RuntimeStyle::ALLOY;
@@ -3754,6 +3818,17 @@ fn create_browser(
     );
     let url_string = CefString::from(url);
     let browser_settings = BrowserSettings::default();
+    // R4d context choice: private overrides everything (ephemeral);
+    // a non-legacy Space gets its persistent per-Space context; the
+    // legacy Space (and unknown) uses the global context (None). Both
+    // non-global paths fail closed — never silently fall back to global.
+    let space_context_name = if is_private {
+        None
+    } else {
+        space_key
+            .as_deref()
+            .filter(|name| !name.is_empty() && *name != crate::core::LEGACY_SPACE_NAME)
+    };
     let mut private_context = if is_private {
         match private_request_context() {
             Some(context) => Some(context),
@@ -3763,6 +3838,20 @@ fn create_browser(
                 let mut state = lock_state(shared);
                 if !state.created {
                     state.create_error = Some("private browsing context unavailable".to_owned());
+                    state.create_posted = false;
+                }
+                drop(state);
+                waker.engine_wake();
+                return;
+            }
+        }
+    } else if let Some(space_name) = space_context_name {
+        match space_request_context(space_name) {
+            Some(context) => Some(context),
+            None => {
+                let mut state = lock_state(shared);
+                if !state.created {
+                    state.create_error = Some("space browsing context unavailable".to_owned());
                     state.create_posted = false;
                 }
                 drop(state);
@@ -3971,6 +4060,9 @@ pub struct CefEngine {
     /// Tab ids marked private by the shell before their engine entry
     /// exists (applied at registration, which may lag a frame).
     pending_private: Vec<u64>,
+    /// Space keys (R4d) for tabs whose engine entry does not exist yet;
+    /// applied at registration like `pending_private`.
+    pending_space_keys: Vec<(u64, String)>,
     /// Expected URLs seeded for secondary panes before their engine
     /// entry exists (consumed at pane registration).
     pending_expected_urls: Vec<(u64, String)>,
@@ -4001,6 +4093,7 @@ impl CefEngine {
             waker,
             tabs: HashMap::new(),
             pending_private: Vec::new(),
+            pending_space_keys: Vec::new(),
             pending_expected_urls: Vec::new(),
             active_tab: None,
             pane_bounds: HashMap::new(),
@@ -4029,6 +4122,39 @@ impl CefEngine {
             true
         } else {
             false
+        }
+    }
+
+    /// Sync every tab's owning Space (R4d) from the shell. Existing
+    /// engine entries update in place; not-yet-registered tabs pend
+    /// until registration (same pattern as `set_tab_private`). Only
+    /// affects future browser creation; a live browser keeps the
+    /// context it was created in.
+    pub fn sync_space_keys(&mut self, keys: &[(u64, String)]) {
+        for (tab_id, space_name) in keys {
+            if let Some(tab) = self.tabs.get(tab_id) {
+                let mut state = lock_state(&tab.shared);
+                if state.space_key.as_deref() != Some(space_name.as_str()) {
+                    state.space_key = Some(space_name.clone());
+                }
+            } else if self.pending_space_keys.iter().all(|(id, _)| id != tab_id) {
+                self.pending_space_keys.push((*tab_id, space_name.clone()));
+            }
+        }
+        // Drop pending entries for tabs no longer known to the shell.
+        self.pending_space_keys
+            .retain(|(id, _)| keys.iter().any(|(known, _)| known == id));
+    }
+
+    fn take_pending_space_key(&mut self, tab_id: u64) -> Option<String> {
+        if let Some(index) = self
+            .pending_space_keys
+            .iter()
+            .position(|(id, _)| *id == tab_id)
+        {
+            Some(self.pending_space_keys.remove(index).1)
+        } else {
+            None
         }
     }
 
@@ -4150,6 +4276,9 @@ impl CefEngine {
                     if self.take_pending_private(*id) {
                         lock_state(&shared).private = true;
                     }
+                    if let Some(space_key) = self.take_pending_space_key(*id) {
+                        lock_state(&shared).space_key = Some(space_key);
+                    }
                     self.tabs.insert(*id, CefTab { shared });
                     changed = true;
                 }
@@ -4222,6 +4351,9 @@ impl CefEngine {
                         });
                         if self.take_pending_private(tab_id) {
                             lock_state(&shared).private = true;
+                        }
+                        if let Some(space_key) = self.take_pending_space_key(tab_id) {
+                            lock_state(&shared).space_key = Some(space_key);
                         }
                         let tab = CefTab { shared };
                         self.tabs.insert(tab_id, tab);
@@ -4327,6 +4459,9 @@ impl CefEngine {
                 }
                 if self.take_pending_private(*pane_id) {
                     lock_state(&shared).private = true;
+                }
+                if let Some(space_key) = self.take_pending_space_key(*pane_id) {
+                    lock_state(&shared).space_key = Some(space_key);
                 }
                 self.tabs.insert(*pane_id, CefTab { shared });
                 changed = true;

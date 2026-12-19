@@ -457,6 +457,21 @@ pub struct Tab {
     engine_name: &'static str,
 }
 
+/// The Space that keeps the legacy (pre-R4d) global request context and
+/// plain permission keys, so existing cookies/decisions stay valid.
+pub const LEGACY_SPACE_NAME: &str = "Studio";
+
+/// Effective permission-store host for R4d per-Space scoping: the legacy
+/// Space (and unknown/empty) keeps the plain origin; other Spaces are
+/// prefixed so a grant in one Space never auto-answers in another.
+pub fn permission_db_host(space_name: &str, origin: &str) -> String {
+    if space_name.is_empty() || space_name == LEGACY_SPACE_NAME {
+        origin.to_owned()
+    } else {
+        format!("{space_name}\u{1f}{origin}")
+    }
+}
+
 /// R4a lifecycle inputs for one tab (pure data for the predicates).
 #[derive(Debug, Clone, Copy)]
 pub struct TabLifecycle {
@@ -888,6 +903,20 @@ impl Session {
             .flat_map(|space| &space.tabs)
             .find(|tab| tab.id == id)
             .cloned()
+    }
+
+    /// Index of the Space containing `id`, if any (R4d isolation keying).
+    pub fn space_index_of_tab(&self, id: u64) -> Option<usize> {
+        self.spaces
+            .iter()
+            .position(|space| space.tabs.iter().any(|tab| tab.id == id))
+    }
+
+    /// Name of the Space containing `id` (the R4d isolation key: Spaces
+    /// have no id field, the name is the only stable identity today).
+    pub fn space_name_of_tab(&self, id: u64) -> Option<String> {
+        self.space_index_of_tab(id)
+            .map(|index| self.spaces[index].name.clone())
     }
 
     /// Drop `tab_id` from the split tree (R4b): a tree reduced to one
@@ -1460,6 +1489,40 @@ mod tests {
             .map(|(_, lifecycle)| lifecycle.in_split)
             .collect();
         assert_eq!(flags, vec![true, true]);
+    }
+
+    #[test]
+    fn space_name_of_tab_and_permission_scoping() {
+        let session = Session::starter();
+        let studio_tab = session.active_space().tabs[0].id;
+        assert_eq!(
+            session.space_name_of_tab(studio_tab).as_deref(),
+            Some("Studio")
+        );
+        assert_eq!(session.space_name_of_tab(u64::MAX), None);
+        let research_tab = session.spaces[1].tabs[0].id;
+        assert_eq!(
+            session.space_name_of_tab(research_tab).as_deref(),
+            Some("Research")
+        );
+        // Legacy Space keeps plain (pre-R4d) permission hosts; other
+        // Spaces are prefixed so decisions never leak across Spaces.
+        assert_eq!(
+            permission_db_host("Studio", "https://example.com"),
+            "https://example.com"
+        );
+        assert_eq!(
+            permission_db_host("", "https://example.com"),
+            "https://example.com"
+        );
+        assert_eq!(
+            permission_db_host("Research", "https://example.com"),
+            "Research\u{1f}https://example.com"
+        );
+        assert_ne!(
+            permission_db_host("Research", "https://example.com"),
+            permission_db_host("Personal", "https://example.com")
+        );
     }
 
     #[test]
