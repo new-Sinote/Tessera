@@ -6,6 +6,7 @@
 
 pub mod i18n;
 pub mod network;
+pub mod protocol;
 pub mod settings;
 pub mod storage;
 pub mod vault;

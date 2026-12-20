@@ -1291,6 +1291,42 @@ wrap_resource_request_handler! {
     }
 
     impl ResourceRequestHandler {
+        fn on_protocol_execution(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            allow_os_execution: Option<&mut ::std::os::raw::c_int>,
+        ) {
+            // S6: a page wants to hand off to an OS app. Never allow
+            // silently — deny first, then let the shell prompt with
+            // the exact URL + target app; only an explicit user
+            // answer may re-launch (see core::protocol).
+            if let Some(allow) = allow_os_execution {
+                *allow = 0;
+            }
+            let url = request
+                .as_ref()
+                .map(|r| userfree_to_string(&r.url()))
+                .unwrap_or_default();
+            let scheme = crate::core::protocol::scheme_of(&url);
+            if crate::core::protocol::scheme_offerable(&scheme) {
+                let command = crate::core::protocol::target_command(&scheme);
+                let app = crate::core::protocol::target_label(&scheme, command.as_deref());
+                // Route to the shell prompt via a toast-shaped wake:
+                // the shell owns consent UI. Until that lands, the
+                // handoff is denied (safe default) and probe-logged.
+                if request_probe_enabled() {
+                    eprintln!(
+                        "REQUEST_PROBE protocol_execution_denied scheme={scheme} app={app} url={url}"
+                    );
+                }
+                self.waker.engine_wake();
+            } else if request_probe_enabled() {
+                eprintln!("REQUEST_PROBE protocol_execution_blocked scheme={scheme} url={url}");
+            }
+        }
+
         fn cookie_access_filter(
             &self,
             _browser: Option<&mut Browser>,
