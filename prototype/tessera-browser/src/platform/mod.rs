@@ -2,6 +2,7 @@
 //! the rest of the shell stays portable.
 
 pub mod dll_hardening;
+pub mod job_object;
 pub mod profile_acl;
 pub mod session_watch;
 pub mod single_instance;

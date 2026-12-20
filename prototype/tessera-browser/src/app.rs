@@ -97,6 +97,12 @@ pub fn run_app(sandbox_info: *mut u8) -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // S3: kill-on-close job — if this process dies by any means
+    // (including force-kill), the kernel reaps CEF helpers too.
+    // Primary instance only; helpers exited via preflight above.
+    // Binding lives until run_app returns (process lifetime).
+    let _job_guard = crate::platform::job_object::enter_kill_on_close_job();
+
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let waker = UiWaker::new(event_loop.create_proxy(), Arc::new(AtomicBool::new(false)));
     let mut app = App::Initial { waker };
