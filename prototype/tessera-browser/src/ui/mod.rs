@@ -238,6 +238,10 @@ pub struct TesseraApp {
     pub(super) history_query: String,
     /// F14 library state: bookmark search filter.
     pub(super) bookmark_query: String,
+    /// F14 folder create/rename drafts.
+    pub(super) new_folder_name: String,
+    pub(super) editing_folder: Option<i64>,
+    pub(super) editing_folder_name: String,
     /// F14: bookmark URL currently being edited (title edit field).
     pub(super) editing_bookmark: Option<String>,
     pub(super) editing_bookmark_title: String,
@@ -385,6 +389,11 @@ impl TesseraApp {
                             let _ = store.checkpoint_and_optimize();
                             // F15: drop expired temporary grants at startup.
                             let _ = store.purge_expired_permissions(now_ms());
+                            // F14: prune history outside the retention window.
+                            let _ = store.prune_visits(
+                                settings.privacy.history_retention.to_storage(),
+                                now_ms(),
+                            );
                             // R4c crash marker: the previous run sets
                             // clean_exit=1 only from Runtime::drop. A stored
                             // "0" therefore means the last run died without
@@ -502,6 +511,9 @@ impl TesseraApp {
             session_save_pending_since: 0,
             history_query: String::new(),
             bookmark_query: String::new(),
+            new_folder_name: String::new(),
+            editing_folder: None,
+            editing_folder_name: String::new(),
             editing_bookmark: None,
             editing_bookmark_title: String::new(),
             find_open: false,
@@ -934,6 +946,26 @@ impl TesseraApp {
         self.palette = Palette::pure_black();
         self.metrics = Metrics::from_density(self.settings.appearance.density);
         theme::apply_style(ctx, &self.palette, self.settings.appearance.reduce_motion);
+
+        // F14: apply the history retention window whenever settings
+        // are written through the single path (picker, presets, reset).
+        // Pruning is irreversible by design; report the count.
+        if let Some(store) = &mut self.profile {
+            let retention = self.settings.privacy.history_retention.to_storage();
+            match store.prune_visits(retention, now_ms()) {
+                Ok(0) => {}
+                Ok(pruned) => {
+                    self.show_toast(
+                        ctx,
+                        format!("Removed {pruned} visit(s) older than the retention window"),
+                        ToastKind::Info,
+                    );
+                }
+                Err(err) => {
+                    eprintln!("tessera: history prune failed: {err}");
+                }
+            }
+        }
 
         match &self.store {
             Some(store) => match store.save(&self.settings) {

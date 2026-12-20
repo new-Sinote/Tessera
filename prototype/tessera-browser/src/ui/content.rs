@@ -141,6 +141,13 @@ fn summarize_settings_diff(
             before.performance.memory_saver, after.performance.memory_saver
         ));
     }
+    if before.privacy.history_retention != after.privacy.history_retention {
+        parts.push(format!(
+            "privacy.history_retention: {} → {}",
+            before.privacy.history_retention.label(),
+            after.privacy.history_retention.label()
+        ));
+    }
     if before.appearance.density != after.appearance.density {
         let name = |d: &Density| match d {
             Density::Comfortable => "Comfortable",
@@ -1348,6 +1355,40 @@ impl TesseraApp {
                         &mut self.settings.privacy.crash_reporting,
                         true,
                     );
+                    row_separator(ui, p);
+                    setting_row(
+                        ui,
+                        p,
+                        "History retention",
+                        "Visits older than this window are removed when the setting changes and at startup.",
+                        196.0,
+                        |ui| {
+                            widgets::segmented(
+                                ui,
+                                p,
+                                &[
+                                    (
+                                        crate::core::settings::HistoryRetention::Days7,
+                                        "7 days",
+                                    ),
+                                    (
+                                        crate::core::settings::HistoryRetention::Days30,
+                                        "30 days",
+                                    ),
+                                    (
+                                        crate::core::settings::HistoryRetention::Days90,
+                                        "90 days",
+                                    ),
+                                    (
+                                        crate::core::settings::HistoryRetention::KeepAll,
+                                        "Keep all",
+                                    ),
+                                ],
+                                &mut self.settings.privacy.history_retention,
+                                true,
+                            );
+                        },
+                    );
                 });
                 ui.add_space(16.0);
                 // S5: complete network-activity inventory. Every row
@@ -2406,7 +2447,10 @@ impl TesseraApp {
 
     fn history_page(&mut self, ui: &mut Ui) {
         let p = self.palette.clone();
-        let retention_label = "Retention: 30 days";
+        let retention_label = format!(
+            "Retention: {}",
+            self.settings.privacy.history_retention.label()
+        );
         let visits = match &self.profile {
             Some(store) => {
                 if self.history_query.trim().is_empty() {
@@ -2478,7 +2522,7 @@ impl TesseraApp {
                             );
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{retention_label} · visits older than the window are pruned on Settings → Privacy apply; per-site clear also removes FTS rows."
+                                    "{retention_label} · visits older than the window are pruned when the setting changes and at startup; per-site clear also removes FTS rows."
                                 ))
                                 .font(theme::font(12.0))
                                 .color(p.text_disabled),
@@ -2604,10 +2648,15 @@ impl TesseraApp {
 
     fn bookmarks_page(&mut self, ui: &mut Ui) {
         let p = self.palette.clone();
-        let bookmarks = self
+        let all_bookmarks = self
             .profile
             .as_ref()
             .and_then(|store| store.list_bookmarks().ok())
+            .unwrap_or_default();
+        let folders = self
+            .profile
+            .as_ref()
+            .and_then(|store| store.list_bookmark_folders().ok())
             .unwrap_or_default();
         if self.profile.is_none() {
             self.placeholder_page(
@@ -2618,16 +2667,9 @@ impl TesseraApp {
             );
             return;
         }
-        let query = self.bookmark_query.trim().to_ascii_lowercase();
-        let bookmarks: Vec<_> = bookmarks
-            .into_iter()
-            .filter(|b| {
-                query.is_empty()
-                    || b.url.to_ascii_lowercase().contains(&query)
-                    || b.title.to_ascii_lowercase().contains(&query)
-            })
-            .collect();
-        if bookmarks.is_empty() {
+        // F14: empty-library vs no-match are distinct states; the
+        // search box must stay visible so a filter can be cleared.
+        if all_bookmarks.is_empty() && folders.is_empty() {
             self.placeholder_page(
                 ui,
                 "Bookmarks",
@@ -2636,11 +2678,32 @@ impl TesseraApp {
             );
             return;
         }
+        let query = self.bookmark_query.trim().to_ascii_lowercase();
+        let bookmarks: Vec<_> = all_bookmarks
+            .iter()
+            .filter(|b| {
+                query.is_empty()
+                    || b.url.to_ascii_lowercase().contains(&query)
+                    || b.title.to_ascii_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
         let col_w = Self::library_column(ui, ui.available_width());
         let mut clicked: Option<String> = None;
         let mut remove: Option<String> = None;
         let mut edit_url: Option<String> = None;
         let mut save_edit: Option<(String, String)> = None;
+        let mut cancel_edit = false;
+        let mut move_to: Option<(String, Option<i64>)> = None;
+        let mut create_folder = false;
+        let mut edit_folder: Option<i64> = None;
+        let mut save_folder_edit: Option<(i64, String)> = None;
+        let mut delete_folder: Option<i64> = None;
+        // Group: root first, then folders in name order.
+        let mut groups: Vec<(Option<i64>, String)> = vec![(None, "No folder".to_owned())];
+        for folder in &folders {
+            groups.push((Some(folder.id), folder.name.clone()));
+        }
         ScrollArea::vertical()
             .id_salt("tessera_bookmarks_scroll")
             .auto_shrink([false, false])
@@ -2664,61 +2727,192 @@ impl TesseraApp {
                                     .desired_width(col_w)
                                     .hint_text("Search bookmarks"),
                             );
-                            ui.add_space(16.0);
-                            for bookmark in &bookmarks {
-                                ui.horizontal(|ui| {
-                                    let label = if bookmark.title.is_empty() {
-                                        bookmark.url.clone()
-                                    } else {
-                                        bookmark.title.clone()
-                                    };
-                                    if ui
-                                        .add(egui::Button::new(
-                                            egui::RichText::new(label).font(theme::font(14.0)),
-                                        ))
-                                        .clicked()
-                                    {
-                                        clicked = Some(bookmark.url.clone());
-                                    }
-                                    if ui.button("Edit").clicked() {
-                                        edit_url = Some(bookmark.url.clone());
-                                    }
-                                    if ui.button("Remove").clicked() {
-                                        remove = Some(bookmark.url.clone());
-                                    }
-                                });
-                                if self.editing_bookmark.as_deref() == Some(bookmark.url.as_str()) {
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.editing_bookmark_title,
-                                            )
-                                            .desired_width(col_w * 0.7)
-                                            .hint_text("Title"),
-                                        );
-                                        if ui.button("Save").clicked() {
-                                            save_edit = Some((
-                                                bookmark.url.clone(),
-                                                self.editing_bookmark_title.clone(),
-                                            ));
-                                        }
-                                    });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_folder_name)
+                                        .desired_width(col_w * 0.6)
+                                        .hint_text("New folder name"),
+                                );
+                                if button(ui, &p, "New folder", None, ButtonKind::Secondary)
+                                    .clicked()
+                                {
+                                    create_folder = true;
                                 }
+                            });
+                            ui.add_space(16.0);
+                            if bookmarks.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(&bookmark.url)
-                                        .font(theme::font(12.0))
+                                    egui::RichText::new("No bookmarks match your search.")
+                                        .font(theme::font(13.5))
                                         .color(p.text_secondary),
                                 );
                                 ui.add_space(10.0);
+                            }
+                            for (folder_id, folder_name) in &groups {
+                                let in_group: Vec<_> = bookmarks
+                                    .iter()
+                                    .filter(|b| b.folder_id == *folder_id)
+                                    .collect();
+                                if in_group.is_empty() && bookmarks.is_empty() {
+                                    continue;
+                                }
+                                paragraph(
+                                    ui,
+                                    folder_name,
+                                    theme::medium(13.0),
+                                    p.text_primary,
+                                    col_w,
+                                );
+                                ui.add_space(4.0);
+                                if let Some(fid) = folder_id {
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Rename folder").clicked() {
+                                            edit_folder = Some(*fid);
+                                        }
+                                        if ui.button("Delete folder").clicked() {
+                                            delete_folder = Some(*fid);
+                                        }
+                                    });
+                                    if self.editing_folder == Some(*fid) {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.editing_folder_name,
+                                                )
+                                                .desired_width(col_w * 0.6)
+                                                .hint_text("Folder name"),
+                                            );
+                                            if ui.button("Save").clicked() {
+                                                save_folder_edit =
+                                                    Some((*fid, self.editing_folder_name.clone()));
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                cancel_edit = true;
+                                            }
+                                        });
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                                for bookmark in &in_group {
+                                    ui.horizontal(|ui| {
+                                        let label = if bookmark.title.is_empty() {
+                                            bookmark.url.clone()
+                                        } else {
+                                            bookmark.title.clone()
+                                        };
+                                        if ui
+                                            .add(egui::Button::new(
+                                                egui::RichText::new(label).font(theme::font(14.0)),
+                                            ))
+                                            .clicked()
+                                        {
+                                            clicked = Some(bookmark.url.clone());
+                                        }
+                                        if ui.button("Edit").clicked() {
+                                            edit_url = Some(bookmark.url.clone());
+                                        }
+                                        if ui.button("Remove").clicked() {
+                                            remove = Some(bookmark.url.clone());
+                                        }
+                                    });
+                                    if self.editing_bookmark.as_deref()
+                                        == Some(bookmark.url.as_str())
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.editing_bookmark_title,
+                                                )
+                                                .desired_width(col_w * 0.6)
+                                                .hint_text("Title"),
+                                            );
+                                            if ui.button("Save").clicked() {
+                                                save_edit = Some((
+                                                    bookmark.url.clone(),
+                                                    self.editing_bookmark_title.clone(),
+                                                ));
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                cancel_edit = true;
+                                            }
+                                        });
+                                    }
+                                    // F14: move between root/folders.
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Move to:")
+                                                .font(theme::font(12.0))
+                                                .color(p.text_secondary),
+                                        );
+                                        if bookmark.folder_id.is_some()
+                                            && ui.button("No folder").clicked()
+                                        {
+                                            move_to = Some((bookmark.url.clone(), None));
+                                        }
+                                        for folder in &folders {
+                                            if bookmark.folder_id == Some(folder.id) {
+                                                continue;
+                                            }
+                                            if ui.button(&folder.name).clicked() {
+                                                move_to =
+                                                    Some((bookmark.url.clone(), Some(folder.id)));
+                                            }
+                                        }
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(&bookmark.url)
+                                            .font(theme::font(12.0))
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.add_space(10.0);
+                                }
                             }
                         },
                     );
                 });
             });
-        if let Some(url) = remove {
-            if let Some(store) = &mut self.profile {
-                let _ = store.remove_bookmark(&url);
+        if let Some(store) = &mut self.profile {
+            if create_folder {
+                let name = self.new_folder_name.trim().to_owned();
+                if !name.is_empty() {
+                    let _ = store.create_bookmark_folder(&name);
+                    self.new_folder_name.clear();
+                }
             }
+            if let Some(url) = &remove {
+                let _ = store.remove_bookmark(url);
+                if self.editing_bookmark.as_deref() == Some(url.as_str()) {
+                    self.editing_bookmark = None;
+                    self.editing_bookmark_title.clear();
+                }
+            }
+            if let Some((url, folder_id)) = &move_to {
+                let _ = store.set_bookmark_folder(url, *folder_id);
+            }
+            if let Some(fid) = delete_folder {
+                let _ = store.delete_bookmark_folder(fid);
+                if self.editing_folder == Some(fid) {
+                    self.editing_folder = None;
+                    self.editing_folder_name.clear();
+                }
+            }
+            if let Some((fid, name)) = &save_folder_edit {
+                let _ = store.rename_bookmark_folder(*fid, name);
+                self.editing_folder = None;
+                self.editing_folder_name.clear();
+            }
+            if let Some((url, title)) = &save_edit {
+                let _ = store.rename_bookmark(url, title);
+                self.editing_bookmark = None;
+                self.editing_bookmark_title.clear();
+            }
+        }
+        if cancel_edit {
+            self.editing_bookmark = None;
+            self.editing_bookmark_title.clear();
+            self.editing_folder = None;
+            self.editing_folder_name.clear();
         }
         if let Some(url) = edit_url {
             self.editing_bookmark = Some(url.clone());
@@ -2728,12 +2922,13 @@ impl TesseraApp {
                 .map(|b| b.title.clone())
                 .unwrap_or_default();
         }
-        if let Some((url, title)) = save_edit {
-            if let Some(store) = &mut self.profile {
-                let _ = store.rename_bookmark(&url, &title);
-            }
-            self.editing_bookmark = None;
-            self.editing_bookmark_title.clear();
+        if let Some(fid) = edit_folder {
+            self.editing_folder = Some(fid);
+            self.editing_folder_name = folders
+                .iter()
+                .find(|f| f.id == fid)
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
         }
         if let Some(url) = clicked {
             self.navigate_to_url(&url);

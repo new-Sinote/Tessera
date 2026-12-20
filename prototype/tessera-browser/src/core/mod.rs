@@ -2105,6 +2105,7 @@ mod tests {
             url: "https://example.com/old".into(),
             title: "Bookmarked Example".into(),
             created_at_ms: 3,
+            folder_id: None,
         }];
         let out = omnibox_suggestions("example", &visits, &bookmarks, 6);
         assert_eq!(out.len(), 2, "bookmark dedupes the same URL");

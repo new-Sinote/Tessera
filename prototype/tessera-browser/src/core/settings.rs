@@ -64,6 +64,33 @@ impl Default for PerformanceSettings {
     }
 }
 
+/// F14 history retention window (settings-side mirror of
+/// `storage::Retention`; kept here so settings stay serde-only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryRetention {
+    Days7,
+    #[default]
+    Days30,
+    Days90,
+    KeepAll,
+}
+
+impl HistoryRetention {
+    pub fn to_storage(self) -> crate::core::storage::Retention {
+        match self {
+            HistoryRetention::Days7 => crate::core::storage::Retention::Days7,
+            HistoryRetention::Days30 => crate::core::storage::Retention::Days30,
+            HistoryRetention::Days90 => crate::core::storage::Retention::Days90,
+            HistoryRetention::KeepAll => crate::core::storage::Retention::KeepAll,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.to_storage().label()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacySettings {
@@ -71,9 +98,11 @@ pub struct PrivacySettings {
     pub block_third_party_cookies: bool,
     pub https_first: bool,
     pub block_fingerprinting: bool,
-    /// S8: crash-report opt-in. Default off; enabling it permits
-    /// the (future) upload flow only after a per-report preview.
+    /// S8: crash dumps are local-only (owner decision 2026-12-20);
+    /// no upload server exists. Kept for settings compatibility.
     pub crash_reporting: bool,
+    /// F14: how long history visits are kept before pruning.
+    pub history_retention: HistoryRetention,
 }
 
 impl Default for PrivacySettings {
@@ -84,6 +113,7 @@ impl Default for PrivacySettings {
             https_first: true,
             block_fingerprinting: true,
             crash_reporting: false,
+            history_retention: HistoryRetention::Days30,
         }
     }
 }
@@ -166,6 +196,11 @@ pub const FEATURES: &[(&str, &str, FeatureClass)] = &[
     ),
     ("reduce_motion", "Reduce motion", FeatureClass::Optional),
     ("density", "Interface density", FeatureClass::Optional),
+    (
+        "history_retention",
+        "History retention",
+        FeatureClass::Optional,
+    ),
     (
         "devtools",
         "DevTools / remote debugging (TESSERA_DEVTOOLS=1)",
@@ -402,6 +437,13 @@ pub fn summarize_diff_pub(before: &Settings, after: &Settings) -> String {
         parts.push(format!(
             "performance.memory_saver: {:?} → {:?}",
             before.performance.memory_saver, after.performance.memory_saver
+        ));
+    }
+    if before.privacy.history_retention != after.privacy.history_retention {
+        parts.push(format!(
+            "privacy.history_retention: {} → {}",
+            before.privacy.history_retention.label(),
+            after.privacy.history_retention.label()
         ));
     }
     if before.appearance.density != after.appearance.density {
@@ -809,6 +851,7 @@ mod tests {
             "never_sleep_pinned",
             "reduce_motion",
             "density",
+            "history_retention",
         ] {
             assert_eq!(
                 feature_class_of(id),

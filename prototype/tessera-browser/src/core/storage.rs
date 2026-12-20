@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags};
 
 /// Current schema version written by this build.
-pub const SCHEMA_VERSION: i32 = 6;
+pub const SCHEMA_VERSION: i32 = 7;
 
 /// Maximum archived-tab rows kept (`archive` prunes oldest beyond this;
 /// Magnetite's model, adopted).
@@ -63,10 +63,18 @@ pub struct Visit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkFolder {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
     pub created_at_ms: i64,
+    /// F14: containing folder id (None = root).
+    pub folder_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,29 +344,37 @@ impl ProfileStore {
         }
         match version {
             SCHEMA_VERSION => Ok(()),
-            5 => self.migrate_5_to_6(),
+            6 => self.migrate_6_to_7(),
+            5 => {
+                self.migrate_5_to_6()?;
+                self.migrate_6_to_7()
+            }
             4 => {
                 self.migrate_4_to_5()?;
-                self.migrate_5_to_6()
+                self.migrate_5_to_6()?;
+                self.migrate_6_to_7()
             }
             3 => {
                 self.migrate_3_to_4()?;
                 self.migrate_4_to_5()?;
-                self.migrate_5_to_6()
+                self.migrate_5_to_6()?;
+                self.migrate_6_to_7()
             }
             2 => {
                 self.migrate_2_to_3()?;
                 self.migrate_3_to_4()?;
                 self.migrate_4_to_5()?;
-                self.migrate_5_to_6()
+                self.migrate_5_to_6()?;
+                self.migrate_6_to_7()
             }
             1 => {
-                // v1 -> v2 -> v3 -> v4 -> v5 -> v6, one transaction per step.
+                // v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7, one transaction per step.
                 self.migrate_1_to_2()?;
                 self.migrate_2_to_3()?;
                 self.migrate_3_to_4()?;
                 self.migrate_4_to_5()?;
-                self.migrate_5_to_6()
+                self.migrate_5_to_6()?;
+                self.migrate_6_to_7()
             }
             0 => {
                 let tx = self.conn.transaction()?;
@@ -371,11 +387,16 @@ impl ProfileStore {
                         visited_at_ms INTEGER NOT NULL
                     );
                     CREATE VIRTUAL TABLE visits_fts USING fts5(url, title);
+                    CREATE TABLE bookmark_folders (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL UNIQUE COLLATE NOCASE
+                    );
                     CREATE TABLE bookmarks (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         url TEXT NOT NULL UNIQUE,
                         title TEXT NOT NULL DEFAULT '',
-                        created_at_ms INTEGER NOT NULL
+                        created_at_ms INTEGER NOT NULL,
+                        folder_id INTEGER REFERENCES bookmark_folders(id)
                     );
                     CREATE TABLE downloads (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -549,6 +570,43 @@ impl ProfileStore {
             tx.execute_batch(
                 "ALTER TABLE permissions ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0;",
             )?;
+        }
+        tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// v6 -> v7 (F14): bookmark folders. Creates `bookmark_folders`
+    /// and adds nullable `bookmarks.folder_id`. FK enforcement is off
+    /// in this store, so `delete_folder` nulls children manually in
+    /// the same transaction. Defensive for hand-built fixtures that
+    /// lack the bookmarks table.
+    fn migrate_6_to_7(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bookmark_folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE
+            );",
+        )?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bookmarks'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if exists.is_some() {
+            let has_col: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('bookmarks') WHERE name = 'folder_id'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_col == 0 {
+                tx.execute_batch(
+                    "ALTER TABLE bookmarks ADD COLUMN folder_id INTEGER REFERENCES bookmark_folders(id);",
+                )?;
+            }
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -789,17 +847,84 @@ impl ProfileStore {
     }
 
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT url, title, created_at_ms FROM bookmarks ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, created_at_ms, folder_id FROM bookmarks ORDER BY id DESC",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok(Bookmark {
                 url: row.get(0)?,
                 title: row.get(1)?,
                 created_at_ms: row.get(2)?,
+                folder_id: row.get(3)?,
             })
         })?;
         collect(rows)
+    }
+
+    /// F14: create a bookmark folder. Returns its id, or the existing
+    /// folder's id on a case-insensitive name clash.
+    pub fn create_bookmark_folder(&mut self, name: &str) -> Result<i64> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(StorageError::Db(rusqlite::Error::InvalidQuery));
+        }
+        self.conn.execute(
+            "INSERT INTO bookmark_folders (name) VALUES (?1)
+             ON CONFLICT(name) DO NOTHING",
+            params![name],
+        )?;
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM bookmark_folders WHERE name = ?1 COLLATE NOCASE",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_bookmark_folders(&self) -> Result<Vec<BookmarkFolder>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name FROM bookmark_folders ORDER BY name COLLATE NOCASE")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(BookmarkFolder {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        collect(rows)
+    }
+
+    pub fn rename_bookmark_folder(&mut self, id: i64, name: &str) -> Result<bool> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(false);
+        }
+        let n = self.conn.execute(
+            "UPDATE bookmark_folders SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// F14: delete a folder; its bookmarks move to root (same tx).
+    pub fn delete_bookmark_folder(&mut self, id: i64) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE bookmarks SET folder_id = NULL WHERE folder_id = ?1",
+            params![id],
+        )?;
+        let n = tx.execute("DELETE FROM bookmark_folders WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// F14: move a bookmark to a folder (None = root).
+    pub fn set_bookmark_folder(&mut self, url: &str, folder_id: Option<i64>) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE bookmarks SET folder_id = ?2 WHERE url = ?1",
+            params![url, folder_id],
+        )?;
+        Ok(n > 0)
     }
 
     /// F14: rename a bookmark's title (edit). Returns true if a row matched.
@@ -1556,12 +1681,61 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_6() -> Result<()> {
-        assert_eq!(SCHEMA_VERSION, 6);
+    fn schema_version_is_7() -> Result<()> {
+        assert_eq!(SCHEMA_VERSION, 7);
         assert_eq!(SESSION_BACKUP_LIMIT, 5);
         let store = ProfileStore::open_in_memory()?;
-        assert_eq!(store.schema_version()?, 6);
+        assert_eq!(store.schema_version()?, 7);
         assert!(store.load_session_backups()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_folders_migrate_and_crud() -> Result<()> {
+        // F14: v6 DB gains bookmark_folders + folder_id; folder CRUD
+        // works; deleting a folder nulls its bookmarks (moves to root).
+        let dir = std::env::temp_dir().join(format!("tessera-f14-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL DEFAULT '',
+                    created_at_ms INTEGER NOT NULL
+                );
+                 INSERT INTO bookmarks (url, title, created_at_ms)
+                   VALUES ('https://example.com/', 'Example', 7);",
+            )?;
+            conn.pragma_update(None, "user_version", 6)?;
+        }
+        let mut store = ProfileStore::open(&path)?;
+        assert_eq!(store.schema_version()?, 7);
+        let list = store.list_bookmarks()?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].folder_id, None, "pre-folder bookmarks land in root");
+
+        let work = store.create_bookmark_folder("Work")?;
+        assert_eq!(
+            store.create_bookmark_folder("work")?,
+            work,
+            "name clash reuses id"
+        );
+        assert!(store.set_bookmark_folder("https://example.com/", Some(work))?);
+        assert_eq!(store.list_bookmarks()?[0].folder_id, Some(work));
+        assert!(store.rename_bookmark_folder(work, "Work stuff")?);
+        assert_eq!(store.list_bookmark_folders()?.len(), 1);
+        assert!(store.delete_bookmark_folder(work)?);
+        assert!(store.list_bookmark_folders()?.is_empty());
+        assert_eq!(
+            store.list_bookmarks()?[0].folder_id,
+            None,
+            "deleted folder's bookmarks move to root"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -1588,7 +1762,7 @@ mod tests {
         }
         let mut store = ProfileStore::open(&path)?;
         assert_eq!(store.schema_version()?, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(SCHEMA_VERSION, 7);
         let recent = store.recent_visits(10)?;
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].url, "https://example.org/");
