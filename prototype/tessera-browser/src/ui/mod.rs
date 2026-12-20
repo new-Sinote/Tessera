@@ -1343,6 +1343,19 @@ impl TesseraApp {
         let Some(req) = self.permission_prompts.remove(index) else {
             return;
         };
+        // F15 "Allow once" (store_decision = false, allowed = true):
+        // cache in memory for this session only — never persisted.
+        if !store_decision && allowed && !req.origin.is_empty() && !req.private {
+            self.permission_decisions.insert(
+                (
+                    req.origin.clone(),
+                    req.space_key.clone(),
+                    req.media,
+                    req.permissions,
+                ),
+                true,
+            );
+        }
         if store_decision && !req.origin.is_empty() && !req.private {
             self.permission_decisions.insert(
                 (
@@ -1721,6 +1734,22 @@ impl TesseraApp {
                         .clicked()
                     {
                         answer = Some((false, true));
+                    }
+                    ui.add_space(10.0);
+                    // F15: temporary grant — allowed for this session
+                    // only, never persisted (store_decision = false
+                    // path below uses the in-memory cache only when
+                    // allowed; see answer_permission_by_id note).
+                    if widgets::button(
+                        ui,
+                        &palette,
+                        "Allow once",
+                        None,
+                        widgets::ButtonKind::Secondary,
+                    )
+                    .clicked()
+                    {
+                        answer = Some((true, false));
                     }
                     ui.add_space(10.0);
                     if widgets::button(ui, &palette, "Allow", None, widgets::ButtonKind::Secondary)

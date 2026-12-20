@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags};
 
 /// Current schema version written by this build.
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// Maximum archived-tab rows kept (`archive` prunes oldest beyond this;
 /// Magnetite's model, adopted).
@@ -85,6 +85,18 @@ pub struct DownloadRecord {
     pub total_bytes: i64,
     pub state: String,
     pub updated_at_ms: i64,
+}
+
+/// One permission decision row (F15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRow {
+    pub host: String,
+    pub kind: i64,
+    pub granted_mask: u32,
+    pub denied_mask: u32,
+    pub updated_at_ms: i64,
+    /// 0 = permanent; otherwise unix-ms expiry of a temporary grant.
+    pub expires_at_ms: i64,
 }
 
 /// Outcome of opening the store (F12): the store plus whether an
@@ -322,22 +334,29 @@ impl ProfileStore {
         }
         match version {
             SCHEMA_VERSION => Ok(()),
-            4 => self.migrate_4_to_5(),
+            5 => self.migrate_5_to_6(),
+            4 => {
+                self.migrate_4_to_5()?;
+                self.migrate_5_to_6()
+            }
             3 => {
                 self.migrate_3_to_4()?;
-                self.migrate_4_to_5()
+                self.migrate_4_to_5()?;
+                self.migrate_5_to_6()
             }
             2 => {
                 self.migrate_2_to_3()?;
                 self.migrate_3_to_4()?;
-                self.migrate_4_to_5()
+                self.migrate_4_to_5()?;
+                self.migrate_5_to_6()
             }
             1 => {
-                // v1 -> v2 -> v3 -> v4 -> v5, one transaction per step.
+                // v1 -> v2 -> v3 -> v4 -> v5 -> v6, one transaction per step.
                 self.migrate_1_to_2()?;
                 self.migrate_2_to_3()?;
                 self.migrate_3_to_4()?;
-                self.migrate_4_to_5()
+                self.migrate_4_to_5()?;
+                self.migrate_5_to_6()
             }
             0 => {
                 let tx = self.conn.transaction()?;
@@ -371,6 +390,7 @@ impl ProfileStore {
                         granted_mask INTEGER NOT NULL DEFAULT 0,
                         denied_mask INTEGER NOT NULL DEFAULT 0,
                         updated_at_ms INTEGER NOT NULL,
+                        expires_at_ms INTEGER NOT NULL DEFAULT 0,
                         PRIMARY KEY (host, kind)
                     );
                     CREATE TABLE session (
@@ -506,6 +526,28 @@ impl ProfileStore {
     /// cannot run twice.
     fn migrate_4_to_5(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// v5 -> v6 (F15): permission grant expiry. Adds
+    /// `expires_at_ms` (0 = permanent). Existing rows are permanent.
+    fn migrate_5_to_6(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        // Defensive: hand-built/ancient fixtures may lack the table.
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'permissions'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if exists.is_some() {
+            tx.execute_batch(
+                "ALTER TABLE permissions ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -809,26 +851,84 @@ impl ProfileStore {
         collect(rows)
     }
 
+    /// One stored permission row (F15 dashboard/export).
+    pub fn list_permissions(&self) -> Result<Vec<PermissionRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT host, kind, granted_mask, denied_mask, updated_at_ms, expires_at_ms
+             FROM permissions ORDER BY host, kind",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PermissionRow {
+                host: row.get(0)?,
+                kind: row.get(1)?,
+                granted_mask: row.get::<_, i64>(2)?.max(0) as u32,
+                denied_mask: row.get::<_, i64>(3)?.max(0) as u32,
+                updated_at_ms: row.get(4)?,
+                expires_at_ms: row.get::<_, i64>(5).unwrap_or(0),
+            })
+        })?;
+        collect(rows)
+    }
+
+    /// JSON export of all permission rows (F15: SQLite is
+    /// authoritative and exportable). Ordering is host/kind stable.
+    pub fn export_permissions_json(&self) -> Result<String> {
+        let rows = self.list_permissions()?;
+        let arr: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "host": r.host,
+                    "kind": r.kind,
+                    "granted_mask": r.granted_mask,
+                    "denied_mask": r.denied_mask,
+                    "updated_at_ms": r.updated_at_ms,
+                    "expires_at_ms": r.expires_at_ms,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".to_owned()))
+    }
+
+    /// F15: drop expired temporary grants. Returns rows deleted.
+    pub fn purge_expired_permissions(&mut self, now_ms: i64) -> Result<u64> {
+        let n = self.conn.execute(
+            "DELETE FROM permissions WHERE expires_at_ms > 0 AND expires_at_ms <= ?1",
+            params![now_ms],
+        )?;
+        Ok(n as u64)
+    }
+
     /// Remembered decision for one exact request mask, if every bit in
     /// `mask` has a uniform stored decision. `kind` separates the two
     /// engine bit spaces (general prompts vs media): 0 = general,
     /// 1 = media. Mixed or undecided bits return `None` (prompt).
-    pub fn permission_decision(&self, host: &str, kind: i64, mask: u32) -> Result<Option<bool>> {
+    /// Temporary grants past `expires_at_ms` count as undecided.
+    pub fn permission_decision_at(
+        &self,
+        host: &str,
+        kind: i64,
+        mask: u32,
+        now_ms: i64,
+    ) -> Result<Option<bool>> {
         if mask == 0 {
             return Ok(None);
         }
-        let row: Option<(i64, i64)> = self
+        let row: Option<(i64, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT granted_mask, denied_mask FROM permissions
+                "SELECT granted_mask, denied_mask, expires_at_ms FROM permissions
                  WHERE host = ?1 AND kind = ?2",
                 params![host, kind],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2).unwrap_or(0))),
             )
             .ok();
-        let Some((granted, denied)) = row else {
+        let Some((granted, denied, expires)) = row else {
             return Ok(None);
         };
+        if expires > 0 && expires <= now_ms {
+            return Ok(None);
+        }
         let granted = granted.max(0) as u32;
         let denied = denied.max(0) as u32;
         if mask & !(granted | denied) != 0 {
@@ -840,6 +940,13 @@ impl ProfileStore {
             return Ok(None);
         }
         Ok(Some(mask & denied == 0))
+    }
+
+    /// Back-compat wrapper: decision as of `i64::MIN` (permanent rows
+    /// and unexpired temporaries both resolve; existing callers/tests
+    /// predate expiry and pass no clock).
+    pub fn permission_decision(&self, host: &str, kind: i64, mask: u32) -> Result<Option<bool>> {
+        self.permission_decision_at(host, kind, mask, i64::MIN)
     }
 
     /// Record an allow/deny decision for `bits` (moves them between the
@@ -871,12 +978,13 @@ impl ProfileStore {
             (old_granted & !bits, old_denied | bits)
         };
         self.conn.execute(
-            "INSERT INTO permissions (host, kind, granted_mask, denied_mask, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO permissions (host, kind, granted_mask, denied_mask, updated_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0)
              ON CONFLICT(host, kind) DO UPDATE SET
                  granted_mask = excluded.granted_mask,
                  denied_mask = excluded.denied_mask,
-                 updated_at_ms = excluded.updated_at_ms",
+                 updated_at_ms = excluded.updated_at_ms,
+                 expires_at_ms = 0",
             params![
                 host,
                 kind,
@@ -886,6 +994,25 @@ impl ProfileStore {
             ],
         )?;
         Ok(new_granted)
+    }
+
+    /// F15: record a temporary grant expiring at `expires_at_ms`
+    /// (unix ms; 0 = permanent — prefer `record_permission` then).
+    pub fn record_temporary_permission(
+        &mut self,
+        host: &str,
+        kind: i64,
+        bits: u32,
+        granted: bool,
+        updated_at_ms: i64,
+        expires_at_ms: i64,
+    ) -> Result<u32> {
+        let granted_mask = self.record_permission(host, kind, bits, granted, updated_at_ms)?;
+        self.conn.execute(
+            "UPDATE permissions SET expires_at_ms = ?3 WHERE host = ?1 AND kind = ?2",
+            params![host, kind, expires_at_ms],
+        )?;
+        Ok(granted_mask)
     }
 
     /// Archive a closed tab (bounded to `ARCHIVE_LIMIT` newest rows).
@@ -1369,11 +1496,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_5() -> Result<()> {
-        assert_eq!(SCHEMA_VERSION, 5);
+    fn schema_version_is_6() -> Result<()> {
+        assert_eq!(SCHEMA_VERSION, 6);
         assert_eq!(SESSION_BACKUP_LIMIT, 5);
         let store = ProfileStore::open_in_memory()?;
-        assert_eq!(store.schema_version()?, 5);
+        assert_eq!(store.schema_version()?, 6);
         assert!(store.load_session_backups()?.is_empty());
         Ok(())
     }
@@ -1401,7 +1528,7 @@ mod tests {
         }
         let mut store = ProfileStore::open(&path)?;
         assert_eq!(store.schema_version()?, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 6);
         let recent = store.recent_visits(10)?;
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].url, "https://example.org/");
@@ -1691,6 +1818,41 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].state, "complete");
         assert_eq!(list[0].total_bytes, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_grants_expire_and_export_round_trips() -> Result<()> {
+        // F15: temporary grant resolves until expiry, then prompts;
+        // purge deletes it; export is stable JSON of every row.
+        let mut store = ProfileStore::open_in_memory()?;
+        store.record_temporary_permission("temp.example", 1, 0b1, true, 100, 5_000)?;
+        assert_eq!(
+            store.permission_decision_at("temp.example", 1, 0b1, 4_999)?,
+            Some(true)
+        );
+        assert_eq!(
+            store.permission_decision_at("temp.example", 1, 0b1, 5_000)?,
+            None,
+            "at expiry the grant no longer resolves"
+        );
+        assert_eq!(store.purge_expired_permissions(5_000)?, 1);
+        assert!(store.list_permissions()?.is_empty());
+
+        store.record_permission("perm.example", 0, 0b101, true, 10)?;
+        store.record_permission("perm.example", 0, 0b010, false, 11)?;
+        let rows = store.list_permissions()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].granted_mask, 0b101);
+        assert_eq!(rows[0].denied_mask, 0b010);
+        assert_eq!(rows[0].expires_at_ms, 0, "permanent by default");
+        let json = store.export_permissions_json()?;
+        assert!(json.contains("\"perm.example\""), "export carries host");
+        assert!(json.contains("\"granted_mask\": 5"));
+
+        // Instant revoke: deleting the row makes the next prompt ask.
+        assert_eq!(store.delete_permissions_for_host("perm.example")?, 1);
+        assert_eq!(store.permission_decision("perm.example", 0, 0b1)?, None);
         Ok(())
     }
 

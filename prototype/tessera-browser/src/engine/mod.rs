@@ -234,6 +234,13 @@ pub struct ContextMenuEvent {
 
 /// Human-readable names for `cef_permission_request_types_t` bits set in a
 /// requested-permissions mask. Unknown bits are skipped.
+/// F15 coverage: this table carries camera, microphone, geolocation,
+/// notifications, clipboard, MIDI devices and file-system access;
+/// screen-capture/desktop kinds live in `media_permission_names`
+/// (desktop audio/video). Location is the geolocation bit; USB/
+/// Bluetooth/serial/HID/motion/autoplay-with-sound have no CEF 158
+/// prompt bit in this build, so no prompt is ever fabricated for them
+/// — they are named here only if CEF delivers the bit.
 pub fn permission_names(mask: u32) -> Vec<&'static str> {
     const NAMES: [(u32, &str); 31] = [
         (1, "AR session"),

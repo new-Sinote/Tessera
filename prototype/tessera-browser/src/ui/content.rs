@@ -1424,6 +1424,134 @@ impl TesseraApp {
                     });
                 });
                 ui.add_space(16.0);
+                // F15: permissions source of truth — SQLite is
+                // authoritative; this dashboard lists every stored
+                // decision and revokes instantly (DB row + in-memory
+                // cache). Default is ask-first; nothing is granted
+                // without a prompt.
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Site permissions",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(4.0);
+                    paragraph(
+                        ui,
+                        "Every camera, microphone, location, notification and other device decision Tessera has stored. Revoke takes effect immediately and removes the stored decision.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(8.0);
+                    let rows = self
+                        .profile
+                        .as_ref()
+                        .and_then(|store| store.list_permissions().ok())
+                        .unwrap_or_default();
+                    if rows.is_empty() {
+                        paragraph(
+                            ui,
+                            "No stored permission decisions yet.",
+                            theme::font(12.0),
+                            p.text_disabled,
+                            ui.available_width(),
+                        );
+                    } else {
+                        let mut revoke: Option<String> = None;
+                        for row in &rows {
+                            let kinds = if row.kind == 1 {
+                                crate::engine::media_permission_names(
+                                    row.granted_mask | row.denied_mask,
+                                )
+                            } else {
+                                crate::engine::permission_names(row.granted_mask | row.denied_mask)
+                            };
+                            let expiry = if row.expires_at_ms > 0 {
+                                format!(" · temporary until {}", format_unix_ms(row.expires_at_ms))
+                            } else {
+                                String::new()
+                            };
+                            let label = format!(
+                                "{} — {} (kind {}) · granted {} · denied {}{}",
+                                row.host,
+                                if kinds.is_empty() {
+                                    "device access".to_owned()
+                                } else {
+                                    kinds.join(", ")
+                                },
+                                row.kind,
+                                row.granted_mask,
+                                row.denied_mask,
+                                expiry
+                            );
+                            ui.horizontal(|ui| {
+                                paragraph(ui, &label, theme::font(12.0), p.text_primary, 430.0);
+                                if button(ui, p, "Revoke", None, ButtonKind::Secondary).clicked() {
+                                    revoke = Some(row.host.clone());
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(host) = revoke {
+                            if let Some(store) = &mut self.profile {
+                                let _ = store.delete_permissions_for_host(&host);
+                            }
+                            // Instant: drop every cached decision whose
+                            // origin/space matches the revoked host key.
+                            self.permission_decisions
+                                .retain(|(origin, space_key, _, _), _| {
+                                    crate::core::permission_db_host(space_key, origin) != host
+                                });
+                            self.show_toast(
+                                ui.ctx(),
+                                format!("Revoked permission decision for {host}"),
+                                ToastKind::Info,
+                            );
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if button(
+                        ui,
+                        p,
+                        "Export permissions (JSON)",
+                        None,
+                        ButtonKind::Secondary,
+                    )
+                    .clicked()
+                    {
+                        match self
+                            .profile
+                            .as_ref()
+                            .and_then(|store| store.export_permissions_json().ok())
+                        {
+                            Some(json) => {
+                                let path =
+                                    std::env::temp_dir().join("tessera-permissions-export.json");
+                                match std::fs::write(&path, json) {
+                                    Ok(()) => self.show_toast(
+                                        ui.ctx(),
+                                        format!("Permissions exported to {}", path.display()),
+                                        ToastKind::Info,
+                                    ),
+                                    Err(err) => self.show_toast(
+                                        ui.ctx(),
+                                        format!("Export failed: {err}"),
+                                        ToastKind::Error,
+                                    ),
+                                }
+                            }
+                            None => self.show_toast(
+                                ui.ctx(),
+                                "Profile database unavailable.",
+                                ToastKind::Warning,
+                            ),
+                        }
+                    }
+                });
+                ui.add_space(16.0);
                 // F3: settings change log (local-only, clearable) + seal note.
                 group(ui, p, |ui| {
                     paragraph(
