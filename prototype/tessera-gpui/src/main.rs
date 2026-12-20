@@ -2,18 +2,17 @@
 //!
 //! The egui shell under `prototype/tessera-browser` stays untouched
 //! until this spike passes its exit criteria. This binary proves the
-//! GPUI Kit window + Orbit-style glass theme seam first; sidebar,
-//! tabs and the CEF child HWND arrive in later tasks.
+//! GPUI Kit window + Orbit-style glass theme seam first; the
+//! Orbit-pattern shell frame wired to Tessera's session follows, and
+//! the CEF child HWND bridge arrives in a later task.
 
 mod assets;
+mod shell;
 mod theme;
 
 use std::borrow::Cow;
 
-use gpui_kit::component::theme::ActiveTheme;
-use gpui_kit::{
-    div, AppContext, Context, ParentElement, Render, Styled, TaskExt, Window, WindowOptions,
-};
+use gpui_kit::{AppContext, TaskExt, TitlebarOptions, WindowOptions};
 
 /// Bundled Geist weights (SIL OFL 1.1), registered with GPUI's text
 /// system at startup. Bytes are borrowed from the egui shell's assets
@@ -24,26 +23,6 @@ const GEIST_FONTS: &[&[u8]] = &[
     include_bytes!("../../tessera-browser/assets/fonts/Geist-SemiBold.ttf"),
     include_bytes!("../../tessera-browser/assets/fonts/GeistMono-Regular.ttf"),
 ];
-
-/// Empty shell view: the glass backdrop proving window + theme.
-struct SpikeView;
-
-impl Render for SpikeView {
-    fn render(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl gpui_kit::IntoElement {
-        div()
-            .flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child("Tessera GPUI spike")
-    }
-}
 
 fn main() {
     // CEF helper processes are this same executable relaunched with
@@ -75,8 +54,15 @@ fn main() {
 
             theme::apply_system_glass(cx);
 
-            gpui_kit::open_window(WindowOptions::default(), cx, |_window, cx| {
-                cx.new(|_| SpikeView)
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Tessera".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| shell::BrowserShell::new(window, cx))
             })
             .detach_and_log_err(cx);
         });
