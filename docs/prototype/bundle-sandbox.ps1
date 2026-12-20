@@ -31,6 +31,10 @@ foreach ($f in 'libcef.dll', 'chrome_elf.dll', 'd3dcompiler_47.dll', 'dxcompiler
   Copy-Item (Join-Path $cefdist $f) $OutDir -Force
 }
 Copy-Item (Join-Path $cefdist 'locales') $OutDir -Recurse -Force
+# R2: ship third-party notices + licence beside the runtime.
+Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.txt") $OutDir -Force
+$licenseSrc = Join-Path $repoRoot 'LICENSE'
+if (Test-Path $licenseSrc) { Copy-Item $licenseSrc $OutDir -Force }
 Copy-Item (Join-Path $root "target\$profile\tessera_browser.dll") $OutDir -Force
 Copy-Item (Join-Path $root "target\$profile\tessera_browser.pdb") $OutDir -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $cefdist 'bootstrap.exe') (Join-Path $OutDir 'tessera_browser.exe') -Force

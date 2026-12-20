@@ -65,7 +65,8 @@ jobs:
             'icudtl.dat', 'resources.pak',
             'chrome_100_percent.pak', 'chrome_200_percent.pak',
             'v8_context_snapshot.bin', 'vk_swiftshader_icd.json',
-            'locales'
+            'locales',
+            'THIRD_PARTY_NOTICES.txt', 'LICENSE'
           )
           $missing = $expected | Where-Object { -not (Test-Path (Join-Path $bundle $_)) }
           if ($missing) {
