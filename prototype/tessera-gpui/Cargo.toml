@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 gpui-kit = "1.0.0"
+# Tarn's UI code (copied) calls raw GPUI APIs (svg(), canvas) that
+# gpui-kit does not re-export; same gpui 0.3.0 gpui-kit already pulls.
+gpui = "0.3.0"
 # Plain-binary CEF mode (no_sandbox=1): the sandbox bundle needs
 # bootstrap.exe + client DLL exporting RunWinMain, which stays the egui
 # entry; this spike is its own executable. See GPUI_UI_REPLICATION.md.

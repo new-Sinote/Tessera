@@ -273,6 +273,59 @@ Verdict unchanged: **CONDITIONAL NO-GO** — these ports add
 surfaces, they do not close the §9.3 live gaps (CJK IME,
 page-click typing, live dialogs, DPI/150%, sandbox bundle).
 
+## 11. Tarn rebuild (2026-12-21): previous UI discarded, Tarn UI copied
+
+Owner direction superseding §10's ports: ignore the previous
+(Orbit/Echo-pattern) UI entirely; rebuild the spike shell from
+Tarn's code one-for-one ("basically code copy"), no logos.
+Snapshot `C:\Users\Me\Downloads\tarn-browser-main` (top-level
+LICENSE authoritative per the permanent rule).
+
+1. **Reference snapshot (commit `6a8cc55`).** Tarn `crates/ui`
+   (theme/glass/controls/icon/menu/motion/glide/progress/text/
+   text_input) + generic `icons/*.svg` + window-shell files from
+   `crates/app` (browser/toolbar/sidebar/tabs/spaces/content/
+   address/toast/command-bar) verbatim under
+   `prototype/tessera-gpui/reference/tarn-ui/` (163 files).
+   Brand marks, service logos (`brand/`, `brands/`), AI assistant,
+   sync, and extensions excluded by product rule. The 37 generic
+   glyph SVGs the shell draws are embedded live from
+   `prototype/tessera-gpui/assets/icons/`.
+2. **Live copy.** `src/tarn_icon.rs` is Tarn's `icon.rs` macro +
+   `icon()` kept whole (subset enum), served first by
+   `src/assets.rs`; spike gains a direct `gpui = "0.3.0"` dep
+   (the version gpui-kit already pulls) so Tarn's raw-GPUI calls
+   compile. `src/theme.rs` is rewritten on Tarn's `browser-core`
+   `Tokens` DARK/LIGHT values (Solid style; Liquid Glass needs
+   Tarn's vendored-GPUI `paint_glass`, unavailable in gpui-kit)
+   plus Tarn metrics (toolbar 46, sidebar 256/6px margin, tab
+   row 30, radii 6/9/12/14/16, type scale 17/13/12/11).
+   `src/shell.rs` rendering is rebuilt Tarn-style — floating
+   sidebar card (header toggle/title/new-tab, Pinned/Today 30px
+   rows with initial avatars, footer downloads toggle + space
+   dots + profile avatar), classic toolbar (nav left, centred
+   origin chip max-560 with shield/host/star, actions right),
+   page card on the `page` token — with every handler, engine
+   bridge, focus, bounds, prompt, find, toast, download, and
+   suggestion behaviour from §§8–10 unchanged underneath.
+   Space tint is Tarn's sidebar tint at 10% (softened after the
+   first live screenshot read too strong at 18%).
+3. **Deviations from literal Tarn (named, per §1 rule):** Solid
+   instead of Liquid Glass (platform painting unavailable);
+   gpui-kit `Input` instead of Tarn's copied `text_input.rs`
+   (the copy sits in the reference snapshot; the spike's focus
+   contract is built on gpui-kit's input); favicons are initial
+   avatars (Tessera `Session` carries no favicon); shield/star
+   actions navigate/toast honestly instead of popovers.
+
+Gate: fmt/clippy clean, spike tests 24/24, egui suite untouched
+(154/154, verified before this rebuild), release build green.
+Live: isolated-profile debug launch renders the Tarn shell
+(floating tinted card, Today rows, centred chip, footer dots);
+instance left running fronted for the owner at capture time.
+Verdict unchanged: **CONDITIONAL NO-GO** (§9.3 gaps stand; this
+rebuild changes the spike's visual source, not its exit gates).
+
 Verification per step: `cargo fmt --check`, `cargo clippy
 --offline --all-targets -- -D warnings`, `cargo test --offline`
 (keep the 150-test core/engine suite green throughout; UI tests via

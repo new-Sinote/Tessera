@@ -7889,6 +7889,7 @@ name = "tessera-gpui-spike"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "gpui",
  "gpui-kit",
  "raw-window-handle",
  "tessera-browser",

@@ -25,10 +25,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use gpui_kit::actions;
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::theme::ActiveTheme;
-use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, IconName, Sizable};
+use gpui_kit::component::{h_flex, v_flex, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -50,8 +50,8 @@ use tessera_browser::UserEvent;
 /// (`prototype/tessera-browser/src/core/settings.rs`).
 const SEARCH_TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
 
-/// Sidebar width in logical pixels (Tessera comfortable density).
-const SIDEBAR_WIDTH: f32 = 232.0;
+/// Sidebar width in logical pixels (Tarn SIDEBAR_WIDTH).
+const SIDEBAR_WIDTH: f32 = crate::theme::SIDEBAR_WIDTH;
 
 actions!(
     browser_shell,
@@ -320,6 +320,11 @@ pub struct BrowserShell {
     /// omnibox focus; empty when the profile DB is absent.
     suggestion_visits: Vec<Visit>,
     suggestion_bookmarks: Vec<Bookmark>,
+    /// Sidebar downloads section visibility (Tarn footer button).
+    downloads_visible: bool,
+    /// Last window appearance, for Tarn token selection in
+    /// sub-renders that have no &Window (sidebar tint, page).
+    dark_mode: bool,
     content_bounds: Option<Bounds<Pixels>>,
     /// Written by the page area's prepaint callback; synced into
     /// `content_bounds` on the next frame's render.
@@ -443,6 +448,8 @@ impl BrowserShell {
             seen_downloads: HashMap::new(),
             suggestion_visits: Vec::new(),
             suggestion_bookmarks: Vec::new(),
+            downloads_visible: true,
+            dark_mode: true,
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -483,6 +490,8 @@ impl BrowserShell {
             seen_downloads: HashMap::new(),
             suggestion_visits: Vec::new(),
             suggestion_bookmarks: Vec::new(),
+            downloads_visible: true,
+            dark_mode: true,
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -1248,95 +1257,131 @@ impl BrowserShell {
         }
     }
 
+    /// Tarn `icon_frame`/`icon_button` (28x28, row radius, hover
+    /// fill, 16px glyph) on gpui-kit divs. Disabled buttons render
+    /// at 40% opacity with no click handler.
     fn toolbar_button(
         id: &'static str,
-        icon: IconName,
-        label: &'static str,
+        icon: crate::tarn_icon::Icon,
+        _label: &'static str,
         disabled: bool,
         cx: &Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Button {
-        Button::new(id)
-            .ghost()
-            .small()
-            .icon(icon)
-            .tooltip(label)
-            .disabled(disabled)
-            .on_click(cx.listener(move |this, _event, window, cx| {
+    ) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let glyph_color = if disabled {
+            theme.muted_foreground
+        } else {
+            theme.foreground
+        };
+        let mut button = div()
+            .id(id)
+            .w(px(28.0))
+            .h(px(28.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .relative()
+            .rounded(px(crate::theme::RADIUS_ROW))
+            .when(disabled, |this| this.opacity(0.4))
+            .when(!disabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+            })
+            .child(crate::tarn_icon::icon(
+                icon,
+                crate::tarn_icon::ICON_MEDIUM,
+                glyph_color.into(),
+            ));
+        if !disabled {
+            button = button.on_click(cx.listener(move |this, _event, window, cx| {
                 on_click(this, window, cx);
-            }))
+            }));
+        }
+        button
     }
 
+    /// Tarn sidebar: a floating card (6px margins, tile radius)
+    /// holding the header (toggle, space title, new tab), pinned
+    /// and Today tab rows (30px), live download rows, and a 44px
+    /// footer (downloads toggle, space dots, profile avatar).
+    /// Space switching lives in the footer dots (Tarn `space_dots`).
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
+        let active_space = self.session.spaces.get(self.session.active_space);
+        let sidebar_bg = active_space.map_or(theme.sidebar, |space| {
+            crate::theme::space_backdrop(space.color, self.dark_mode)
+        });
         let mut column = v_flex()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
+            .mt(px(crate::theme::SIDEBAR_MARGIN))
+            .mb(px(crate::theme::SIDEBAR_MARGIN))
+            .ml(px(crate::theme::SIDEBAR_MARGIN))
+            .mr(px(crate::theme::SIDEBAR_MARGIN))
             .gap_1()
-            .p_2()
-            .bg(theme.sidebar)
+            .px(px(8.0))
+            .text_size(px(13.0))
+            .bg(sidebar_bg)
             .text_color(theme.sidebar_foreground)
-            .border_r_1()
+            .rounded(px(crate::theme::RADIUS_TILE))
+            .border_1()
             .border_color(theme.sidebar_border);
 
-        for (space_index, space) in self.session.spaces.iter().enumerate() {
-            let is_active_space = space_index == self.session.active_space;
-            let space_color = space.color;
-            column = column.child(
-                div()
-                    .id(format!("space-{}", space.id))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .when(is_active_space, |this| {
-                        this.bg(theme.sidebar_primary)
-                            .text_color(theme.sidebar_primary_foreground)
-                    })
-                    .hover(|style| style.bg(theme.sidebar_accent))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
+        let space_title = active_space.map_or_else(String::new, |s| s.name.clone());
+        column = column.child(
+            h_flex()
+                .h(px(crate::theme::HEADER_HEIGHT))
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(Self::toolbar_button(
+                    "sidebar-toggle",
+                    crate::tarn_icon::Icon::Sidebar,
+                    "Toggle sidebar",
+                    false,
+                    cx,
+                    |this, _window, cx| {
+                        this.toggle_sidebar();
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .child(space_title),
+                        ),
+                )
+                .child(Self::toolbar_button(
+                    "sidebar-new-tab",
+                    crate::tarn_icon::Icon::Plus,
+                    "New tab",
+                    false,
+                    cx,
+                    |this, window, cx| {
                         let was_editing = this.omnibox_editing;
-                        this.switch_space(space_index);
+                        this.new_tab();
                         this.sync_omnibox_to_active_tab(window, cx);
                         if was_editing {
                             this.leave_omnibox(window, cx);
                         }
                         this.sync_engine_host_focus();
                         cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .size(px(8.0))
-                                    .rounded_full()
-                                    .bg(crate::theme::space_dot(space_color)),
-                            )
-                            .child(div().truncate().child(space.name.clone())),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .child(space.tabs.len().to_string()),
-                    ),
-            );
-        }
+                    },
+                )),
+        );
 
-        if self.session.active_space < self.session.spaces.len() {
-            let space = &self.session.spaces[self.session.active_space];
-            // Echo/Orbit section model: Pinned first (its own
-            // header), then Today. Rows keep the flat list's
-            // click/close behaviour and stable `tab-<id>` ids.
+        if let Some(space) = active_space {
             let (pinned_ids, today_ids) = sidebar_sections(space);
             let has_pinned = !pinned_ids.is_empty();
             if has_pinned {
@@ -1345,11 +1390,13 @@ impl BrowserShell {
                         .px_2()
                         .pt_2()
                         .text_size(px(11.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
                         .child("Pinned"),
                 );
             }
             let mut seen_today_header = false;
+            let space_color = space.color;
             let ordered_tabs: Vec<&tessera_browser::core::Tab> = pinned_ids
                 .iter()
                 .chain(today_ids.iter())
@@ -1357,7 +1404,6 @@ impl BrowserShell {
                 .collect();
             for tab in ordered_tabs {
                 if tab.pinned && has_pinned {
-                    // Pinned rows already follow their header.
                 } else if !seen_today_header {
                     seen_today_header = true;
                     column = column.child(
@@ -1365,25 +1411,38 @@ impl BrowserShell {
                             .px_2()
                             .pt_2()
                             .text_size(px(11.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
                             .child("Today"),
                     );
                 }
                 let is_active = Some(tab.id) == space.active_tab().map(|active| active.id);
                 let tab_id = tab.id;
+                let mut avatar_bg = crate::theme::space_dot(space_color);
+                avatar_bg.a = 0.25;
+                let initial = tab
+                    .title
+                    .trim()
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().collect::<String>())
+                    .unwrap_or_default();
                 column = column.child(
                     div()
                         .id(format!("tab-{tab_id}"))
+                        .h(px(crate::theme::TAB_ROW_HEIGHT))
                         .flex()
+                        .flex_none()
                         .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(8.0))
+                        .gap_2()
+                        .px(px(6.0))
+                        .rounded(px(crate::theme::RADIUS_ROW))
                         .cursor_pointer()
                         .when(is_active, |this| {
                             this.bg(theme.sidebar_primary)
                                 .text_color(theme.sidebar_primary_foreground)
+                                .border_1()
+                                .border_color(theme.list_active_border)
                         })
                         .hover(|style| style.bg(theme.sidebar_accent))
                         .on_click(cx.listener(move |this, _event, window, cx| {
@@ -1397,16 +1456,33 @@ impl BrowserShell {
                             }
                             cx.notify();
                         }))
-                        .when(tab.pinned, |this| {
-                            this.child(Icon::new(gpui_kit::assets::IconName::Pin))
-                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(18.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(avatar_bg)
+                                .text_size(px(10.0))
+                                .text_color(crate::theme::space_dot(space_color))
+                                .child(initial),
+                        )
                         .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
+                        .when(tab.pinned, |this| {
+                            this.child(crate::tarn_icon::icon(
+                                crate::tarn_icon::Icon::Pin,
+                                crate::tarn_icon::ICON_SMALL,
+                                theme.muted_foreground.into(),
+                            ))
+                        })
                         .child(
                             div()
                                 .id(format!("tab-close-{tab_id}"))
                                 .flex_shrink_0()
                                 .size(px(18.0))
-                                .rounded(px(6.0))
+                                .rounded(px(5.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1423,195 +1499,329 @@ impl BrowserShell {
                                     this.sync_engine_host_focus();
                                     cx.notify();
                                 }))
-                                .child(Icon::new(gpui_kit::assets::IconName::X)),
+                                .child(crate::tarn_icon::icon(
+                                    crate::tarn_icon::Icon::Close,
+                                    11.0,
+                                    theme.muted_foreground.into(),
+                                )),
                         ),
                 );
             }
         }
 
-        // Sidebar download rows (Orbit `downloads_ui` pattern):
-        // live engine snapshot with pause/resume + cancel wired to
-        // the same engine actions the egui downloads page uses.
-        // Finished downloads leave this list (history lives on the
-        // egui downloads page) and earn a toast via
-        // `note_download_changes`.
-        if let Some(engine) = &self.engine {
-            let active = engine.active_downloads();
-            if !active.is_empty() {
-                column = column.child(
-                    div()
-                        .px_2()
-                        .pt_2()
-                        .text_size(px(11.0))
-                        .text_color(theme.muted_foreground)
-                        .child("Downloads"),
-                );
-                for download in active {
-                    let tab_id = download.tab_id;
-                    let download_id = download.id;
-                    let paused = download.record.state == "interrupted";
-                    let label = download_label(&download.record.path, &download.record.url);
-                    let status = match download_percent(
-                        download.record.received_bytes,
-                        download.record.total_bytes,
-                    ) {
-                        Some(percent) => format!("{percent}%"),
-                        None => format!("{} bytes", download.record.received_bytes.max(0)),
-                    };
-                    let toggle_label = if paused { "Resume" } else { "Pause" };
+        if self.downloads_visible {
+            if let Some(engine) = &self.engine {
+                let active = engine.active_downloads();
+                if !active.is_empty() {
                     column = column.child(
                         div()
-                            .id(format!("download-{tab_id}-{download_id}"))
-                            .flex()
-                            .items_center()
-                            .gap_1()
                             .px_2()
-                            .py_1()
-                            .rounded(px(8.0))
-                            .hover(|style| style.bg(theme.sidebar_accent))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().truncate().child(label))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(status),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(format!("download-toggle-{tab_id}-{download_id}"))
-                                    .flex_shrink_0()
-                                    .px_1()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme.sidebar_primary))
-                                    .text_size(px(11.0))
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        if let Some(engine) = &this.engine {
-                                            if paused {
-                                                engine.download_resume(tab_id, download_id);
-                                            } else {
-                                                engine.download_pause(tab_id, download_id);
-                                            }
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(toggle_label),
-                            )
-                            .child(
-                                div()
-                                    .id(format!("download-cancel-{tab_id}-{download_id}"))
-                                    .flex_shrink_0()
-                                    .px_1()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme.sidebar_primary))
-                                    .text_size(px(11.0))
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        if let Some(engine) = &this.engine {
-                                            engine.download_cancel(tab_id, download_id);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("Cancel"),
-                            ),
+                            .pt_2()
+                            .text_size(px(11.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("Downloads"),
                     );
+                    for download in active {
+                        let tab_id = download.tab_id;
+                        let download_id = download.id;
+                        let paused = download.record.state == "interrupted";
+                        let label = download_label(&download.record.path, &download.record.url);
+                        let status = match download_percent(
+                            download.record.received_bytes,
+                            download.record.total_bytes,
+                        ) {
+                            Some(percent) => format!("{percent}%"),
+                            None => format!("{} bytes", download.record.received_bytes.max(0)),
+                        };
+                        let toggle_label = if paused { "Resume" } else { "Pause" };
+                        column = column.child(
+                            div()
+                                .id(format!("download-{tab_id}-{download_id}"))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(crate::theme::RADIUS_ROW))
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().truncate().child(label))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted_foreground)
+                                                .child(status),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("download-toggle-{tab_id}-{download_id}"))
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme.sidebar_primary))
+                                        .text_size(px(11.0))
+                                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                                            if let Some(engine) = &this.engine {
+                                                if paused {
+                                                    engine.download_resume(tab_id, download_id);
+                                                } else {
+                                                    engine.download_pause(tab_id, download_id);
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(toggle_label),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("download-cancel-{tab_id}-{download_id}"))
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme.sidebar_primary))
+                                        .text_size(px(11.0))
+                                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                                            if let Some(engine) = &this.engine {
+                                                engine.download_cancel(tab_id, download_id);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                ),
+                        );
+                    }
                 }
             }
         }
 
-        column.child(
+        column = column.child(div().flex_1());
+
+        let mut footer = h_flex()
+            .h(px(44.0))
+            .flex_none()
+            .items_center()
+            .px_1()
+            .child(Self::toolbar_button(
+                "footer-downloads",
+                crate::tarn_icon::Icon::FileDown,
+                "Downloads",
+                false,
+                cx,
+                |this, _window, cx| {
+                    this.downloads_visible = !this.downloads_visible;
+                    cx.notify();
+                },
+            ));
+        let mut dots = h_flex().items_center().gap_1();
+        for (space_index, space) in self.session.spaces.iter().enumerate() {
+            let is_current = space_index == self.session.active_space;
+            let dot_color = if is_current {
+                crate::theme::space_dot(space.color)
+            } else {
+                theme.muted_foreground
+            };
+            dots = dots.child(
+                div()
+                    .id(format!("space-dot-{}", space.id))
+                    .h(px(20.0))
+                    .px(px(3.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(crate::theme::RADIUS_ROW))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let was_editing = this.omnibox_editing;
+                        this.switch_space(space_index);
+                        this.sync_omnibox_to_active_tab(window, cx);
+                        if was_editing {
+                            this.leave_omnibox(window, cx);
+                        }
+                        this.sync_engine_host_focus();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(if is_current { 16.0 } else { 6.0 }))
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(dot_color),
+                    ),
+            );
+        }
+        footer = footer.child(
             div()
-                .id("new-tab")
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded(px(8.0))
+                .justify_center()
+                .child(dots),
+        );
+        let avatar_initial = active_space.map_or_else(String::new, |s| {
+            s.name
+                .trim()
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_default()
+        });
+        let avatar_color =
+            active_space.map_or(theme.muted_foreground, |s| crate::theme::space_dot(s.color));
+        footer = footer.child(
+            div()
+                .id("footer-profile")
+                .flex_shrink_0()
+                .size(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
-                .hover(|style| style.bg(theme.sidebar_accent))
                 .on_click(cx.listener(|this, _event, window, cx| {
                     let was_editing = this.omnibox_editing;
-                    this.new_tab();
-                    this.sync_omnibox_to_active_tab(window, cx);
+                    this.session
+                        .navigate_active("tessera://settings".to_owned());
                     if was_editing {
                         this.leave_omnibox(window, cx);
                     }
+                    this.reconcile_engine();
+                    this.sync_omnibox_to_active_tab(window, cx);
                     this.sync_engine_host_focus();
                     cx.notify();
                 }))
-                .child(IconName::Plus)
-                .child("New tab"),
-        )
+                .child(
+                    div()
+                        .size(px(22.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(avatar_color)
+                        .border_1()
+                        .border_color(avatar_color)
+                        .child(avatar_initial),
+                ),
+        );
+        column.child(footer)
     }
 
+    /// Tarn origin chip (`toolbar::origin_chip` + `render_classic`):
+    /// a pill field — shield button, centred host, star button —
+    /// max 560pt wide. Editing swaps the host for the input and
+    /// lists ranked suggestions below it; clicking a suggestion
+    /// navigates exactly like Enter on that text.
     fn render_omnibox(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         if self.omnibox_editing {
             if let Some(input) = &self.omnibox {
-                // Command-bar suggestions (Orbit `command_bar` +
-                // Echo history suggestions): ranked matches under
-                // the field while editing; a click navigates
-                // exactly like Enter on that text.
                 let query = input.read(cx).value().to_owned();
                 let mut column = v_flex().flex_1().min_w_0().gap_1();
-                column = column.child(Input::new(input));
-                for suggestion in self.current_suggestions(&query) {
-                    let insert = suggestion.insert.clone();
-                    column = column.child(
-                        div()
-                            .id(format!("suggestion-{}", suggestion.insert))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme.sidebar_accent))
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.enter_omnibox(&insert);
-                                this.leave_omnibox(window, cx);
-                                this.sync_engine_focus(false);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.muted_foreground)
-                                    .child(suggestion.kind.to_owned()),
-                            )
-                            .child(div().flex_1().min_w_0().truncate().child(suggestion.title))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.muted_foreground)
-                                    .child(suggestion.insert),
-                            ),
-                    );
+                column = column.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .h(px(36.0))
+                        .px_2()
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(crate::tarn_icon::icon(
+                            crate::tarn_icon::Icon::Search,
+                            crate::tarn_icon::ICON,
+                            theme.muted_foreground.into(),
+                        ))
+                        .child(div().flex_1().min_w_0().child(Input::new(input))),
+                );
+                let suggestions = self.current_suggestions(&query);
+                if !suggestions.is_empty() {
+                    let mut panel = v_flex()
+                        .gap_1()
+                        .p_1()
+                        .rounded(px(crate::theme::RADIUS_PANEL))
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(theme.border);
+                    for suggestion in suggestions {
+                        let insert = suggestion.insert.clone();
+                        panel = panel.child(
+                            div()
+                                .id(format!("suggestion-{}", suggestion.insert))
+                                .h(px(30.0))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .rounded(px(crate::theme::RADIUS_ROW))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    this.enter_omnibox(&insert);
+                                    this.leave_omnibox(window, cx);
+                                    this.sync_engine_focus(false);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(suggestion.kind.to_owned()),
+                                )
+                                .child(div().flex_1().min_w_0().truncate().child(suggestion.title))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child(suggestion.insert),
+                                ),
+                        );
+                    }
+                    column = column.child(panel);
                 }
                 return column.into_any_element();
             }
         }
         let active = self.session.active_tab();
-        let (pill_id, label) = match active {
-            Some(tab) => (format!("omnibox-pill-{}", tab.id), tab.url.clone()),
+        let (pill_id, host_label) = match active {
+            Some(tab) if Engine::is_internal(&tab.url) => {
+                (format!("omnibox-pill-{}", tab.id), tab.url.clone())
+            }
+            Some(tab) => {
+                let host = tessera_browser::core::host_of(&tab.url);
+                let label = if host.is_empty() {
+                    tab.url.clone()
+                } else {
+                    host
+                };
+                (format!("omnibox-pill-{}", tab.id), label)
+            }
             None => ("omnibox-pill-none".to_owned(), String::new()),
+        };
+        let host_label = if host_label.is_empty() {
+            "Search or enter address".to_owned()
+        } else {
+            host_label
         };
         div()
             .id(pill_id)
             .flex_1()
             .min_w_0()
+            .h(px(36.0))
+            .px(px(6.0))
             .flex()
             .items_center()
-            .px_3()
-            .h(px(32.0))
-            .rounded(px(16.0))
+            .gap_1()
+            .rounded_full()
             .bg(theme.muted)
             .border_1()
             .border_color(theme.border)
@@ -1620,7 +1830,73 @@ impl BrowserShell {
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.focus_omnibox(window, cx);
             }))
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .id("origin-shield")
+                    .flex_none()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.show_toast("Shield: Standard — Site Settings".to_owned());
+                        cx.notify();
+                    }))
+                    .child(crate::tarn_icon::icon(
+                        crate::tarn_icon::Icon::Shield,
+                        crate::tarn_icon::ICON,
+                        theme.muted_foreground.into(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(theme.muted_foreground)
+                            .child(host_label),
+                    ),
+            )
+            .child(
+                div()
+                    .id("origin-star")
+                    .flex_none()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        cx.stop_propagation();
+                        let was_editing = this.omnibox_editing;
+                        this.session
+                            .navigate_active("tessera://bookmarks".to_owned());
+                        if was_editing {
+                            this.leave_omnibox(window, cx);
+                        }
+                        this.reconcile_engine();
+                        this.sync_omnibox_to_active_tab(window, cx);
+                        this.sync_engine_host_focus();
+                        cx.notify();
+                    }))
+                    .child(crate::tarn_icon::icon(
+                        crate::tarn_icon::Icon::Star,
+                        crate::tarn_icon::ICON,
+                        theme.muted_foreground.into(),
+                    )),
+            )
             .into_any_element()
     }
 
@@ -1783,7 +2059,7 @@ impl BrowserShell {
             .child(div().w(px(220.0)).child(Input::new(input)))
             .child(Self::toolbar_button(
                 "find-next",
-                IconName::ArrowDown,
+                crate::tarn_icon::Icon::ArrowDown,
                 "Find next",
                 false,
                 cx,
@@ -1798,7 +2074,7 @@ impl BrowserShell {
             ))
             .child(Self::toolbar_button(
                 "find-prev",
-                IconName::ArrowUp,
+                crate::tarn_icon::Icon::ArrowUp,
                 "Find previous",
                 false,
                 cx,
@@ -1825,7 +2101,11 @@ impl BrowserShell {
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.close_find(window, cx);
                     }))
-                    .child(Icon::new(gpui_kit::assets::IconName::X)),
+                    .child(crate::tarn_icon::icon(
+                        crate::tarn_icon::Icon::Close,
+                        crate::tarn_icon::ICON,
+                        theme.muted_foreground.into(),
+                    )),
             )
             .into_any_element()
     }
@@ -1869,7 +2149,11 @@ impl BrowserShell {
                                 this.dismiss_oldest_toast();
                                 cx.notify();
                             }))
-                            .child(Icon::new(gpui_kit::assets::IconName::X)),
+                            .child(crate::tarn_icon::icon(
+                                crate::tarn_icon::Icon::Close,
+                                crate::tarn_icon::ICON,
+                                theme.muted_foreground.into(),
+                            )),
                     ),
             );
         }
@@ -1898,11 +2182,11 @@ impl BrowserShell {
         };
         div()
             .flex_1()
-            .m_2()
-            .rounded(px(12.0))
+            .m(px(crate::theme::SIDEBAR_MARGIN))
+            .rounded(px(crate::theme::RADIUS_PANEL))
             .border_1()
             .border_color(theme.border)
-            .bg(theme.background)
+            .bg(crate::theme::page(self.dark_mode))
             .overflow_hidden()
             .child(
                 div()
@@ -1986,25 +2270,12 @@ impl Render for BrowserShell {
         }
         self.detect_page_click(window, cx);
 
-        let (background, foreground, title_bar, title_bar_border) = {
+        self.dark_mode = window.appearance() == gpui_kit::WindowAppearance::Dark;
+        let (background, foreground) = {
             let theme = cx.theme();
-            // Per-Space tint backdrop (Orbit pattern): the window
-            // ground behind the glass carries the active Space's
-            // colour; chrome surfaces stay theme glass over it.
-            let dark = window.appearance() == gpui_kit::WindowAppearance::Dark;
-            let tinted = self
-                .session
-                .spaces
-                .get(self.session.active_space)
-                .map_or(theme.background, |space| {
-                    crate::theme::space_backdrop(space.color, dark)
-                });
-            (
-                tinted,
-                theme.foreground,
-                theme.title_bar,
-                theme.title_bar_border,
-            )
+            // Tarn Solid: window ground is the backdrop token; the
+            // Space tint lives on the sidebar card only.
+            (theme.background, theme.foreground)
         };
         let can_back = self.session.can_go_back();
         let can_forward = self.session.can_go_forward();
@@ -2087,63 +2358,118 @@ impl Render for BrowserShell {
             .bg(background)
             .text_color(foreground)
             .child(
+                // Tarn `render_classic`: 46px bar over the backdrop,
+                // nav buttons left in a flex_1 side, origin chip
+                // centred (max 560), actions right in a flex_1 side.
                 h_flex()
+                    // min_h, not h: while editing, the centred
+                    // column is chip + suggestion panel (taller
+                    // than 46px); a fixed height centred it and
+                    // clipped the input at the window top. Growing
+                    // pushes the page down, like the prompt strip.
+                    .min_h(px(crate::theme::TOOLBAR_HEIGHT))
+                    .flex_none()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .px_2()
-                    .py_2()
-                    .bg(title_bar)
-                    .border_b_1()
-                    .border_color(title_bar_border)
-                    .child(Self::toolbar_button(
-                        "toggle-sidebar",
-                        IconName::PanelLeft,
-                        "Toggle sidebar",
-                        false,
-                        cx,
-                        |this, _window, cx| {
-                            this.toggle_sidebar();
-                            cx.notify();
-                        },
-                    ))
-                    .child(Self::toolbar_button(
-                        "go-back",
-                        IconName::ArrowLeft,
-                        "Back",
-                        !can_back,
-                        cx,
-                        |this, window, cx| {
-                            if this.go_back() {
-                                this.sync_omnibox_to_active_tab(window, cx);
-                            }
-                            cx.notify();
-                        },
-                    ))
-                    .child(Self::toolbar_button(
-                        "go-forward",
-                        IconName::ArrowRight,
-                        "Forward",
-                        !can_forward,
-                        cx,
-                        |this, window, cx| {
-                            if this.go_forward() {
-                                this.sync_omnibox_to_active_tab(window, cx);
-                            }
-                            cx.notify();
-                        },
-                    ))
-                    .child(Self::toolbar_button(
-                        "reload-tab",
-                        IconName::RotateCw,
-                        "Reload",
-                        false,
-                        cx,
-                        |this, _window, cx| {
-                            this.reload_active();
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.render_omnibox(cx)),
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_1()
+                            .child(Self::toolbar_button(
+                                "go-back",
+                                crate::tarn_icon::Icon::Back,
+                                "Back",
+                                !can_back,
+                                cx,
+                                |this, window, cx| {
+                                    if this.go_back() {
+                                        this.sync_omnibox_to_active_tab(window, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(Self::toolbar_button(
+                                "go-forward",
+                                crate::tarn_icon::Icon::Forward,
+                                "Forward",
+                                !can_forward,
+                                cx,
+                                |this, window, cx| {
+                                    if this.go_forward() {
+                                        this.sync_omnibox_to_active_tab(window, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(Self::toolbar_button(
+                                "reload-tab",
+                                crate::tarn_icon::Icon::Reload,
+                                "Reload",
+                                false,
+                                cx,
+                                |this, _window, cx| {
+                                    this.reload_active();
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(560.0))
+                            .flex_none()
+                            .child(self.render_omnibox(cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .when(!self.sidebar_visible, |this| {
+                                this.child(Self::toolbar_button(
+                                    "toggle-sidebar",
+                                    crate::tarn_icon::Icon::Sidebar,
+                                    "Toggle sidebar",
+                                    false,
+                                    cx,
+                                    |this, _window, cx| {
+                                        this.toggle_sidebar();
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                            .child(Self::toolbar_button(
+                                "toggle-find",
+                                crate::tarn_icon::Icon::Search,
+                                "Find",
+                                false,
+                                cx,
+                                |this, window, cx| {
+                                    this.toggle_find(window, cx);
+                                },
+                            ))
+                            .child(Self::toolbar_button(
+                                "open-settings",
+                                crate::tarn_icon::Icon::Gear,
+                                "Settings",
+                                false,
+                                cx,
+                                |this, window, cx| {
+                                    let was_editing = this.omnibox_editing;
+                                    this.session
+                                        .navigate_active("tessera://settings".to_owned());
+                                    if was_editing {
+                                        this.leave_omnibox(window, cx);
+                                    }
+                                    this.reconcile_engine();
+                                    this.sync_omnibox_to_active_tab(window, cx);
+                                    this.sync_engine_host_focus();
+                                    cx.notify();
+                                },
+                            )),
+                    ),
             )
             .child(self.render_prompt_strip(cx).into_any_element())
             .child(self.render_find_bar(cx).into_any_element())

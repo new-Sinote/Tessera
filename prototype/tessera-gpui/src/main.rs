@@ -2,8 +2,8 @@
 //!
 //! The egui shell under `prototype/tessera-browser` stays untouched
 //! until this spike passes its exit criteria. Current state: the
-//! Orbit-pattern shell frame (sidebar Spaces/tabs, toolbar, omnibox,
-//! prompt strip) is live-wired to Tessera's `Session`, and the CEF
+//! Tarn-pattern shell frame (floating sidebar, classic toolbar,
+//! origin chip) is live-wired to Tessera's `Session`, and the CEF
 //! child HWND bridge is landed — a real page loads in the native
 //! child under the GPUI-owned parent window. The spike is therefore
 //! live-capable, but the cutover verdict remains CONDITIONAL NO-GO
@@ -13,6 +13,7 @@
 
 mod assets;
 mod shell;
+mod tarn_icon;
 mod theme;
 
 use std::borrow::Cow;
@@ -96,7 +97,7 @@ fn main() {
                 eprintln!("tessera-gpui-spike: Geist font registration failed: {err}");
             }
 
-            theme::apply_system_glass(cx);
+            theme::apply_system_tarn(cx);
 
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
