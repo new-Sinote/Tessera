@@ -45,7 +45,9 @@ use winit::event::WindowEvent;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use super::cef_state::{ModalKind, ModalOwner};
+#[cfg(test)]
+use super::cef_state::ModalKind;
+use super::cef_state::ModalOwner;
 use super::focus::FocusState;
 use super::geometry::ViewportGeometry;
 use super::ActiveViewState;
@@ -54,6 +56,7 @@ use super::{
     ShellShortcut, UiWaker,
 };
 
+mod context_menu;
 mod dialogs;
 mod downloads;
 mod network;
@@ -71,6 +74,12 @@ use self::network::{
     CefThirdPartyCookieFilter, ADBLOCK_BLOCKED_COUNT, ADBLOCK_ENGINE, FINGERPRINT_REDUCTION_SCRIPT,
 };
 
+pub(super) use self::context_menu::userfree_to_string;
+use self::context_menu::{
+    begin_context_menu, consume_suppressed_context_menu, context_menu_pending,
+    context_probe_enabled, lock_context_menu_callbacks, note_suppressed_context_menu,
+    take_context_menus_for_tab,
+};
 pub(super) use self::dialogs::NEXT_JS_DIALOG_REQUEST;
 use self::dialogs::{
     begin_js_dialog, dialog_probe_enabled, lock_js_dialog_callbacks, take_js_dialogs_for_tab,
@@ -87,8 +96,8 @@ use self::downloads::{
 #[cfg(test)]
 use self::downloads::{download_extension_risky, temp_download_name, unique_download_path};
 use self::permission::{
-    any_modal_pending, begin_permission_prompt, claim_tab_modal, lock_permission_callbacks,
-    permission_probe_enabled, refresh_tab_suspension, take_permissions_for_tab, PermissionCallback,
+    begin_permission_prompt, lock_permission_callbacks, permission_probe_enabled,
+    refresh_tab_suspension, take_permissions_for_tab, PermissionCallback,
 };
 use self::popup::{
     cleanup_popup_registration, cleanup_popups_of_opener, lock_popup_pending,
@@ -616,118 +625,6 @@ wrap_client! {
             Some(CefPrintHandler::new())
         }
     }
-}
-
-/// Temporary context-menu probe logging switch (`TESSERA_CONTEXT_PROBE=1`).
-static CONTEXT_PROBE: OnceLock<bool> = OnceLock::new();
-
-fn context_probe_enabled() -> bool {
-    *CONTEXT_PROBE.get_or_init(|| {
-        std::env::var("TESSERA_CONTEXT_PROBE")
-            .map(|value| value == "1")
-            .unwrap_or(false)
-    })
-}
-
-/// Pending custom context-menu callbacks: request_id -> (tab_id, callback).
-/// Same lifecycle rules as the JS-dialog/permission registries.
-static CONTEXT_MENU_CALLBACKS: OnceLock<Mutex<HashMap<u64, (u64, RunContextMenuCallback)>>> =
-    OnceLock::new();
-
-fn lock_context_menu_callbacks(
-) -> std::sync::MutexGuard<'static, HashMap<u64, (u64, RunContextMenuCallback)>> {
-    let callbacks = CONTEXT_MENU_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
-    match callbacks.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn context_menu_pending(tab_id: u64) -> bool {
-    lock_context_menu_callbacks()
-        .values()
-        .any(|(owner, _)| *owner == tab_id)
-}
-
-/// Remove every pending context-menu callback for a tab, returning them
-/// with the registry lock already dropped so callback release at the
-/// call site cannot re-enter a handler under lock (same rule as the
-/// JS-dialog take helper).
-fn take_context_menus_for_tab(tab_id: u64) -> Vec<(u64, RunContextMenuCallback)> {
-    let mut callbacks = lock_context_menu_callbacks();
-    let ids: Vec<u64> = callbacks
-        .iter()
-        .filter(|(_, (owner, _))| *owner == tab_id)
-        .map(|(id, _)| *id)
-        .collect();
-    ids.into_iter()
-        .filter_map(|id| callbacks.remove(&id).map(|(_, cb)| (id, cb)))
-        .collect()
-}
-
-/// Count of suppressed run_context_menu invocations per tab (completed
-/// immediately with cont(0) because another modal was pending). CEF
-/// fires on_context_menu_dismissed for those too, and that callback
-/// carries no id — without this counter the dismissed handler could
-/// mistake a suppressed invocation's dismissal for the pending menu's
-/// and drop the real entry.
-static CONTEXT_MENU_SUPPRESSED: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
-
-fn note_suppressed_context_menu(tab_id: u64) {
-    let counts = CONTEXT_MENU_SUPPRESSED.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match counts.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    *guard.entry(tab_id).or_insert(0) += 1;
-}
-
-fn consume_suppressed_context_menu(tab_id: u64) -> bool {
-    let counts = CONTEXT_MENU_SUPPRESSED.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match counts.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    match guard.get_mut(&tab_id) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            true
-        }
-        _ => false,
-    }
-}
-
-fn userfree_to_string(value: &CefStringUserfree) -> String {
-    CefString::from(value).to_string()
-}
-
-/// Register a custom context menu: store the callback, suspend the tab's
-/// child HWND (the egui menu would otherwise be covered), hand the
-/// snapshot to the shell. Returns false on shutdown, when another modal
-/// is pending for the tab, or when the shell loop is gone (rolled back).
-fn begin_context_menu(
-    tab_id: u64,
-    shared: &Arc<Mutex<SharedState>>,
-    waker: &UiWaker,
-    mut event: super::ContextMenuEvent,
-    callback: &RunContextMenuCallback,
-) -> bool {
-    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) || any_modal_pending(tab_id) {
-        return false;
-    }
-    event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
-    lock_context_menu_callbacks().insert(event.request_id, (tab_id, callback.clone()));
-    if !claim_tab_modal(shared, ModalKind::ContextMenu) {
-        lock_context_menu_callbacks().remove(&event.request_id);
-        return false;
-    }
-    let request_id = event.request_id;
-    if !waker.context_menu(event) {
-        lock_context_menu_callbacks().remove(&request_id);
-        refresh_tab_suspension(tab_id, shared);
-        return false;
-    }
-    true
 }
 
 wrap_context_menu_handler! {
