@@ -233,6 +233,11 @@ pub struct TesseraApp {
     /// `SESSION_SAVE_DEBOUNCE_MS`, immediately on exit.
     pub(super) session_save_pending_since: i64,
     pub(super) history_query: String,
+    /// F14 library state: bookmark search filter.
+    pub(super) bookmark_query: String,
+    /// F14: bookmark URL currently being edited (title edit field).
+    pub(super) editing_bookmark: Option<String>,
+    pub(super) editing_bookmark_title: String,
     /// Find-in-page bar (R2) open state + last synced match counts.
     pub(super) find_open: bool,
     pub(super) find_query: String,
@@ -457,6 +462,9 @@ impl TesseraApp {
             last_recorded_visit: None,
             session_save_pending_since: 0,
             history_query: String::new(),
+            bookmark_query: String::new(),
+            editing_bookmark: None,
+            editing_bookmark_title: String::new(),
             find_open: false,
             find_query: String::new(),
             find_active_ordinal: 0,

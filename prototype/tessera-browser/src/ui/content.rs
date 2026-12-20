@@ -2177,6 +2177,7 @@ impl TesseraApp {
 
     fn history_page(&mut self, ui: &mut Ui) {
         let p = self.palette.clone();
+        let retention_label = "Retention: 30 days";
         let visits = match &self.profile {
             Some(store) => {
                 if self.history_query.trim().is_empty() {
@@ -2214,6 +2215,14 @@ impl TesseraApp {
         }
         let col_w = Self::library_column(ui, ui.available_width());
         let mut clicked: Option<String> = None;
+        let mut delete_url: Option<String> = None;
+        let mut clear_site: Option<String> = None;
+        let mut never_host: Option<String> = None;
+        let never_hosts: Vec<String> = self
+            .profile
+            .as_ref()
+            .and_then(|s| s.never_remembered_hosts().ok())
+            .unwrap_or_default();
         ScrollArea::vertical()
             .id_salt("tessera_history_scroll")
             .auto_shrink([false, false])
@@ -2238,6 +2247,24 @@ impl TesseraApp {
                                     .desired_width(col_w)
                                     .hint_text("Search history"),
                             );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{retention_label} · visits older than the window are pruned on Settings → Privacy apply; per-site clear also removes FTS rows."
+                                ))
+                                .font(theme::font(12.0))
+                                .color(p.text_disabled),
+                            );
+                            if !never_hosts.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Never remembered: {}",
+                                        never_hosts.join(", ")
+                                    ))
+                                    .font(theme::font(12.0))
+                                    .color(p.text_secondary),
+                                );
+                            }
                             ui.add_space(16.0);
                             if visits.is_empty() {
                                 ui.label(
@@ -2252,14 +2279,25 @@ impl TesseraApp {
                                 } else {
                                     visit.title.clone()
                                 };
-                                if ui
-                                    .add(egui::Button::new(
-                                        egui::RichText::new(label).font(theme::font(14.0)),
-                                    ))
-                                    .clicked()
-                                {
-                                    clicked = Some(visit.url.clone());
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(egui::Button::new(
+                                            egui::RichText::new(label).font(theme::font(14.0)),
+                                        ))
+                                        .clicked()
+                                    {
+                                        clicked = Some(visit.url.clone());
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        delete_url = Some(visit.url.clone());
+                                    }
+                                    if ui.button("Clear site").clicked() {
+                                        clear_site = Some(visit.url.clone());
+                                    }
+                                    if ui.button("Never remember").clicked() {
+                                        never_host = Some(visit.url.clone());
+                                    }
+                                });
                                 ui.label(
                                     egui::RichText::new(&visit.url)
                                         .font(theme::font(12.0))
@@ -2309,6 +2347,30 @@ impl TesseraApp {
         if let Some(url) = clicked {
             self.navigate_to_url(&url);
         }
+        // F14 row actions (applied after the scroll closure).
+        if let Some(store) = &mut self.profile {
+            if let Some(url) = &delete_url {
+                let _ = store.delete_visit(url);
+            }
+            if let Some(url) = &clear_site {
+                if let Ok(parsed) = url::Url::parse(url) {
+                    let prefix = format!(
+                        "{}://{}",
+                        parsed.scheme(),
+                        parsed.host_str().unwrap_or_default()
+                    );
+                    let _ = store.delete_visits_with_prefix(&prefix);
+                    let _ = store.rebuild_fts();
+                }
+            }
+            if let Some(url) = &never_host {
+                if let Ok(parsed) = url::Url::parse(url) {
+                    if let Some(host) = parsed.host_str() {
+                        let _ = store.set_never_remembered(host, true);
+                    }
+                }
+            }
+        }
     }
 
     fn bookmarks_page(&mut self, ui: &mut Ui) {
@@ -2327,6 +2389,15 @@ impl TesseraApp {
             );
             return;
         }
+        let query = self.bookmark_query.trim().to_ascii_lowercase();
+        let bookmarks: Vec<_> = bookmarks
+            .into_iter()
+            .filter(|b| {
+                query.is_empty()
+                    || b.url.to_ascii_lowercase().contains(&query)
+                    || b.title.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
         if bookmarks.is_empty() {
             self.placeholder_page(
                 ui,
@@ -2339,6 +2410,8 @@ impl TesseraApp {
         let col_w = Self::library_column(ui, ui.available_width());
         let mut clicked: Option<String> = None;
         let mut remove: Option<String> = None;
+        let mut edit_url: Option<String> = None;
+        let mut save_edit: Option<(String, String)> = None;
         ScrollArea::vertical()
             .id_salt("tessera_bookmarks_scroll")
             .auto_shrink([false, false])
@@ -2357,6 +2430,11 @@ impl TesseraApp {
                                 p.text_primary,
                                 col_w,
                             );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.bookmark_query)
+                                    .desired_width(col_w)
+                                    .hint_text("Search bookmarks"),
+                            );
                             ui.add_space(16.0);
                             for bookmark in &bookmarks {
                                 ui.horizontal(|ui| {
@@ -2373,10 +2451,30 @@ impl TesseraApp {
                                     {
                                         clicked = Some(bookmark.url.clone());
                                     }
+                                    if ui.button("Edit").clicked() {
+                                        edit_url = Some(bookmark.url.clone());
+                                    }
                                     if ui.button("Remove").clicked() {
                                         remove = Some(bookmark.url.clone());
                                     }
                                 });
+                                if self.editing_bookmark.as_deref() == Some(bookmark.url.as_str()) {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.editing_bookmark_title,
+                                            )
+                                            .desired_width(col_w * 0.7)
+                                            .hint_text("Title"),
+                                        );
+                                        if ui.button("Save").clicked() {
+                                            save_edit = Some((
+                                                bookmark.url.clone(),
+                                                self.editing_bookmark_title.clone(),
+                                            ));
+                                        }
+                                    });
+                                }
                                 ui.label(
                                     egui::RichText::new(&bookmark.url)
                                         .font(theme::font(12.0))
@@ -2392,6 +2490,21 @@ impl TesseraApp {
             if let Some(store) = &mut self.profile {
                 let _ = store.remove_bookmark(&url);
             }
+        }
+        if let Some(url) = edit_url {
+            self.editing_bookmark = Some(url.clone());
+            self.editing_bookmark_title = bookmarks
+                .iter()
+                .find(|b| b.url == url)
+                .map(|b| b.title.clone())
+                .unwrap_or_default();
+        }
+        if let Some((url, title)) = save_edit {
+            if let Some(store) = &mut self.profile {
+                let _ = store.rename_bookmark(&url, &title);
+            }
+            self.editing_bookmark = None;
+            self.editing_bookmark_title.clear();
         }
         if let Some(url) = clicked {
             self.navigate_to_url(&url);

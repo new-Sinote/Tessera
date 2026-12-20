@@ -96,6 +96,37 @@ pub struct OpenedStore {
     pub quarantined: Option<PathBuf>,
 }
 
+/// History retention window (F14). `None`-equivalent is
+/// `Retention::KeepAll`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    Days7,
+    Days30,
+    Days90,
+    KeepAll,
+}
+
+impl Retention {
+    pub fn cutoff_ms(&self, now_ms: i64) -> Option<i64> {
+        const DAY_MS: i64 = 86_400_000;
+        match self {
+            Retention::Days7 => Some(now_ms - 7 * DAY_MS),
+            Retention::Days30 => Some(now_ms - 30 * DAY_MS),
+            Retention::Days90 => Some(now_ms - 90 * DAY_MS),
+            Retention::KeepAll => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Retention::Days7 => "7 days",
+            Retention::Days30 => "30 days",
+            Retention::Days90 => "90 days",
+            Retention::KeepAll => "Keep everything",
+        }
+    }
+}
+
 pub struct ProfileStore {
     conn: Connection,
     read_only: bool,
@@ -548,10 +579,93 @@ impl ProfileStore {
         Ok(migrated)
     }
 
+    /// F14: delete one visit by URL (all rows for that URL), keeping
+    /// FTS in sync. Returns rows deleted.
+    pub fn delete_visit(&mut self, url: &str) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM visits_fts WHERE rowid IN (SELECT id FROM visits WHERE url = ?1)",
+            params![url],
+        )?;
+        let n = tx.execute("DELETE FROM visits WHERE url = ?1", params![url])?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    /// F14: prune visits older than the retention cutoff (FTS synced).
+    /// `KeepAll` is a no-op. Returns rows deleted.
+    pub fn prune_visits(&mut self, retention: Retention, now_ms: i64) -> Result<u64> {
+        let Some(cutoff) = retention.cutoff_ms(now_ms) else {
+            return Ok(0);
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM visits_fts WHERE rowid IN (SELECT id FROM visits WHERE visited_at_ms < ?1)", params![cutoff])?;
+        let n = tx.execute(
+            "DELETE FROM visits WHERE visited_at_ms < ?1",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    /// F14: rebuild the FTS index from `visits` (per-site clear path).
+    pub fn rebuild_fts(&self) -> Result<()> {
+        self.conn
+            .execute_batch("INSERT INTO visits_fts(visits_fts) VALUES('rebuild')")?;
+        Ok(())
+    }
+
+    pub fn is_never_remembered(&self, host: &str) -> bool {
+        self.get_meta(&format!("never_remember:{host}"))
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+    }
+
+    pub fn set_never_remembered(&mut self, host: &str, on: bool) -> Result<()> {
+        if on {
+            self.set_meta(&format!("never_remember:{host}"), "1")
+        } else {
+            self.delete_meta(&format!("never_remember:{host}"))
+        }
+    }
+
+    pub fn never_remembered_hosts(&self) -> Result<Vec<String>> {
+        let prefix = "never_remember:";
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key FROM meta WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key")?;
+        let pattern = format!("{}%", escape_like(prefix));
+        let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for key in collect(rows)? {
+            if let Some(host) = key.strip_prefix(prefix) {
+                out.push(host.to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    fn delete_meta(&mut self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     /// Record one committed navigation. Internal pages and blank URLs
-    /// are not history and are skipped.
+    /// are not history and are skipped. F14: hosts on the
+    /// never-remember list are not recorded.
     pub fn record_visit(&mut self, url: &str, title: &str, visited_at_ms: i64) -> Result<()> {
         if url.is_empty() || url.starts_with("tessera://") || url == "about:blank" {
+            return Ok(());
+        }
+        // F14: never-remember hosts are not recorded.
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToOwned::to_owned))
+            .unwrap_or_default();
+        if !host.is_empty() && self.is_never_remembered(&host) {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
@@ -642,6 +756,15 @@ impl ProfileStore {
             })
         })?;
         collect(rows)
+    }
+
+    /// F14: rename a bookmark's title (edit). Returns true if a row matched.
+    pub fn rename_bookmark(&mut self, url: &str, title: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE bookmarks SET title = ?2 WHERE url = ?1",
+            params![url, title],
+        )?;
+        Ok(n > 0)
     }
 
     /// Returns true when a bookmark row was actually removed.
@@ -1063,6 +1186,65 @@ mod tests {
             state: "complete".to_owned(),
             updated_at_ms: 42,
         }
+    }
+
+    #[test]
+    fn history_retention_never_remember_and_per_site_clear() -> Result<()> {
+        // F14: prune by retention (FTS synced), never-remember gate,
+        // per-site clear + FTS rebuild, bookmark rename/delete.
+        assert_eq!(
+            Retention::Days7.cutoff_ms(86_400_000 * 10),
+            Some(86_400_000 * 3)
+        );
+        assert_eq!(Retention::KeepAll.cutoff_ms(123), None);
+        let mut store = ProfileStore::open_in_memory()?;
+        let now = 86_400_000_i64 * 40;
+        store.record_visit("https://old.example/a", "Old", now - 8 * 86_400_000)?;
+        store.record_visit("https://new.example/b", "New", now - 86_400_000)?;
+        assert_eq!(store.recent_visits(10)?.len(), 2);
+        let pruned = store.prune_visits(Retention::Days7, now)?;
+        assert_eq!(pruned, 1);
+        let left = store.recent_visits(10)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].url, "https://new.example/b");
+
+        // Never-remember: host not recorded after opted in.
+        store.set_never_remembered("blocked.example", true)?;
+        assert!(store.is_never_remembered("blocked.example"));
+        assert_eq!(
+            store.never_remembered_hosts()?,
+            vec!["blocked.example".to_owned()]
+        );
+        store.record_visit("https://blocked.example/x", "Blocked", now)?;
+        assert!(store
+            .recent_visits(10)?
+            .iter()
+            .all(|v| !v.url.contains("blocked.example")));
+        store.set_never_remembered("blocked.example", false)?;
+        assert!(!store.is_never_remembered("blocked.example"));
+
+        // Per-site clear + FTS rebuild leaves search consistent.
+        store.record_visit("https://site.example/one", "One", now)?;
+        store.record_visit("https://site.example/two", "Two", now)?;
+        let cleared = store.delete_visits_with_prefix("https://site.example")?;
+        assert_eq!(cleared, 2);
+        store.rebuild_fts()?;
+        assert!(store.search_visits("One", 10)?.is_empty());
+        assert_eq!(store.recent_visits(10)?.len(), 1);
+
+        // Bookmark rename + delete.
+        store.add_bookmark("https://bm.example/", "Before", now)?;
+        assert!(store.rename_bookmark("https://bm.example/", "After")?);
+        assert_eq!(store.list_bookmarks()?[0].title, "After");
+        assert!(!store.rename_bookmark("https://missing.example/", "X")?);
+        assert!(store.remove_bookmark("https://bm.example/")?);
+        assert!(store.list_bookmarks()?.is_empty());
+
+        // Single-visit delete keeps FTS in sync.
+        store.record_visit("https://del.example/", "Del", now)?;
+        assert_eq!(store.delete_visit("https://del.example/")?, 1);
+        assert!(store.search_visits("Del", 10)?.is_empty());
+        Ok(())
     }
 
     #[test]
