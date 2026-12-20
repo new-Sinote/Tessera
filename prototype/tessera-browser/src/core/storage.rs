@@ -10,9 +10,9 @@
 //! newer version is refused rather than silently downgraded.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 
 /// Current schema version written by this build.
 pub const SCHEMA_VERSION: i32 = 5;
@@ -87,8 +87,18 @@ pub struct DownloadRecord {
     pub updated_at_ms: i64,
 }
 
+/// Outcome of opening the store (F12): the store plus whether an
+/// on-disk database had to be quarantined as corrupt and replaced
+/// with a fresh one (the shell surfaces a notice; never crash-loops).
+pub struct OpenedStore {
+    pub store: ProfileStore,
+    /// Original corrupt path quarantined to `profile.db.corrupt-<ts>`.
+    pub quarantined: Option<PathBuf>,
+}
+
 pub struct ProfileStore {
     conn: Connection,
+    read_only: bool,
 }
 
 impl ProfileStore {
@@ -106,18 +116,179 @@ impl ProfileStore {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        Self::init_mode(conn, false)
+    }
+
+    fn init_mode(conn: Connection, read_only: bool) -> Result<Self> {
         // WAL is a no-op (returns "memory") for in-memory databases.
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        if !read_only {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let mut store = ProfileStore { conn };
-        store.migrate()?;
+        let mut store = ProfileStore { conn, read_only };
+        if !read_only {
+            store.migrate()?;
+        } else {
+            // Read-only opens still refuse a newer schema (never
+            // silently downgrade) but never migrate or write.
+            let version: i32 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version > SCHEMA_VERSION {
+                return Err(StorageError::UnsupportedVersion(version));
+            }
+        }
         Ok(store)
+    }
+
+    /// Read-only open (F12): for readers that must never write (the
+    /// CEF UI-thread HTTP-auth lookup). Fails if the file is missing.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init_mode(conn, true)
+    }
+
+    /// Checker for the corrupt-DB fallback: `PRAGMA quick_check`
+    /// must return exactly `ok` (F12).
+    fn integrity_ok(conn: &Connection) -> bool {
+        conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+            .map(|v| v == "ok")
+            .unwrap_or(false)
+    }
+
+    /// Open with corrupt fallback (F12): if `quick_check` fails, the
+    /// file is quarantined to `<name>.corrupt-<unix-ms>` (original
+    /// bytes preserved for manual recovery) and a fresh store is
+    /// created at `path`. A healthy file opens normally.
+    pub fn open_with_quarantine(path: &Path) -> Result<OpenedStore> {
+        let exists = path.exists();
+        if exists {
+            let healthy = (|| -> Result<bool> {
+                let conn = Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                Ok(Self::integrity_ok(&conn))
+            })()
+            .unwrap_or(false);
+            if !healthy {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "profile".to_owned());
+                let quarantine = path.with_file_name(format!("{stem}.corrupt-{ts}.db"));
+                let _ = std::fs::rename(path, &quarantine);
+                let _ = std::fs::remove_file(path.with_extension("db-wal"));
+                let _ = std::fs::remove_file(path.with_extension("db-shm"));
+                let store = ProfileStore::open(path)?;
+                return Ok(OpenedStore {
+                    store,
+                    quarantined: Some(quarantine),
+                });
+            }
+        }
+        Ok(OpenedStore {
+            store: ProfileStore::open(path)?,
+            quarantined: None,
+        })
+    }
+
+    /// F12 maintenance: passive WAL checkpoint + `PRAGMA optimize`.
+    /// No-op on read-only stores. Best-effort (errors ignored by
+    /// callers that only care about best-effort upkeep).
+    pub fn checkpoint_and_optimize(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let _: i32 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(0))
+            .unwrap_or(0);
+        self.conn.execute_batch("PRAGMA optimize")?;
+        Ok(())
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Path of the database file this store is attached to, if any
+    /// (in-memory stores return None). Used for backup-on-migrate.
+    fn db_path(&self) -> Option<PathBuf> {
+        self.conn
+            .query_row("PRAGMA database_list", [], |row| row.get::<_, String>(2))
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// F12 backup before migrating: copy the database file to
+    /// `<stem>.pre-migrate-v<version>-<unix-ms>.db` next to it, keep
+    /// the newest 3 such snapshots. No-op for in-memory stores or
+    /// fresh (v0) databases. Best-effort: a failed copy never blocks
+    /// the migration (the migration itself is transactional per
+    /// step), but a successful one guarantees a rollback point.
+    fn backup_before_migrate(&self, version: i32) {
+        let Some(path) = self.db_path() else {
+            return;
+        };
+        if version == 0 || !path.exists() {
+            return;
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "profile".to_owned());
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let backup = dir.join(format!("{stem}.pre-migrate-v{version}-{ts}.db"));
+        if std::fs::copy(&path, &backup).is_err() {
+            return;
+        }
+        // Keep newest 3 pre-migration snapshots (this stem only).
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut snaps: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .map(|n| {
+                            let n = n.to_string_lossy();
+                            n.starts_with(&format!("{stem}.pre-migrate-")) && n.ends_with(".db")
+                        })
+                        .unwrap_or(false)
+                })
+                .collect();
+            snaps.sort_by_key(|p| {
+                std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            });
+            while snaps.len() > 3 {
+                let oldest = snaps.remove(0);
+                let _ = std::fs::remove_file(oldest);
+            }
+        }
     }
 
     fn migrate(&mut self) -> Result<()> {
         let version: i32 = self
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        // F12: snapshot before any migration step runs.
+        if version != 0 && version != SCHEMA_VERSION {
+            self.backup_before_migrate(version);
+        }
         match version {
             SCHEMA_VERSION => Ok(()),
             4 => self.migrate_4_to_5(),
@@ -892,6 +1063,104 @@ mod tests {
             state: "complete".to_owned(),
             updated_at_ms: 42,
         }
+    }
+
+    #[test]
+    fn corrupt_database_is_quarantined_and_starts_cleanly() -> Result<()> {
+        // F12: a garbage file must quarantine, not crash-loop.
+        let dir = std::env::temp_dir().join(format!("tessera-f12-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile.db");
+        std::fs::write(
+            &path,
+            b"this is definitely not a sqlite database file at all......",
+        )
+        .expect("write garbage");
+        let opened = ProfileStore::open_with_quarantine(&path)?;
+        assert!(opened.quarantined.is_some(), "corrupt file quarantined");
+        let qpath = opened.quarantined.clone().expect("path");
+        assert!(
+            qpath.exists(),
+            "original bytes preserved at quarantine path"
+        );
+        assert_eq!(
+            std::fs::read(&qpath).expect("read quarantine")[..4],
+            *b"this"
+        );
+        let mut store = opened.store;
+        assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+        store.record_visit("https://example.com/", "Example", 1000)?;
+        assert_eq!(store.recent_visits(10)?.len(), 1);
+        // Second open: healthy now, no quarantine.
+        let opened2 = ProfileStore::open_with_quarantine(&path)?;
+        assert!(opened2.quarantined.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_store_refuses_newer_schema_and_checkpoint_is_noop() -> Result<()> {
+        // F12: read-only open used by the CEF UI thread.
+        let dir = std::env::temp_dir().join(format!("tessera-f12-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile.db");
+        {
+            let mut store = ProfileStore::open(&path)?;
+            store.record_visit("https://example.com/", "Example", 1000)?;
+        }
+        let ro = ProfileStore::open_read_only(&path)?;
+        assert!(ro.is_read_only());
+        assert_eq!(ro.recent_visits(10)?.len(), 1);
+        ro.checkpoint_and_optimize()?; // no-op, must not error
+                                       // Newer schema refused read-only.
+        {
+            let conn = Connection::open(&path)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 90)?;
+        }
+        assert!(matches!(
+            ProfileStore::open_read_only(&path),
+            Err(StorageError::UnsupportedVersion(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_takes_rotating_backup_snapshot() -> Result<()> {
+        // F12: opening an older DB snapshots it before migrating.
+        let dir = std::env::temp_dir().join(format!("tessera-f12-bk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE visits (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', visited_at_ms INTEGER NOT NULL);
+                 CREATE TABLE bookmarks (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL);
+                 CREATE TABLE downloads (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, path TEXT NOT NULL, received_bytes INTEGER NOT NULL DEFAULT 0, total_bytes INTEGER NOT NULL DEFAULT -1, state TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE permissions (host TEXT NOT NULL, kind INTEGER NOT NULL, granted_mask INTEGER NOT NULL DEFAULT 0, denied_mask INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (host, kind));
+                 CREATE TABLE session (id INTEGER PRIMARY KEY CHECK (id = 1), blob TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE session_backup (id INTEGER PRIMARY KEY CHECK (id = 1), blob TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);",
+            )?;
+            conn.pragma_update(None, "user_version", 1)?;
+        }
+        let store = ProfileStore::open(&path)?;
+        assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+        let snaps: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("profile.pre-migrate-v1-"))
+            .collect();
+        assert_eq!(
+            snaps.len(),
+            1,
+            "exactly one pre-migration snapshot: {snaps:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

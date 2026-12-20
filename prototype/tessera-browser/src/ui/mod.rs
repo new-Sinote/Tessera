@@ -323,8 +323,25 @@ impl TesseraApp {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                match ProfileStore::open(&path) {
-                    Ok(mut store) => {
+                match ProfileStore::open_with_quarantine(&path) {
+                    Ok(opened) => {
+                        let mut store = opened.store;
+                        // F12: corrupt file was quarantined and replaced
+                        // with a fresh store — surface it, never loop.
+                        if let Some(quarantined) = &opened.quarantined {
+                            eprintln!(
+                                "tessera: profile database was corrupt; quarantined to {} and started fresh",
+                                quarantined.display()
+                            );
+                            if storage_notice.is_none() {
+                                storage_notice = Some(
+                                    "Your profile database was damaged and has been moved aside; Tessera started with a fresh profile."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        // F12 upkeep: passive WAL checkpoint + optimize.
+                        let _ = store.checkpoint_and_optimize();
                         // R4c crash marker: the previous run sets
                         // clean_exit=1 only from Runtime::drop. A stored
                         // "0" therefore means the last run died without

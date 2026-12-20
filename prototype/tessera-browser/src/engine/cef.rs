@@ -1258,7 +1258,9 @@ fn vault_http_auth(origin_url: &str, host: &str, port: i32) -> Option<(String, S
         }
     });
     let db_path = crate::platform::profile_db_path().ok()?;
-    let store = crate::core::storage::ProfileStore::open(&db_path).ok()?;
+    // F12: read-only — this CEF UI-thread lookup must never write,
+    // migrate, or checkpoint the profile database.
+    let store = crate::core::storage::ProfileStore::open_read_only(&db_path).ok()?;
     let saved = store.list_credentials().ok()?;
     let (saved_origin, username) = saved
         .iter()
