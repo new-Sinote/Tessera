@@ -7,6 +7,8 @@ use cef::{CefString, CefStringUserfree, RunContextMenuCallback};
 use crate::engine::cef_state::ModalKind;
 use crate::engine::{ContextMenuEvent, UiWaker};
 
+use crate::engine::cef_state::CefState;
+
 use super::permission::{any_modal_pending, claim_tab_modal, refresh_tab_suspension};
 use super::{SharedState, ENGINE_SHUTTING_DOWN};
 
@@ -29,35 +31,50 @@ pub(crate) struct ContextMenuRegistry {
     pub(crate) suppressed: Mutex<HashMap<u64, usize>>,
 }
 
-pub(super) fn lock_context_menu_callbacks(
-) -> std::sync::MutexGuard<'static, HashMap<u64, (u64, RunContextMenuCallback)>> {
-    crate::engine::cef_state::lock(
-        &crate::engine::cef_state::process_state()
-            .context_menu
-            .callbacks,
-    )
-}
+impl ContextMenuRegistry {
+    pub(crate) fn lock_callbacks(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<u64, (u64, RunContextMenuCallback)>> {
+        crate::engine::cef_state::lock(&self.callbacks)
+    }
 
-pub(super) fn context_menu_pending(tab_id: u64) -> bool {
-    lock_context_menu_callbacks()
-        .values()
-        .any(|(owner, _)| *owner == tab_id)
-}
+    pub(crate) fn remove(&self, request_id: u64) -> Option<(u64, RunContextMenuCallback)> {
+        self.lock_callbacks().remove(&request_id)
+    }
 
-/// Remove every pending context-menu callback for a tab, returning them
-/// with the registry lock already dropped so callback release at the
-/// call site cannot re-enter a handler under lock (same rule as the
-/// JS-dialog take helper).
-pub(super) fn take_context_menus_for_tab(tab_id: u64) -> Vec<(u64, RunContextMenuCallback)> {
-    let mut callbacks = lock_context_menu_callbacks();
-    let ids: Vec<u64> = callbacks
-        .iter()
-        .filter(|(_, (owner, _))| *owner == tab_id)
-        .map(|(id, _)| *id)
-        .collect();
-    ids.into_iter()
-        .filter_map(|id| callbacks.remove(&id).map(|(_, cb)| (id, cb)))
-        .collect()
+    pub(crate) fn pending_for_tab(&self, tab_id: u64) -> bool {
+        self.lock_callbacks()
+            .values()
+            .any(|(owner, _)| *owner == tab_id)
+    }
+
+    pub(crate) fn take_for_tab(&self, tab_id: u64) -> Vec<(u64, RunContextMenuCallback)> {
+        let mut callbacks = self.lock_callbacks();
+        let ids: Vec<u64> = callbacks
+            .iter()
+            .filter(|(_, (owner, _))| *owner == tab_id)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| callbacks.remove(&id).map(|(_, cb)| (id, cb)))
+            .collect()
+    }
+
+    pub(crate) fn note_suppressed(&self, tab_id: u64) {
+        let mut guard = crate::engine::cef_state::lock(&self.suppressed);
+        *guard.entry(tab_id).or_insert(0) += 1;
+    }
+
+    pub(crate) fn consume_suppressed(&self, tab_id: u64) -> bool {
+        let mut guard = crate::engine::cef_state::lock(&self.suppressed);
+        match guard.get_mut(&tab_id) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Count of suppressed run_context_menu invocations per tab (completed
@@ -65,31 +82,7 @@ pub(super) fn take_context_menus_for_tab(tab_id: u64) -> Vec<(u64, RunContextMen
 /// fires on_context_menu_dismissed for those too, and that callback
 /// carries no id — without this counter the dismissed handler could
 /// mistake a suppressed invocation's dismissal for the pending menu's
-/// and drop the real entry.
-pub(super) fn note_suppressed_context_menu(tab_id: u64) {
-    let mut guard = crate::engine::cef_state::lock(
-        &crate::engine::cef_state::process_state()
-            .context_menu
-            .suppressed,
-    );
-    *guard.entry(tab_id).or_insert(0) += 1;
-}
-
-pub(super) fn consume_suppressed_context_menu(tab_id: u64) -> bool {
-    let mut guard = crate::engine::cef_state::lock(
-        &crate::engine::cef_state::process_state()
-            .context_menu
-            .suppressed,
-    );
-    match guard.get_mut(&tab_id) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            true
-        }
-        _ => false,
-    }
-}
-
+/// and drop the real entry. Tracked on ContextMenuRegistry::suppressed.
 pub(crate) fn userfree_to_string(value: &CefStringUserfree) -> String {
     CefString::from(value).to_string()
 }
@@ -99,27 +92,29 @@ pub(crate) fn userfree_to_string(value: &CefStringUserfree) -> String {
 /// snapshot to the shell. Returns false on shutdown, when another modal
 /// is pending for the tab, or when the shell loop is gone (rolled back).
 pub(super) fn begin_context_menu(
+    state: &CefState,
     tab_id: u64,
     shared: &Arc<Mutex<SharedState>>,
     waker: &UiWaker,
     mut event: ContextMenuEvent,
     callback: &RunContextMenuCallback,
 ) -> bool {
-    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) || any_modal_pending(tab_id) {
+    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) || any_modal_pending(state, tab_id) {
         return false;
     }
-    event.request_id = crate::engine::cef_state::process_state()
-        .next_request_id
-        .fetch_add(1, Ordering::Relaxed);
-    lock_context_menu_callbacks().insert(event.request_id, (tab_id, callback.clone()));
+    event.request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
+    state
+        .context_menu
+        .lock_callbacks()
+        .insert(event.request_id, (tab_id, callback.clone()));
     if !claim_tab_modal(shared, ModalKind::ContextMenu) {
-        lock_context_menu_callbacks().remove(&event.request_id);
+        state.context_menu.remove(event.request_id);
         return false;
     }
     let request_id = event.request_id;
     if !waker.context_menu(event) {
-        lock_context_menu_callbacks().remove(&request_id);
-        refresh_tab_suspension(tab_id, shared);
+        state.context_menu.remove(request_id);
+        refresh_tab_suspension(state, tab_id, shared);
         return false;
     }
     true

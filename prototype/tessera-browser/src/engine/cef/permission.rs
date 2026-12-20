@@ -11,10 +11,8 @@ use cef::{
 
 use crate::engine::{PermissionPromptEvent, UiWaker};
 
-use super::super::cef_state::ModalKind;
-use super::{
-    context_menu_pending, lock_js_dialog_callbacks, lock_state, SharedState, ENGINE_SHUTTING_DOWN,
-};
+use super::super::cef_state::{CefState, ModalKind};
+use super::{lock_state, SharedState, ENGINE_SHUTTING_DOWN};
 
 /// Temporary permission-probe logging switch (`TESSERA_PERMISSION_PROBE=1`).
 static PERMISSION_PROBE: OnceLock<bool> = OnceLock::new();
@@ -49,32 +47,69 @@ pub(crate) struct PermissionRegistry {
     pub(crate) callbacks: Mutex<HashMap<u64, PermissionEntry>>,
 }
 
-pub(super) fn lock_permission_callbacks(
-) -> std::sync::MutexGuard<'static, HashMap<u64, PermissionEntry>> {
-    crate::engine::cef_state::lock(
-        &crate::engine::cef_state::process_state()
-            .permissions
-            .callbacks,
-    )
+impl PermissionRegistry {
+    pub(crate) fn lock_callbacks(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<u64, PermissionEntry>> {
+        crate::engine::cef_state::lock(&self.callbacks)
+    }
+
+    pub(crate) fn remove(&self, request_id: u64) -> Option<PermissionEntry> {
+        self.lock_callbacks().remove(&request_id)
+    }
+
+    pub(crate) fn insert_if_absent_for_tab(&self, request_id: u64, entry: PermissionEntry) -> bool {
+        let mut callbacks = self.lock_callbacks();
+        if callbacks
+            .values()
+            .any(|existing| existing.tab_id == entry.tab_id)
+        {
+            return false;
+        }
+        callbacks.insert(request_id, entry);
+        true
+    }
+
+    pub(crate) fn take_for_tab(&self, tab_id: u64) -> Vec<(u64, PermissionEntry)> {
+        let mut callbacks = self.lock_callbacks();
+        let ids: Vec<u64> = callbacks
+            .iter()
+            .filter(|(_, entry)| entry.tab_id == tab_id)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| callbacks.remove(&id).map(|entry| (id, entry)))
+            .collect()
+    }
 }
 
-fn permission_pending_for_tab(tab_id: u64) -> bool {
-    lock_permission_callbacks()
+fn permission_pending_for_tab(state: &CefState, tab_id: u64) -> bool {
+    state
+        .permissions
+        .lock_callbacks()
         .values()
         .any(|entry| entry.tab_id == tab_id)
 }
 
-fn js_dialog_pending(tab_id: u64) -> bool {
-    lock_js_dialog_callbacks()
+fn js_dialog_pending(state: &CefState, tab_id: u64) -> bool {
+    state
+        .js_dialogs
+        .lock_callbacks()
         .values()
         .any(|(owner, _)| *owner == tab_id)
+}
+
+fn context_menu_pending_for(state: &CefState, tab_id: u64) -> bool {
+    state.context_menu.pending_for_tab(tab_id)
 }
 
 /// F10: is any shell modal (JS dialog, context menu, permission
 /// prompt) pending for this tab? The one exclusivity check all three
 /// begin paths share.
-pub(super) fn any_modal_pending(tab_id: u64) -> bool {
-    js_dialog_pending(tab_id) || permission_pending_for_tab(tab_id) || context_menu_pending(tab_id)
+pub(super) fn any_modal_pending(state: &CefState, tab_id: u64) -> bool {
+    js_dialog_pending(state, tab_id)
+        || permission_pending_for_tab(state, tab_id)
+        || context_menu_pending_for(state, tab_id)
 }
 
 /// Claim the tab's single modal slot (F10). False when a different
@@ -86,22 +121,14 @@ pub(super) fn claim_tab_modal(shared: &Arc<Mutex<SharedState>>, kind: ModalKind)
 /// F10 single suspend path: reset the modal owner once no modal
 /// registry holds an entry for the tab. Called by every answer,
 /// dismissal and rollback path after its registry entry is removed.
-pub(super) fn refresh_tab_suspension(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
-    if !any_modal_pending(tab_id) {
+pub(super) fn refresh_tab_suspension(
+    state: &CefState,
+    tab_id: u64,
+    shared: &Arc<Mutex<SharedState>>,
+) {
+    if !any_modal_pending(state, tab_id) {
         lock_state(shared).modal.reset();
     }
-}
-
-pub(super) fn take_permissions_for_tab(tab_id: u64) -> Vec<(u64, PermissionEntry)> {
-    let mut callbacks = lock_permission_callbacks();
-    let ids: Vec<u64> = callbacks
-        .iter()
-        .filter(|(_, entry)| entry.tab_id == tab_id)
-        .map(|(id, _)| *id)
-        .collect();
-    ids.into_iter()
-        .filter_map(|id| callbacks.remove(&id).map(|entry| (id, entry)))
-        .collect()
 }
 
 /// Register a permission prompt: store the callback, suspend the tab's
@@ -110,6 +137,7 @@ pub(super) fn take_permissions_for_tab(tab_id: u64) -> Vec<(u64, PermissionEntry
 /// pending for the tab, or when the shell event loop is gone (rolled
 /// back) — callers then deny via their fallback clone.
 pub(super) fn begin_permission_prompt(
+    state: &CefState,
     shared: &Arc<Mutex<SharedState>>,
     waker: &UiWaker,
     mut event: PermissionPromptEvent,
@@ -123,36 +151,30 @@ pub(super) fn begin_permission_prompt(
     // prompt for the same tab must never be pending at once (both
     // suspend the same child HWND; answering one must not unsuspend
     // the other).
-    if any_modal_pending(event.tab_id) {
+    if any_modal_pending(state, event.tab_id) {
         return false;
     }
-    event.request_id = crate::engine::cef_state::process_state()
-        .next_request_id
-        .fetch_add(1, Ordering::Relaxed);
-    {
-        let mut callbacks = lock_permission_callbacks();
-        if callbacks.values().any(|entry| entry.tab_id == event.tab_id) {
-            return false;
-        }
-        callbacks.insert(
-            event.request_id,
-            PermissionEntry {
-                tab_id: event.tab_id,
-                cef_prompt_id,
-                permissions: event.permissions,
-                callback,
-            },
-        );
+    event.request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
+    if !state.permissions.insert_if_absent_for_tab(
+        event.request_id,
+        PermissionEntry {
+            tab_id: event.tab_id,
+            cef_prompt_id,
+            permissions: event.permissions,
+            callback,
+        },
+    ) {
+        return false;
     }
     if !claim_tab_modal(shared, ModalKind::Permission) {
-        lock_permission_callbacks().remove(&event.request_id);
+        state.permissions.remove(event.request_id);
         return false;
     }
     let request_id = event.request_id;
     let tab_id = event.tab_id;
     if !waker.permission_prompt(event) {
-        lock_permission_callbacks().remove(&request_id);
-        refresh_tab_suspension(tab_id, shared);
+        state.permissions.remove(request_id);
+        refresh_tab_suspension(state, tab_id, shared);
         return false;
     }
     true
@@ -163,6 +185,7 @@ wrap_permission_handler! {
         tab_id: u64,
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl PermissionHandler {
@@ -190,6 +213,7 @@ wrap_permission_handler! {
             };
             let fallback = callback_ref.clone();
             let begun = begin_permission_prompt(
+                &self.state,
                 &self.shared,
                 &self.waker,
                 PermissionPromptEvent {
@@ -232,6 +256,7 @@ wrap_permission_handler! {
             };
             let fallback = callback_ref.clone();
             let begun = begin_permission_prompt(
+                &self.state,
                 &self.shared,
                 &self.waker,
                 PermissionPromptEvent {
@@ -265,7 +290,7 @@ wrap_permission_handler! {
             // CEF dismissed it itself (navigation/closure): drop the
             // stored callback without cont and dismiss the shell prompt.
             let request_id = {
-                let mut callbacks = lock_permission_callbacks();
+                let mut callbacks = self.state.permissions.lock_callbacks();
                 // prompt_id scope is undocumented; match this handler's
                 // own tab as well so a same-id prompt in another tab can
                 // never be removed by mistake.
@@ -281,7 +306,7 @@ wrap_permission_handler! {
                 found
             };
             if let Some(request_id) = request_id {
-                refresh_tab_suspension(self.tab_id, &self.shared);
+                refresh_tab_suspension(&self.state, self.tab_id, &self.shared);
                 self.waker.permission_cancelled(request_id);
             }
         }

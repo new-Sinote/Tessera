@@ -12,13 +12,12 @@ use cef::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 
-use super::context_menu::lock_context_menu_callbacks;
-use super::dialogs::lock_js_dialog_callbacks;
-use super::downloads::lock_download_active;
-use super::permission::{lock_permission_callbacks, refresh_tab_suspension, PermissionCallback};
+use crate::engine::cef_state::CefState;
+
+use super::permission::{refresh_tab_suspension, PermissionCallback};
 use super::{
-    apply_tab_window, create_browser, lock_state, space_request_context, SharedState, UiWaker,
-    BROWSERS, ENGINE_SHUTTING_DOWN,
+    apply_tab_window, create_browser, lock_state, SharedState, UiWaker, BROWSERS,
+    ENGINE_SHUTTING_DOWN,
 };
 
 wrap_task! {
@@ -28,11 +27,13 @@ wrap_task! {
         parent_hwnd: isize,
         url: String,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl Task {
         fn execute(&self) {
             create_browser(
+                &self.state,
                 self.tab_id,
                 &self.shared,
                 self.parent_hwnd,
@@ -200,6 +201,7 @@ wrap_task! {
 wrap_task! {
     pub(super) struct ClearSiteDataTask {
         origin: String,
+        state: Arc<CefState>,
     }
 
     impl Task {
@@ -215,7 +217,7 @@ wrap_task! {
             // instance for that cache path; deleting there covers
             // non-legacy Spaces. Errors are ignored (best-effort).
             for space_name in ["Research", "Personal"] {
-                if let Some(context) = space_request_context(space_name) {
+                if let Some(context) = self.state.contexts.space_context(space_name) {
                     if let Some(manager) = context.cookie_manager(None) {
                         let _ = manager.delete_cookies(Some(&url), None, None);
                     }
@@ -421,12 +423,13 @@ wrap_task! {
         tab_id: u64,
         id: u32,
         action: i32,
+        state: Arc<CefState>,
     }
 
     impl Task {
         fn execute(&self) {
             let callback = {
-                let active = lock_download_active();
+                let active = self.state.downloads.lock_active();
                 active.get(&(self.tab_id, self.id)).map(|(_, cb)| cb.clone())
             };
             let Some(callback) = callback else {
@@ -449,6 +452,7 @@ wrap_task! {
         success: ::std::os::raw::c_int,
         user_input: Option<String>,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl Task {
@@ -459,13 +463,13 @@ wrap_task! {
             // suspension: a stale answer task (its dialog was reset while
             // it sat in the queue) must not unsuspend a newer dialog that
             // began in the meantime (review C1).
-            let removed = lock_js_dialog_callbacks().remove(&self.request_id);
+            let removed = self.state.js_dialogs.remove(self.request_id);
             let owned = removed
                 .as_ref()
                 .is_some_and(|(owner_tab, _)| *owner_tab == self.tab_id);
             if owned {
                 if let Some(shared) = &self.shared {
-                    refresh_tab_suspension(self.tab_id, shared);
+                    refresh_tab_suspension(&self.state, self.tab_id, shared);
                 }
             }
             if let Some((_, callback)) = removed {
@@ -488,19 +492,20 @@ wrap_task! {
         allowed: bool,
         requested_permissions: u32,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl Task {
         fn execute(&self) {
             // Remove first (lock dropped) so a cont that synchronously
             // re-enters a handler cannot deadlock (same rule as JS dialogs).
-            let removed = lock_permission_callbacks().remove(&self.request_id);
+            let removed = self.state.permissions.remove(self.request_id);
             let owned = removed
                 .as_ref()
                 .is_some_and(|entry| entry.tab_id == self.tab_id);
             if owned {
                 if let Some(shared) = &self.shared {
-                    refresh_tab_suspension(self.tab_id, shared);
+                    refresh_tab_suspension(&self.state, self.tab_id, shared);
                 }
             }
             if let Some(entry) = removed {
@@ -539,17 +544,18 @@ wrap_task! {
         shared: Option<Arc<Mutex<SharedState>>>,
         command: Option<i32>,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl Task {
         fn execute(&self) {
-            let removed = lock_context_menu_callbacks().remove(&self.request_id);
+            let removed = self.state.context_menu.remove(self.request_id);
             let owned = removed
                 .as_ref()
                 .is_some_and(|(owner_tab, _)| *owner_tab == self.tab_id);
             if owned {
                 if let Some(shared) = &self.shared {
-                    refresh_tab_suspension(self.tab_id, shared);
+                    refresh_tab_suspension(&self.state, self.tab_id, shared);
                 }
             }
             if let Some((_, callback)) = removed {

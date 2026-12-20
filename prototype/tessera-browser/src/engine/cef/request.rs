@@ -14,11 +14,8 @@ use url::Url;
 use crate::engine::{ProtocolConsentEvent, UiWaker};
 
 use super::super::same_url;
-use super::context_menu::take_context_menus_for_tab;
-use super::dialogs::take_js_dialogs_for_tab;
 use super::network::{https_first_enabled, https_upgrade};
-use super::permission::{refresh_tab_suspension, take_permissions_for_tab, PermissionCallback};
-use super::popup::{cleanup_popup_registration, register_popup_shared_state};
+use super::permission::{refresh_tab_suspension, PermissionCallback};
 use super::{
     lock_state, userfree_to_string, vault_http_auth, CefResourceRequestHandler, LoadFailure,
     SharedState, ENGINE_SHUTTING_DOWN,
@@ -243,27 +240,17 @@ pub(crate) struct CertRegistry {
     pub(crate) denied: Mutex<std::collections::HashSet<String>>,
 }
 
-pub(super) fn cert_denied_hosts() -> &'static Mutex<std::collections::HashSet<String>> {
-    &crate::engine::cef_state::process_state().certs.denied
-}
-
-pub(super) fn remember_cert_denied(host: &str) {
-    if host.is_empty() {
-        return;
+impl CertRegistry {
+    pub(crate) fn remember(&self, host: &str) {
+        if host.is_empty() {
+            return;
+        }
+        crate::engine::cef_state::lock(&self.denied).insert(host.to_ascii_lowercase());
     }
-    let mut guard = match cert_denied_hosts().lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    guard.insert(host.to_ascii_lowercase());
-}
 
-pub(super) fn cert_host_denied(host: &str) -> bool {
-    let guard = match cert_denied_hosts().lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    guard.contains(&host.to_ascii_lowercase())
+    pub(crate) fn is_denied(&self, host: &str) -> bool {
+        crate::engine::cef_state::lock(&self.denied).contains(&host.to_ascii_lowercase())
+    }
 }
 
 /// Lowercase host of a URL (empty when unparseable). Pure; tested (F8).
@@ -300,6 +287,7 @@ wrap_request_handler! {
         tab_id: u64,
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
+        state: Arc<crate::engine::cef_state::CefState>,
     }
 
     impl RequestHandler {
@@ -325,6 +313,7 @@ wrap_request_handler! {
                     .map(CefString::to_string)
                     .unwrap_or_default(),
                 self.waker.clone(),
+                Arc::clone(&self.state),
             ))
         }
 
@@ -359,7 +348,7 @@ wrap_request_handler! {
                 && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
             {
                 let host = host_of_url(&url);
-                if cert_host_denied(&host) {
+                if self.state.certs.is_denied(&host) {
                     let detail = format!(
                         "Certificate refused earlier in this session: connection blocked for {host}"
                     );
@@ -490,7 +479,7 @@ wrap_request_handler! {
                     };
                     // No CEF-created browser here: the shell create path
                     // builds it after adoption (create_posted=false).
-                    register_popup_shared_state(
+                    self.state.popups.register(
                         popup_tab_id,
                         &url,
                         opener_bounds,
@@ -508,7 +497,7 @@ wrap_request_handler! {
                     ) {
                         // Shell loop gone: roll back the registration so
                         // it cannot leak; the navigation is still canceled.
-                        cleanup_popup_registration(popup_tab_id);
+                        self.state.popups.cleanup_registration(popup_tab_id);
                     }
                     1
                 }
@@ -543,7 +532,7 @@ wrap_request_handler! {
                     details.as_deref().unwrap_or("")
                 );
             }
-            remember_cert_denied(&host_of_url(&url));
+            self.state.certs.remember(&host_of_url(&url));
             set_tab_failure(
                 &self.shared,
                 &url,
@@ -676,19 +665,19 @@ wrap_request_handler! {
             // The renderer is gone: any pending JS dialog callback for
             // this tab is dead — drop it and dismiss the shell prompt
             // (same cleanup as on_before_close).
-            for (request_id, _) in take_js_dialogs_for_tab(self.tab_id) {
+            for (request_id, _) in self.state.js_dialogs.take_for_tab(self.tab_id) {
                 self.waker.js_dialog_cancelled(request_id);
             }
-            for (request_id, entry) in take_permissions_for_tab(self.tab_id) {
+            for (request_id, entry) in self.state.permissions.take_for_tab(self.tab_id) {
                 if let PermissionCallback::Media(callback) = entry.callback {
                     callback.cancel();
                 }
                 self.waker.permission_cancelled(request_id);
             }
-            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+            for (request_id, _) in self.state.context_menu.take_for_tab(self.tab_id) {
                 self.waker.context_menu_cancelled(request_id);
             }
-            refresh_tab_suspension(self.tab_id, &self.shared);
+            refresh_tab_suspension(&self.state, self.tab_id, &self.shared);
             {
                 let mut state = lock_state(&self.shared);
                 if !state.closed && !evicted {

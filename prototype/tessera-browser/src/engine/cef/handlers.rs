@@ -20,19 +20,15 @@ use cef::{
     WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
 };
 
+use crate::engine::cef_state::CefState;
 use crate::engine::{ContextMenuEvent, ShellShortcut};
 
-use super::context_menu::{
-    begin_context_menu, consume_suppressed_context_menu, context_probe_enabled,
-    note_suppressed_context_menu, take_context_menus_for_tab, userfree_to_string,
-};
+use super::context_menu::{begin_context_menu, context_probe_enabled, userfree_to_string};
 use super::dialogs::{dialog_probe_enabled, CefJsDialogHandler};
 use super::downloads::CefDownloadHandler;
 use super::lifespan::CefLifeSpanHandler;
 use super::network::{block_fingerprinting_enabled, FINGERPRINT_REDUCTION_SCRIPT};
-use super::permission::{
-    refresh_tab_suspension, take_permissions_for_tab, CefPermissionHandler, PermissionCallback,
-};
+use super::permission::{refresh_tab_suspension, CefPermissionHandler, PermissionCallback};
 use super::request::{tab_url_matches, CefRequestHandler};
 use super::{classify_load_error, lock_state, SharedState, UiWaker};
 
@@ -225,6 +221,7 @@ wrap_load_handler! {
         tab_id: u64,
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl LoadHandler {
@@ -243,16 +240,16 @@ wrap_load_handler! {
             // but media prompts have none — without this cleanup their
             // registry entry, shell prompt, and child suspension would
             // orphan on the dead document.
-            for (request_id, entry) in take_permissions_for_tab(self.tab_id) {
+            for (request_id, entry) in self.state.permissions.take_for_tab(self.tab_id) {
                 if let PermissionCallback::Media(callback) = entry.callback {
                     callback.cancel();
                 }
                 self.waker.permission_cancelled(request_id);
             }
-            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+            for (request_id, _) in self.state.context_menu.take_for_tab(self.tab_id) {
                 self.waker.context_menu_cancelled(request_id);
             }
-            refresh_tab_suspension(self.tab_id, &self.shared);
+            refresh_tab_suspension(&self.state, self.tab_id, &self.shared);
         }
         fn on_load_end(
             &self,
@@ -447,6 +444,7 @@ wrap_client! {
         initial_url: String,
         parent_hwnd: isize,
         popup: bool,
+        state: Arc<CefState>,
     }
 
     impl Client {
@@ -473,6 +471,7 @@ wrap_client! {
                 self.initial_url.clone(),
                 self.parent_hwnd,
                 self.popup,
+                Arc::clone(&self.state),
             ))
         }
 
@@ -481,6 +480,7 @@ wrap_client! {
                 self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
+                Arc::clone(&self.state),
             ))
         }
 
@@ -503,6 +503,7 @@ wrap_client! {
                 self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
+                Arc::clone(&self.state),
             ))
         }
 
@@ -515,6 +516,7 @@ wrap_client! {
                 self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
+                Arc::clone(&self.state),
             ))
         }
 
@@ -523,6 +525,7 @@ wrap_client! {
                 self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
+                Arc::clone(&self.state),
             ))
         }
 
@@ -531,6 +534,7 @@ wrap_client! {
                 self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
+                Arc::clone(&self.state),
             ))
         }
 
@@ -543,6 +547,7 @@ wrap_client! {
                 self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
+                Arc::clone(&self.state),
             ))
         }
 
@@ -566,6 +571,7 @@ wrap_context_menu_handler! {
         tab_id: u64,
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl ContextMenuHandler {
@@ -641,7 +647,14 @@ wrap_context_menu_handler! {
                     self.tab_id, event.x, event.y, event.link_url
                 );
             }
-            if begin_context_menu(self.tab_id, &self.shared, &self.waker, event, callback) {
+            if begin_context_menu(
+                &self.state,
+                self.tab_id,
+                &self.shared,
+                &self.waker,
+                event,
+                callback,
+            ) {
                 1
             } else {
                 // Another modal is pending (or shutdown/rollback): show
@@ -649,7 +662,7 @@ wrap_context_menu_handler! {
                 // shell modal stack. Count it so the following
                 // on_context_menu_dismissed is not mistaken for the
                 // pending menu's dismissal.
-                note_suppressed_context_menu(self.tab_id);
+                self.state.context_menu.note_suppressed(self.tab_id);
                 callback.cont(0, EventFlags::default());
                 1
             }
@@ -680,13 +693,13 @@ wrap_context_menu_handler! {
             if context_probe_enabled() {
                 eprintln!("CONTEXT_PROBE dismissed tab={}", self.tab_id);
             }
-            if consume_suppressed_context_menu(self.tab_id) {
+            if self.state.context_menu.consume_suppressed(self.tab_id) {
                 return;
             }
-            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+            for (request_id, _) in self.state.context_menu.take_for_tab(self.tab_id) {
                 self.waker.context_menu_cancelled(request_id);
             }
-            refresh_tab_suspension(self.tab_id, &self.shared);
+            refresh_tab_suspension(&self.state, self.tab_id, &self.shared);
         }
     }
 }

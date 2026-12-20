@@ -221,17 +221,49 @@ pub(crate) struct DownloadRegistry {
     pub(crate) active: Mutex<ActiveDownloads>,
 }
 
-pub(super) fn lock_download_finals() -> std::sync::MutexGuard<'static, DownloadFinals> {
-    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().downloads.finals)
+impl DownloadRegistry {
+    pub(crate) fn lock_finals(&self) -> std::sync::MutexGuard<'_, DownloadFinals> {
+        crate::engine::cef_state::lock(&self.finals)
+    }
+
+    pub(crate) fn lock_reserved(&self) -> std::sync::MutexGuard<'_, ReservedDownloads> {
+        crate::engine::cef_state::lock(&self.reserved)
+    }
+
+    pub(crate) fn lock_records(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<crate::core::storage::DownloadRecord>> {
+        crate::engine::cef_state::lock(&self.records)
+    }
+
+    pub(crate) fn lock_active(&self) -> std::sync::MutexGuard<'_, ActiveDownloads> {
+        crate::engine::cef_state::lock(&self.active)
+    }
+
+    pub(crate) fn take_reserved_for_tab(
+        &self,
+        tab_id: u64,
+    ) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
+        let mut reserved = self.lock_reserved();
+        let keys: Vec<(u64, u32)> = reserved
+            .keys()
+            .copied()
+            .filter(|(owner, _)| *owner == tab_id)
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| reserved.remove(&key))
+            .collect()
+    }
+
+    pub(crate) fn retain_tab(&self, tab_id: u64) {
+        self.lock_finals().retain(|key, _| key.0 != tab_id);
+        self.lock_active().retain(|key, _| key.0 != tab_id);
+    }
 }
 
 pub(crate) type ReservedDownloadKey = (u64, u32);
 pub(crate) type ReservedDownloads =
     HashMap<ReservedDownloadKey, (std::path::PathBuf, std::time::SystemTime)>;
-
-pub(super) fn lock_download_reserved() -> std::sync::MutexGuard<'static, ReservedDownloads> {
-    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().downloads.reserved)
-}
 
 pub(super) fn lock_download_records(
 ) -> std::sync::MutexGuard<'static, Vec<crate::core::storage::DownloadRecord>> {
@@ -273,7 +305,12 @@ pub fn active_downloads() -> Vec<ActiveDownload> {
 /// Cancel/pause/resume an in-progress download (called on the main
 /// thread; the CEF callback itself runs on the UI thread via task).
 pub fn download_action(tab_id: u64, id: u32, action: DownloadAction) {
-    let mut task = DownloadActionTask::new(tab_id, id, action as i32);
+    let mut task = DownloadActionTask::new(
+        tab_id,
+        id,
+        action as i32,
+        crate::engine::cef_state::process_state_arc(),
+    );
     let _ = post_task(ThreadId::UI, Some(&mut task));
 }
 
@@ -289,22 +326,6 @@ pub(super) fn download_now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// Remove every reserved path belonging to a tab (browser closing),
-/// returning (path, creation time) pairs for identity-checked deletion.
-pub(super) fn take_download_reserved_for_tab(
-    tab_id: u64,
-) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
-    let mut reserved = lock_download_reserved();
-    let keys: Vec<(u64, u32)> = reserved
-        .keys()
-        .copied()
-        .filter(|(owner, _)| *owner == tab_id)
-        .collect();
-    keys.into_iter()
-        .filter_map(|key| reserved.remove(&key))
-        .collect()
 }
 
 /// F11: in-progress (temp) name for a download. Pure; tested.
@@ -386,6 +407,7 @@ wrap_download_handler! {
         tab_id: u64,
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
+        state: Arc<crate::engine::cef_state::CefState>,
     }
 
     impl DownloadHandler {
@@ -477,7 +499,7 @@ wrap_download_handler! {
                     if let Some(item) = download_item.as_ref() {
                         let id = item.id();
                         if id != 0 && item.is_valid() != 0 {
-                            lock_download_finals().insert(
+                            self.state.downloads.lock_finals().insert(
                                 (self.tab_id, id),
                                 (suggested_path.clone(), name.clone()),
                             );
@@ -511,9 +533,9 @@ wrap_download_handler! {
             if let Some(item) = download_item {
                 let id = item.id();
                 if id != 0 && item.is_valid() != 0 {
-                    lock_download_reserved()
+                    self.state.downloads.lock_reserved()
                         .insert((self.tab_id, id), (temp_path.clone(), created));
-                    lock_download_finals().insert((self.tab_id, id), (path.clone(), final_name));
+                    self.state.downloads.lock_finals().insert((self.tab_id, id), (path.clone(), final_name));
                 }
             }
             if download_probe_enabled() {
@@ -561,9 +583,9 @@ wrap_download_handler! {
             //   can continue; queue NO terminal DB record yet.
             let mut record_path: Option<String> = None;
             if complete {
-                let reserved = lock_download_reserved().remove(&(self.tab_id, item.id()));
+                let reserved = self.state.downloads.lock_reserved().remove(&(self.tab_id, item.id()));
                 if let Some((final_path, _final_name)) =
-                    lock_download_finals().remove(&(self.tab_id, item.id()))
+                    self.state.downloads.lock_finals().remove(&(self.tab_id, item.id()))
                 {
                     if let Some((reserved_path, created)) = reserved {
                         finalize_download_file(&reserved_path, &final_path, created);
@@ -573,16 +595,16 @@ wrap_download_handler! {
             }
             if canceled {
                 if let Some((reserved_path, created)) =
-                    lock_download_reserved().remove(&(self.tab_id, item.id()))
+                    self.state.downloads.lock_reserved().remove(&(self.tab_id, item.id()))
                 {
                     remove_zero_byte_reserved(&reserved_path, created);
                 }
-                lock_download_finals().remove(&(self.tab_id, item.id()));
+                self.state.downloads.lock_finals().remove(&(self.tab_id, item.id()));
             }
             if interrupted {
                 // Zero-byte interrupted partials are useless; a
                 // data-bearing partial stays resumable.
-                let zero = lock_download_reserved()
+                let zero = self.state.downloads.lock_reserved()
                     .get(&(self.tab_id, item.id()))
                     .is_some_and(|(path, created)| {
                         std::fs::metadata(path)
@@ -591,24 +613,24 @@ wrap_download_handler! {
                     });
                 if zero {
                     if let Some((reserved_path, created)) =
-                        lock_download_reserved().remove(&(self.tab_id, item.id()))
+                        self.state.downloads.lock_reserved().remove(&(self.tab_id, item.id()))
                     {
                         remove_zero_byte_reserved(&reserved_path, created);
                     }
-                    lock_download_finals().remove(&(self.tab_id, item.id()));
+                    self.state.downloads.lock_finals().remove(&(self.tab_id, item.id()));
                 }
             }
             if complete || canceled {
                 if is_private {
-                    lock_download_active().remove(&(self.tab_id, item.id()));
+                    self.state.downloads.lock_active().remove(&(self.tab_id, item.id()));
                     self.waker.engine_wake();
                     return;
                 }
-                lock_download_active().remove(&(self.tab_id, item.id()));
+                self.state.downloads.lock_active().remove(&(self.tab_id, item.id()));
                 // Queue a terminal record for the shell to persist on
                 // the main thread (CEF threads never touch the DB).
                 let state = if complete { "complete" } else { "canceled" };
-                lock_download_records().push(crate::core::storage::DownloadRecord {
+                self.state.downloads.lock_records().push(crate::core::storage::DownloadRecord {
                     id: 0,
                     url: userfree_to_string(&item.url()),
                     path: record_path.unwrap_or_else(|| userfree_to_string(&item.full_path())),
@@ -630,7 +652,7 @@ wrap_download_handler! {
                 } else {
                     "in_progress"
                 };
-                lock_download_active().insert(
+                self.state.downloads.lock_active().insert(
                     (self.tab_id, item.id()),
                     (
                         crate::core::storage::DownloadRecord {

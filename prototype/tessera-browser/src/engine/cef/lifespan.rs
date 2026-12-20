@@ -10,17 +10,9 @@ use cef::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-use super::context_menu::take_context_menus_for_tab;
-use super::dialogs::take_js_dialogs_for_tab;
-use super::downloads::{
-    lock_download_active, lock_download_finals, remove_zero_byte_reserved,
-    take_download_reserved_for_tab,
-};
-use super::permission::{take_permissions_for_tab, PermissionCallback};
-use super::popup::{
-    cleanup_popup_registration, cleanup_popups_of_opener, lock_popup_pending,
-    lock_popup_shared_states, popup_probe_enabled, register_popup_shared_state,
-};
+use super::downloads::remove_zero_byte_reserved;
+use super::permission::PermissionCallback;
+use super::popup::popup_probe_enabled;
 use super::{
     apply_tab_window, lock_state, same_url, CefClient, SharedState, UiWaker, BROWSERS,
     DO_CLOSE_COUNT, ENGINE_SHUTTING_DOWN, OPEN_BROWSERS,
@@ -34,6 +26,7 @@ wrap_life_span_handler! {
         initial_url: String,
         parent_hwnd: isize,
         popup: bool,
+        state: Arc<crate::engine::cef_state::CefState>,
     }
 
     impl LifeSpanHandler {
@@ -105,7 +98,7 @@ wrap_life_span_handler! {
             };
             // CEF is creating this browser now; reconcile must not queue
             // a second creation for the adopted tab.
-            let popup_shared = register_popup_shared_state(
+            let popup_shared = self.state.popups.register(
                 popup_tab_id,
                 &popup_url,
                 opener_bounds,
@@ -113,7 +106,10 @@ wrap_life_span_handler! {
                 opener_private,
                 opener_space_key,
             );
-            lock_popup_pending().insert(popup_id, (popup_tab_id, self.tab_id));
+            self.state
+                .popups
+                .lock_pending()
+                .insert(popup_id, (popup_tab_id, self.tab_id));
             // CEF creates the popup browser (preserving window.opener and
             // postMessage) using this dedicated client with its own state —
             // never cancel-and-reopen via our own create_browser.
@@ -125,6 +121,7 @@ wrap_life_span_handler! {
                     popup_url.clone(),
                     self.parent_hwnd,
                     true,
+                    Arc::clone(&self.state),
                 ));
             }
             if let Some(info) = window_info {
@@ -164,8 +161,8 @@ wrap_life_span_handler! {
                     self.tab_id
                 );
             }
-            if let Some((popup_tab_id, _)) = lock_popup_pending().remove(&popup_id) {
-                lock_popup_shared_states().remove(&popup_tab_id);
+            if let Some((popup_tab_id, _)) = self.state.popups.lock_pending().remove(&popup_id) {
+                self.state.popups.lock_shared_states().remove(&popup_tab_id);
             }
         }
 
@@ -173,7 +170,10 @@ wrap_life_span_handler! {
             // Pending-popup bookkeeping is fulfilled as soon as CEF calls us
             // for this browser (SYS cleanup points: aborted / after-created /
             // opener before-close) — do it before any early return below.
-            lock_popup_pending().retain(|_, (popup_tab, _)| *popup_tab != self.tab_id);
+            self.state
+                .popups
+                .lock_pending()
+                .retain(|_, (popup_tab, _)| *popup_tab != self.tab_id);
             let Some(browser) = browser else {
                 // No browser will arrive for this attempt: record a
                 // creation failure (bounded retry on next user action).
@@ -320,37 +320,39 @@ wrap_life_span_handler! {
             // old behavior (reconcile may recreate a browser CEF closed).
             let self_closed_popup = self.popup && !closed_by_shell;
             if self_closed_popup {
-                lock_popup_pending().retain(|_, (popup_tab, _)| *popup_tab != self.tab_id);
+                self.state
+                .popups
+                .lock_pending()
+                .retain(|_, (popup_tab, _)| *popup_tab != self.tab_id);
             } else {
-                cleanup_popup_registration(self.tab_id);
+                self.state.popups.cleanup_registration(self.tab_id);
             }
-            cleanup_popups_of_opener(self.tab_id);
+            self.state.popups.cleanup_of_opener(self.tab_id);
             // A dialog pending on a closing tab can never be answered;
             // drop its callback (renderer is going away) and dismiss the
             // shell prompt.
-            for (request_id, _) in take_js_dialogs_for_tab(self.tab_id) {
+            for (request_id, _) in self.state.js_dialogs.take_for_tab(self.tab_id) {
                 self.waker.js_dialog_cancelled(request_id);
             }
-            for (request_id, entry) in take_permissions_for_tab(self.tab_id) {
+            for (request_id, entry) in self.state.permissions.take_for_tab(self.tab_id) {
                 if let PermissionCallback::Media(callback) = entry.callback {
                     callback.cancel();
                 }
                 self.waker.permission_cancelled(request_id);
             }
-            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+            for (request_id, _) in self.state.context_menu.take_for_tab(self.tab_id) {
                 self.waker.context_menu_cancelled(request_id);
             }
             // Unfinished downloads die with the browser without any
             // terminal update (probed); delete their 0-byte partials
             // only (F11). Completed downloads already removed their
             // entries.
-            for (reserved_path, created) in take_download_reserved_for_tab(self.tab_id) {
+            for (reserved_path, created) in
+                self.state.downloads.take_reserved_for_tab(self.tab_id)
+            {
                 remove_zero_byte_reserved(&reserved_path, created);
             }
-            lock_download_finals().retain(|key, _| key.0 != self.tab_id);
-            // Same for the active-download registry: no terminal update
-            // will ever arrive for this tab's downloads.
-            lock_download_active().retain(|key, _| key.0 != self.tab_id);
+            self.state.downloads.retain_tab(self.tab_id);
             let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
             if removed.is_some() {
                 OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel);

@@ -73,13 +73,10 @@ pub use self::network::{
     set_block_fingerprinting, set_block_third_party_cookies, set_https_first,
 };
 
-use self::context_menu::context_menu_pending;
 pub(super) use self::context_menu::userfree_to_string;
-use self::contexts::space_request_context;
 use self::creation::{
     apply_needed, apply_tab_window, create_browser, focus_parent_window, post_apply_task,
 };
-use self::dialogs::lock_js_dialog_callbacks;
 pub use self::downloads::{
     active_downloads, download_action, take_download_records, ActiveDownload, DownloadAction,
 };
@@ -98,9 +95,8 @@ use self::popup::{lock_popup_shared_states, take_popup_shared};
 use self::request::url_scheme;
 #[cfg(test)]
 use self::request::{
-    basetime_ymd, before_browse_probe_line, browse_scheme_allowed, cert_error_message,
-    cert_host_denied, host_of_url, open_urlfrom_tab_action, remember_cert_denied,
-    BrowseProbeFields, OpenUrlAction,
+    basetime_ymd, before_browse_probe_line, browse_scheme_allowed, cert_error_message, host_of_url,
+    open_urlfrom_tab_action, BrowseProbeFields, OpenUrlAction,
 };
 use self::tasks::{
     ClearSiteDataTask, CloseDevToolsTask, CloseTabTask, ContextMenuAnswerTask, CreateTabTask,
@@ -788,6 +784,7 @@ impl CefEngine {
                             self.parent_hwnd,
                             url_owned,
                             self.waker.clone(),
+                            Arc::clone(&self.state),
                         );
                         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
                             let mut state = lock_state(&tab.shared);
@@ -866,6 +863,7 @@ impl CefEngine {
                         self.parent_hwnd,
                         initial_url,
                         self.waker.clone(),
+                        Arc::clone(&self.state),
                     );
                     if post_task(ThreadId::UI, Some(&mut task)) == 0 {
                         let mut state = lock_state(&tab.shared);
@@ -978,6 +976,7 @@ impl CefEngine {
             i32::from(success),
             user_input,
             self.waker.clone(),
+            Arc::clone(&self.state),
         );
         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
             // Could not queue the continuation (engine closing): leave the
@@ -1005,6 +1004,7 @@ impl CefEngine {
             allowed,
             requested_permissions,
             self.waker.clone(),
+            Arc::clone(&self.state),
         );
         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
             // Engine closing: leave the registration (see answer_js_dialog).
@@ -1016,8 +1016,14 @@ impl CefEngine {
     /// The continuation runs on CEF's UI thread via a posted task.
     pub fn answer_context_menu(&mut self, request_id: u64, tab_id: u64, command: Option<i32>) {
         let shared = self.tabs.get(&tab_id).map(|tab| Arc::clone(&tab.shared));
-        let mut task =
-            ContextMenuAnswerTask::new(request_id, tab_id, shared, command, self.waker.clone());
+        let mut task = ContextMenuAnswerTask::new(
+            request_id,
+            tab_id,
+            shared,
+            command,
+            self.waker.clone(),
+            Arc::clone(&self.state),
+        );
         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
             // Engine closing: leave the registration (see answer_js_dialog).
         }
@@ -1173,7 +1179,7 @@ impl CefEngine {
     /// Delete CEF-side cookies for one origin (R6 step 10). Posted to
     /// the CEF UI thread; returns whether the task was queued.
     pub fn clear_site_data(&mut self, origin: &str) -> bool {
-        let mut task = ClearSiteDataTask::new(origin.to_owned());
+        let mut task = ClearSiteDataTask::new(origin.to_owned(), Arc::clone(&self.state));
         post_task(ThreadId::UI, Some(&mut task)) != 0
     }
 
@@ -1535,13 +1541,13 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        basetime_ymd, before_browse_probe_line, cert_error_message, cert_host_denied,
-        classify_load_error, devtools_gate, download_extension_risky, download_policy,
-        download_scheme_allowed, finalize_download_file, host_of_url, open_urlfrom_tab_action,
-        remember_cert_denied, remove_zero_byte_reserved, reserve_download_temp,
-        sanitize_download_name, should_create_browser, should_navigate_to_session,
-        temp_download_name, unique_download_path, url_scheme, DownloadPolicy, LoadFailure,
-        ModalKind, ModalOwner, OpenUrlAction, FINGERPRINT_REDUCTION_SCRIPT,
+        basetime_ymd, before_browse_probe_line, cert_error_message, classify_load_error,
+        devtools_gate, download_extension_risky, download_policy, download_scheme_allowed,
+        finalize_download_file, host_of_url, open_urlfrom_tab_action, remove_zero_byte_reserved,
+        reserve_download_temp, sanitize_download_name, should_create_browser,
+        should_navigate_to_session, temp_download_name, unique_download_path, url_scheme,
+        DownloadPolicy, LoadFailure, ModalKind, ModalOwner, OpenUrlAction,
+        FINGERPRINT_REDUCTION_SCRIPT,
     };
 
     const A: &str = "https://www.youtube.com/";
@@ -1609,13 +1615,14 @@ mod tests {
         assert_eq!(host_of_url("https://EXAMPLE.com:443/a?b=1"), "example.com");
         assert_eq!(host_of_url("not a url"), "");
         assert_eq!(host_of_url("https://sub.Example.COM/"), "sub.example.com");
-        assert!(!cert_host_denied("f8-denied-test.invalid"));
-        remember_cert_denied("F8-Denied-Test.INVALID");
-        assert!(cert_host_denied("f8-denied-test.invalid"));
-        assert!(cert_host_denied("F8-DENIED-TEST.INVALID"));
-        assert!(!cert_host_denied("other-test.invalid"));
-        remember_cert_denied("");
-        assert!(!cert_host_denied(""));
+        let state = super::super::cef_state::CefState::default();
+        assert!(!state.certs.is_denied("f8-denied-test.invalid"));
+        state.certs.remember("F8-Denied-Test.INVALID");
+        assert!(state.certs.is_denied("f8-denied-test.invalid"));
+        assert!(state.certs.is_denied("F8-DENIED-TEST.INVALID"));
+        assert!(!state.certs.is_denied("other-test.invalid"));
+        state.certs.remember("");
+        assert!(!state.certs.is_denied(""));
     }
 
     #[test]

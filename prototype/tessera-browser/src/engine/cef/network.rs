@@ -34,6 +34,10 @@ impl AdblockRegistry {
     ) -> &Option<Arc<adblock::Engine>> {
         self.engine.get_or_init(|| load_adblock_engine(cache_dir))
     }
+
+    pub(crate) fn loaded_engine(&self) -> Option<&Arc<adblock::Engine>> {
+        self.engine.get().and_then(|engine| engine.as_ref())
+    }
 }
 static ADBLOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub(super) static ADBLOCK_BLOCKED_COUNT: std::sync::atomic::AtomicU64 =
@@ -187,14 +191,6 @@ pub(super) fn load_adblock_engine(cache_dir: &std::path::Path) -> Option<Arc<adb
     Some(Arc::new(engine))
 }
 
-pub(super) fn adblock_engine() -> Option<&'static Arc<adblock::Engine>> {
-    crate::engine::cef_state::process_state()
-        .adblock
-        .engine
-        .get()
-        .and_then(|engine| engine.as_ref())
-}
-
 /// Map a CEF `cef_resource_type_t` discriminant to an adblock-rust
 /// request-type string.
 pub(super) fn adblock_request_type(resource_type: i32) -> &'static str {
@@ -269,6 +265,7 @@ wrap_resource_request_handler! {
         is_navigation: bool,
         request_initiator: String,
         waker: UiWaker,
+        state: Arc<crate::engine::cef_state::CefState>,
     }
 
     impl ResourceRequestHandler {
@@ -338,7 +335,7 @@ wrap_resource_request_handler! {
             if self.is_navigation || !adblock_enabled() {
                 return ReturnValue::CONTINUE;
             }
-            let Some(engine) = adblock_engine() else {
+            let Some(engine) = self.state.adblock.loaded_engine() else {
                 return ReturnValue::CONTINUE;
             };
             let Some(request) = request else {

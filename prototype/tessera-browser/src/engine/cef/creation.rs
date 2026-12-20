@@ -10,12 +10,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOWNOACTIVATE,
 };
 
-use super::contexts::{private_request_context, space_request_context};
 use super::handlers::CefClient;
 use super::tasks::ApplyWindowTask;
 use super::{lock_state, SharedState, UiWaker, BROWSERS};
+use crate::engine::cef_state::CefState;
 
 pub(super) fn create_browser(
+    state: &Arc<CefState>,
     tab_id: u64,
     shared: &Arc<Mutex<SharedState>>,
     parent_hwnd: isize,
@@ -55,6 +56,7 @@ pub(super) fn create_browser(
         url.to_owned(),
         parent_hwnd,
         false,
+        Arc::clone(state),
     );
     let url_string = CefString::from(url);
     let browser_settings = BrowserSettings::default();
@@ -70,7 +72,7 @@ pub(super) fn create_browser(
             .filter(|key| !key.is_empty() && *key != "id:0")
     };
     let mut private_context = if is_private {
-        match private_request_context() {
+        match state.contexts.private_context() {
             Some(context) => Some(context),
             None => {
                 // Fail closed: never fall back to the persistent global
@@ -86,7 +88,7 @@ pub(super) fn create_browser(
             }
         }
     } else if let Some(space_name) = space_context_name {
-        match space_request_context(space_name) {
+        match state.contexts.space_context(space_name) {
             Some(context) => Some(context),
             None => {
                 let mut state = lock_state(shared);

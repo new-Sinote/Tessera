@@ -12,7 +12,7 @@ use crate::engine::{JsDialogEvent, JsDialogKind, UiWaker};
 
 use super::permission::{any_modal_pending, claim_tab_modal, refresh_tab_suspension};
 use super::{SharedState, ENGINE_SHUTTING_DOWN};
-use crate::engine::cef_state::ModalKind;
+use crate::engine::cef_state::{CefState, ModalKind};
 
 /// Pending custom JS dialog callbacks: request_id -> (tab_id, callback).
 /// The callback is a refcounted CEF continuation (Clone + Send); it is
@@ -26,13 +26,31 @@ pub(crate) struct JsDialogRegistry {
     pub(crate) callbacks: Mutex<HashMap<u64, (u64, JsdialogCallback)>>,
 }
 
-pub(super) fn lock_js_dialog_callbacks(
-) -> std::sync::MutexGuard<'static, HashMap<u64, (u64, JsdialogCallback)>> {
-    crate::engine::cef_state::lock(
-        &crate::engine::cef_state::process_state()
-            .js_dialogs
-            .callbacks,
-    )
+impl JsDialogRegistry {
+    pub(crate) fn lock_callbacks(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<u64, (u64, JsdialogCallback)>> {
+        crate::engine::cef_state::lock(&self.callbacks)
+    }
+
+    pub(crate) fn remove(&self, request_id: u64) -> Option<(u64, JsdialogCallback)> {
+        self.lock_callbacks().remove(&request_id)
+    }
+
+    /// Remove every pending dialog callback for a tab (reset/close paths).
+    /// Returns them with the lock already dropped by the caller taking the
+    /// returned vec, so `cont` calls made afterwards cannot deadlock.
+    pub(crate) fn take_for_tab(&self, tab_id: u64) -> Vec<(u64, JsdialogCallback)> {
+        let mut callbacks = self.lock_callbacks();
+        let ids: Vec<u64> = callbacks
+            .iter()
+            .filter(|(_, (owner, _))| *owner == tab_id)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| callbacks.remove(&id).map(|(_, cb)| (id, cb)))
+            .collect()
+    }
 }
 
 /// Register a custom JS dialog: store the callback clone, suspend the
@@ -40,6 +58,7 @@ pub(super) fn lock_js_dialog_callbacks(
 /// there is no callback to continue or a dialog is already pending for the
 /// tab (the caller then suppresses/falls back instead).
 pub(super) fn begin_js_dialog(
+    state: &CefState,
     tab_id: u64,
     shared: &Arc<Mutex<SharedState>>,
     waker: &UiWaker,
@@ -53,50 +72,33 @@ pub(super) fn begin_js_dialog(
         return false;
     }
     // Cross-registry exclusivity (F10, see begin_permission_prompt).
-    if any_modal_pending(tab_id) {
+    if any_modal_pending(state, tab_id) {
         return false;
     }
-    event.request_id = crate::engine::cef_state::process_state()
-        .next_request_id
-        .fetch_add(1, Ordering::Relaxed);
+    event.request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
     {
         // Single lock acquisition for check-then-insert. (CEF serializes
         // these handlers on its UI thread, but one guard makes the
         // invariant local instead of relying on that.)
-        let mut callbacks = lock_js_dialog_callbacks();
+        let mut callbacks = state.js_dialogs.lock_callbacks();
         if callbacks.values().any(|(owner, _)| *owner == tab_id) {
             return false;
         }
         callbacks.insert(event.request_id, (tab_id, callback.clone()));
     }
     if !claim_tab_modal(shared, ModalKind::JsDialog) {
-        lock_js_dialog_callbacks().remove(&event.request_id);
+        state.js_dialogs.lock_callbacks().remove(&event.request_id);
         return false;
     }
     let request_id = event.request_id;
     if !waker.js_dialog(event) {
         // Event loop already gone: roll back so renderer JS is not left
         // blocked on a dialog nobody will ever present or answer.
-        lock_js_dialog_callbacks().remove(&request_id);
-        refresh_tab_suspension(tab_id, shared);
+        state.js_dialogs.lock_callbacks().remove(&request_id);
+        refresh_tab_suspension(state, tab_id, shared);
         return false;
     }
     true
-}
-
-/// Remove every pending dialog callback for a tab (reset/close paths).
-/// Returns them with the lock already dropped by the caller taking the
-/// returned vec, so `cont` calls made afterwards cannot deadlock.
-pub(super) fn take_js_dialogs_for_tab(tab_id: u64) -> Vec<(u64, JsdialogCallback)> {
-    let mut callbacks = lock_js_dialog_callbacks();
-    let ids: Vec<u64> = callbacks
-        .iter()
-        .filter(|(_, (owner, _))| *owner == tab_id)
-        .map(|(id, _)| *id)
-        .collect();
-    ids.into_iter()
-        .filter_map(|id| callbacks.remove(&id).map(|(_, cb)| (id, cb)))
-        .collect()
 }
 
 /// Temporary dialog-probe logging switch (`TESSERA_DIALOG_PROBE=1`).
@@ -111,6 +113,7 @@ wrap_jsdialog_handler! {
         tab_id: u64,
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl JsdialogHandler {
@@ -148,6 +151,7 @@ wrap_jsdialog_handler! {
             };
             if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire)
                 || !begin_js_dialog(
+                    &self.state,
                     self.tab_id,
                     &self.shared,
                     &self.waker,
@@ -199,6 +203,7 @@ wrap_jsdialog_handler! {
             // the borrow. Cloning only bumps the CEF refcount.
             let fallback = callback.as_deref().cloned();
             if begin_js_dialog(
+                &self.state,
                 self.tab_id,
                 &self.shared,
                 &self.waker,
@@ -233,8 +238,8 @@ wrap_jsdialog_handler! {
             // the page JS unblocks as if the user cancelled (alert returns,
             // confirm=false, prompt=null, unload stayed) instead of hanging
             // the renderer on a callback nobody will ever answer.
-            let pending = take_js_dialogs_for_tab(self.tab_id);
-            refresh_tab_suspension(self.tab_id, &self.shared);
+            let pending = self.state.js_dialogs.take_for_tab(self.tab_id);
+            refresh_tab_suspension(&self.state, self.tab_id, &self.shared);
             for (request_id, callback) in pending {
                 callback.cont(0, None);
                 self.waker.js_dialog_cancelled(request_id);
@@ -248,9 +253,9 @@ wrap_jsdialog_handler! {
             // Normally this follows our own cont (registry already empty).
             // If a callback is still pending, CEF closed the dialog itself:
             // drop it without cont and let the shell dismiss its prompt.
-            let pending = take_js_dialogs_for_tab(self.tab_id);
+            let pending = self.state.js_dialogs.take_for_tab(self.tab_id);
             if !pending.is_empty() {
-                refresh_tab_suspension(self.tab_id, &self.shared);
+                refresh_tab_suspension(&self.state, self.tab_id, &self.shared);
                 for (request_id, _) in pending {
                     self.waker.js_dialog_cancelled(request_id);
                 }

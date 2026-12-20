@@ -15,18 +15,36 @@ pub(crate) struct ContextRegistry {
     pub(crate) spaces: Mutex<HashMap<String, Option<RequestContext>>>,
 }
 
-pub(super) fn private_request_context() -> Option<RequestContext> {
-    crate::engine::cef_state::process_state()
-        .contexts
-        .private
-        .get_or_init(|| {
-            let settings = RequestContextSettings {
-                persist_session_cookies: 0,
-                ..Default::default()
-            };
-            request_context_create_context(Some(&settings), None)
-        })
-        .clone()
+impl ContextRegistry {
+    pub(crate) fn private_context(&self) -> Option<RequestContext> {
+        self.private
+            .get_or_init(|| {
+                let settings = RequestContextSettings {
+                    persist_session_cookies: 0,
+                    ..Default::default()
+                };
+                request_context_create_context(Some(&settings), None)
+            })
+            .clone()
+    }
+
+    pub(crate) fn space_context(&self, space_key: &str) -> Option<RequestContext> {
+        let mut guard = crate::engine::cef_state::lock(&self.spaces);
+        if let Some(cached) = guard.get(space_key) {
+            return cached.clone();
+        }
+        let cache_dir = space_cache_dir_for_key(space_key);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let cache_path_string = cache_dir.to_string_lossy().into_owned();
+        let settings = RequestContextSettings {
+            cache_path: cef::CefString::from(cache_path_string.as_str()),
+            persist_session_cookies: 0,
+            ..Default::default()
+        };
+        let created = request_context_create_context(Some(&settings), None);
+        guard.insert(space_key.to_owned(), created.clone());
+        created
+    }
 }
 
 /// Per-Space request contexts (R4d): each non-legacy Space gets its own
@@ -71,23 +89,4 @@ fn space_cache_dir_for_key(space_key: &str) -> std::path::PathBuf {
         }
         _ => space_cache_dir(space_key),
     }
-}
-
-pub(super) fn space_request_context(space_key: &str) -> Option<RequestContext> {
-    let mut guard =
-        crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().contexts.spaces);
-    if let Some(cached) = guard.get(space_key) {
-        return cached.clone();
-    }
-    let cache_dir = space_cache_dir_for_key(space_key);
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let cache_path_string = cache_dir.to_string_lossy().into_owned();
-    let settings = RequestContextSettings {
-        cache_path: cef::CefString::from(cache_path_string.as_str()),
-        persist_session_cookies: 0,
-        ..Default::default()
-    };
-    let created = request_context_create_context(Some(&settings), None);
-    guard.insert(space_key.to_owned(), created.clone());
-    created
 }
