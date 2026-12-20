@@ -56,6 +56,7 @@ use super::{
 
 mod downloads;
 mod network;
+mod permission;
 mod request;
 
 pub use self::network::{
@@ -79,6 +80,10 @@ use self::downloads::{
 };
 #[cfg(test)]
 use self::downloads::{download_extension_risky, temp_download_name, unique_download_path};
+use self::permission::{
+    any_modal_pending, begin_permission_prompt, claim_tab_modal, lock_permission_callbacks,
+    permission_probe_enabled, refresh_tab_suspension, take_permissions_for_tab, PermissionCallback,
+};
 #[cfg(test)]
 use self::request::basetime_ymd;
 use self::request::{
@@ -1492,142 +1497,6 @@ wrap_download_handler! {
             }
         }
     }
-}
-
-/// Temporary permission-probe logging switch (`TESSERA_PERMISSION_PROBE=1`).
-static PERMISSION_PROBE: OnceLock<bool> = OnceLock::new();
-
-fn permission_probe_enabled() -> bool {
-    *PERMISSION_PROBE.get_or_init(|| {
-        std::env::var("TESSERA_PERMISSION_PROBE")
-            .map(|value| value == "1")
-            .unwrap_or(false)
-    })
-}
-
-enum PermissionCallback {
-    Media(MediaAccessCallback),
-    Prompt(PermissionPromptCallback),
-}
-
-struct PermissionEntry {
-    tab_id: u64,
-    cef_prompt_id: Option<u64>,
-    // Stored at registration so the answer task conts the ENTRY's mask,
-    // never a caller-supplied one (handler-side verification).
-    permissions: u32,
-    callback: PermissionCallback,
-}
-
-/// Pending permission callbacks by request id. Same lifecycle rules as the
-/// JS dialog registry: remove before cont, never execute from the winit
-/// thread, exactly-once completion.
-static PERMISSION_CALLBACKS: OnceLock<Mutex<HashMap<u64, PermissionEntry>>> = OnceLock::new();
-
-fn lock_permission_callbacks() -> std::sync::MutexGuard<'static, HashMap<u64, PermissionEntry>> {
-    let callbacks = PERMISSION_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
-    match callbacks.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn permission_pending_for_tab(tab_id: u64) -> bool {
-    lock_permission_callbacks()
-        .values()
-        .any(|entry| entry.tab_id == tab_id)
-}
-
-fn js_dialog_pending(tab_id: u64) -> bool {
-    lock_js_dialog_callbacks()
-        .values()
-        .any(|(owner, _)| *owner == tab_id)
-}
-
-/// F10: is any shell modal (JS dialog, context menu, permission
-/// prompt) pending for this tab? The one exclusivity check all three
-/// begin paths share.
-fn any_modal_pending(tab_id: u64) -> bool {
-    js_dialog_pending(tab_id) || permission_pending_for_tab(tab_id) || context_menu_pending(tab_id)
-}
-
-/// Claim the tab's single modal slot (F10). False when a different
-/// modal kind already owns it.
-fn claim_tab_modal(shared: &Arc<Mutex<SharedState>>, kind: ModalKind) -> bool {
-    lock_state(shared).modal.claim(kind)
-}
-
-/// F10 single suspend path: reset the modal owner once no modal
-/// registry holds an entry for the tab. Called by every answer,
-/// dismissal and rollback path after its registry entry is removed.
-fn refresh_tab_suspension(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
-    if !any_modal_pending(tab_id) {
-        lock_state(shared).modal.reset();
-    }
-}
-
-fn take_permissions_for_tab(tab_id: u64) -> Vec<(u64, PermissionEntry)> {
-    let mut callbacks = lock_permission_callbacks();
-    let ids: Vec<u64> = callbacks
-        .iter()
-        .filter(|(_, entry)| entry.tab_id == tab_id)
-        .map(|(id, _)| *id)
-        .collect();
-    ids.into_iter()
-        .filter_map(|id| callbacks.remove(&id).map(|entry| (id, entry)))
-        .collect()
-}
-
-/// Register a permission prompt: store the callback, suspend the tab's
-/// child HWND (same mechanism as JS dialogs), hand the request to the
-/// shell. Returns false on shutdown, when another prompt is already
-/// pending for the tab, or when the shell event loop is gone (rolled
-/// back) — callers then deny via their fallback clone.
-fn begin_permission_prompt(
-    shared: &Arc<Mutex<SharedState>>,
-    waker: &UiWaker,
-    mut event: PermissionPromptEvent,
-    cef_prompt_id: Option<u64>,
-    callback: PermissionCallback,
-) -> bool {
-    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
-        return false;
-    }
-    // Cross-registry exclusivity (F10): a JS dialog and a permission
-    // prompt for the same tab must never be pending at once (both
-    // suspend the same child HWND; answering one must not unsuspend
-    // the other).
-    if any_modal_pending(event.tab_id) {
-        return false;
-    }
-    event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut callbacks = lock_permission_callbacks();
-        if callbacks.values().any(|entry| entry.tab_id == event.tab_id) {
-            return false;
-        }
-        callbacks.insert(
-            event.request_id,
-            PermissionEntry {
-                tab_id: event.tab_id,
-                cef_prompt_id,
-                permissions: event.permissions,
-                callback,
-            },
-        );
-    }
-    if !claim_tab_modal(shared, ModalKind::Permission) {
-        lock_permission_callbacks().remove(&event.request_id);
-        return false;
-    }
-    let request_id = event.request_id;
-    let tab_id = event.tab_id;
-    if !waker.permission_prompt(event) {
-        lock_permission_callbacks().remove(&request_id);
-        refresh_tab_suspension(tab_id, shared);
-        return false;
-    }
-    true
 }
 
 wrap_permission_handler! {
