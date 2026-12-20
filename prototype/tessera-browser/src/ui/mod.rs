@@ -10,8 +10,8 @@ mod widgets;
 use crate::core::settings::{Settings, SettingsStore};
 use crate::core::storage::ProfileStore;
 use crate::core::{
-    parse_omnibox, restore_session, serialize_session, shell_url_for_target, NavigationTarget,
-    Session, NEWTAB_URL, SETTINGS_URL,
+    parse_omnibox, restore_session_policy, serialize_session, shell_url_for_target,
+    NavigationTarget, Session, NEWTAB_URL, SETTINGS_URL,
 };
 use crate::engine::{
     media_permission_names, permission_names, ContextMenuEvent, Engine, JsDialogEvent,
@@ -228,6 +228,10 @@ pub struct TesseraApp {
     /// Last (url, title) pair written to history, to avoid recording
     /// the same commit twice (sync runs twice per frame).
     pub(super) last_recorded_visit: Option<(String, String)>,
+    /// F13: first-change timestamp (ms) of a debounced session save;
+    /// 0 = nothing pending. Flushed by the frame loop after
+    /// `SESSION_SAVE_DEBOUNCE_MS`, immediately on exit.
+    pub(super) session_save_pending_since: i64,
     pub(super) history_query: String,
     /// Find-in-page bar (R2) open state + last synced match counts.
     pub(super) find_open: bool,
@@ -364,8 +368,11 @@ impl TesseraApp {
                         // the rotation before any later save overwrites
                         // the primary slot.
                         let mut restored = None;
+                        // F13: active tab loads live; every other tab
+                        // returns discarded (URL+title only).
+                        let restore_policy = crate::core::RestorePolicy::ActiveOnly;
                         if let Ok(Some(blob)) = store.load_session() {
-                            match restore_session(&blob) {
+                            match restore_session_policy(&blob, restore_policy) {
                                 Some(restored_session) => restored = Some(restored_session),
                                 None => {
                                     eprintln!(
@@ -377,7 +384,9 @@ impl TesseraApp {
                         }
                         if restored.is_none() {
                             for backup in store.load_session_backups().unwrap_or_default() {
-                                if let Some(restored_session) = restore_session(&backup) {
+                                if let Some(restored_session) =
+                                    restore_session_policy(&backup, restore_policy)
+                                {
                                     if storage_notice.is_none() {
                                         storage_notice = Some(
                                             "Your saved session was damaged; recovered the most recent backup."
@@ -446,6 +455,7 @@ impl TesseraApp {
             store,
             profile,
             last_recorded_visit: None,
+            session_save_pending_since: 0,
             history_query: String::new(),
             find_open: false,
             find_query: String::new(),
@@ -664,7 +674,25 @@ impl TesseraApp {
 
     /// Persist the current session blob (called on committed navigation
     /// and from `Runtime::drop`). Failures are logged, never fatal.
+    /// F13: debounced — marks pending; the frame loop flushes after
+    /// ~500 ms, `save_profile_session_now` flushes immediately.
     pub(crate) fn save_profile_session(&mut self) {
+        if self.session_save_pending_since == 0 {
+            self.session_save_pending_since = now_ms();
+        }
+    }
+
+    /// Flush any pending debounced save now (F13). Called by the
+    /// frame loop when due and on exit.
+    pub(crate) fn flush_pending_session_save(&mut self) {
+        if self.session_save_pending_since == 0 {
+            return;
+        }
+        self.session_save_pending_since = 0;
+        self.save_profile_session_now();
+    }
+
+    fn save_profile_session_now(&mut self) {
         if let Some(store) = &mut self.profile {
             let blob = serialize_session(&self.session);
             if let Err(err) = store.save_session(&blob, now_ms()) {
@@ -679,6 +707,8 @@ impl TesseraApp {
     /// hold penultimate-exit states, so a blob corrupted by a bad
     /// shutdown still has a recoverable predecessor.
     pub(crate) fn save_profile_session_for_exit(&mut self) {
+        // F13: exit flushes any pending debounced save immediately.
+        self.flush_pending_session_save();
         if let Some(store) = &mut self.profile {
             if let Ok(Some(previous)) = store.load_session() {
                 if let Err(err) = store.save_session_backup_rotated(&previous, now_ms()) {
@@ -686,7 +716,8 @@ impl TesseraApp {
                 }
             }
         }
-        self.save_profile_session();
+        // Immediate final save (not debounced) on exit.
+        self.save_profile_session_now();
     }
 
     /// Clear one site's saved data (R6 step 10): sealed credentials,
@@ -2438,6 +2469,14 @@ impl TesseraApp {
 
     pub(crate) fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // F13: flush a debounced session save once due (~500 ms);
+        // schedule a wake so an idle window still flushes.
+        if crate::core::session_save_due(self.session_save_pending_since, now_ms()) {
+            self.flush_pending_session_save();
+        }
+        if self.session_save_pending_since != 0 {
+            ctx.request_repaint_after(Duration::from_millis(550));
+        }
         self.run_lifecycle_policy();
         // Idle windows produce no frames (ControlFlow::Wait), so the
         // lifecycle pass would never see thresholds expire. With more

@@ -719,6 +719,36 @@ impl Tab {
     }
 }
 
+/// F13 restore policy: which tabs get a live browser at startup.
+/// All restored tabs come back discarded (URL+title kept, browser
+/// created on demand); only the active tab of the active Space loads
+/// live, unless restore-all is on, in which case every restored tab
+/// loads. Scroll position and form state are never restored or
+/// promised (F13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestorePolicy {
+    ActiveOnly,
+    All,
+}
+
+/// Should a restored tab load a live browser at startup (F13)?
+/// `is_active` = active tab of the active Space. Pure; tested.
+pub fn restore_loads_live(policy: RestorePolicy, is_active: bool) -> bool {
+    match policy {
+        RestorePolicy::All => true,
+        RestorePolicy::ActiveOnly => is_active,
+    }
+}
+
+/// Persistence debounce window (F13): session saves coalesce for
+/// ~500 ms so bursty tab churn doesn't hammer SQLite. Pure; tested.
+pub const SESSION_SAVE_DEBOUNCE_MS: i64 = 500;
+
+/// Should a pending session save flush now (F13 debounce)?
+pub fn session_save_due(pending_since_ms: i64, now_ms: i64) -> bool {
+    pending_since_ms > 0 && now_ms.saturating_sub(pending_since_ms) >= SESSION_SAVE_DEBOUNCE_MS
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Space {
     /// Stable identity (F1): persisted in the session blob, survives
@@ -1365,6 +1395,14 @@ fn split_from_json(value: &serde_json::Value, depth: usize) -> Option<SplitTree>
 /// partially restore. Restored web tabs keep their URLs but get no
 /// browser until activated (engine reconcile creates it lazily).
 pub fn restore_session(blob: &str) -> Option<Session> {
+    restore_session_policy(blob, RestorePolicy::ActiveOnly)
+}
+
+/// F13 policy restore: every tab returns discarded (URL+title kept);
+/// tabs that `restore_loads_live` (active tab of active Space, or all
+/// under `All`) come back non-discarded so the shell creates their
+/// browsers at startup. Scroll/form state is never restored.
+pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Session> {
     if blob.len() > 1_000_000 {
         return None;
     }
@@ -1445,7 +1483,9 @@ pub fn restore_session(blob: &str) -> Option<Session> {
                 private: false,
                 pinned,
                 audible: false,
-                discarded: false,
+                // F13: discarded on restore; flipped live below for
+                // tabs the policy loads at startup.
+                discarded: true,
                 last_active_ms: 0,
                 engine_name: "CEF",
             });
@@ -1513,6 +1553,15 @@ pub fn restore_session(blob: &str) -> Option<Session> {
         .and_then(|value| value.as_u64())
         .and_then(|old| id_map.get(&old).copied())
         .filter(|focus| split.as_ref().is_some_and(|tree| tree.contains(*focus)));
+    // F13: flip live the tabs the policy loads at startup.
+    for (space_index, space) in spaces.iter_mut().enumerate() {
+        for (tab_index, tab) in space.tabs.iter_mut().enumerate() {
+            let is_active = space_index == active_space && tab_index == space.active_tab;
+            if restore_loads_live(policy, is_active) {
+                tab.discarded = false;
+            }
+        }
+    }
     Some(Session {
         spaces,
         active_space,
@@ -2275,6 +2324,43 @@ mod tests {
         session.switch_tab_in_space(0, 2);
         assert_eq!(session.active_space().name, "Studio");
         assert_eq!(session.active_url(), SETTINGS_URL);
+    }
+
+    #[test]
+    fn restore_policy_discards_all_but_active_and_debounce_waits() {
+        // F13 pure helpers.
+        assert!(restore_loads_live(RestorePolicy::ActiveOnly, true));
+        assert!(!restore_loads_live(RestorePolicy::ActiveOnly, false));
+        assert!(restore_loads_live(RestorePolicy::All, true));
+        assert!(restore_loads_live(RestorePolicy::All, false));
+        assert!(!session_save_due(0, 10_000));
+        assert!(!session_save_due(1_000, 1_499));
+        assert!(session_save_due(1_000, 1_500));
+        assert!(session_save_due(1_000, 9_999));
+
+        // Restore: only the active tab of the active Space is live;
+        // every other tab is discarded with URL+title kept.
+        let mut session = Session::starter();
+        session.new_tab_with_url("https://example.com/a".to_owned(), false);
+        let blob = serialize_session(&session);
+        let restored = restore_session_policy(&blob, RestorePolicy::ActiveOnly).expect("restores");
+        let space = &restored.spaces[restored.active_space];
+        let live: Vec<_> = space.tabs.iter().filter(|t| !t.discarded).collect();
+        assert_eq!(live.len(), 1, "exactly the active tab loads live");
+        assert_eq!(live[0].id, space.tabs[space.active_tab].id);
+        assert!(space
+            .tabs
+            .iter()
+            .all(|t| !t.url.is_empty() && !t.title.is_empty()));
+
+        let restored_all = restore_session_policy(&blob, RestorePolicy::All).expect("restores");
+        assert!(
+            restored_all
+                .spaces
+                .iter()
+                .all(|s| s.tabs.iter().all(|t| !t.discarded)),
+            "restore-all loads every tab live"
+        );
     }
 
     #[test]
