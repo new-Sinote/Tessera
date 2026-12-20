@@ -191,6 +191,18 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: Pos2, size: f32, color: Color32, 
     paint_lucide(ui, lucide(icon), center, size, color, stroke_px);
 }
 
+/// F5: visible keyboard-focus ring (2px text_primary stroke just
+/// outside `rect`). Instant — never animated, so reduce-motion safe.
+/// Callers invoke only when `response.has_focus()`.
+pub fn focus_ring(ui: &Ui, palette: &Palette, rect: Rect, radius: u8) {
+    ui.painter().rect_stroke(
+        rect.expand(1.5),
+        CornerRadius::same(radius),
+        Stroke::new(2.0, palette.text_primary),
+        StrokeKind::Outside,
+    );
+}
+
 /// Ghost icon button used across the title bar, toolbar and sidebar.
 /// Interface icons share one size (18 px) and one stroke (1.6 px).
 pub fn icon_button(
@@ -202,9 +214,9 @@ pub fn icon_button(
     enabled: bool,
     active: bool,
 ) -> Response {
-    let id = ui
-        .scope_id()
-        .with(("icon_button", tooltip, rect.min.x as i32, rect.min.y as i32));
+    // F5: id must not embed rect coords — layout changes (density,
+    // zoom) would silently move focus/hover state to a new widget.
+    let id = ui.scope_id().with(("icon_button", tooltip));
     let sense = if enabled {
         Sense::click()
     } else {
@@ -235,7 +247,10 @@ pub fn icon_button(
         palette.text_secondary
     };
     paint_icon(ui, icon, rect.center(), 18.0, color, 1.6);
-
+    if enabled && response.has_focus() {
+        focus_ring(ui, palette, inner, 7);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
     let response = response.on_hover_text(tooltip);
     if enabled {
         response.on_hover_cursor(CursorIcon::PointingHand)
@@ -330,13 +345,29 @@ pub fn button(
         font,
         text_color,
     );
+    if response.has_focus() {
+        focus_ring(ui, palette, rect, 8);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
 
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Animated On/Off switch. Returns the clickable response.
-pub fn toggle(ui: &mut Ui, palette: &Palette, value: &mut bool, enabled: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::click());
+/// Animated On/Off switch. `label` names the control for AT.
+/// Returns the clickable response.
+pub fn toggle(
+    ui: &mut Ui,
+    palette: &Palette,
+    value: &mut bool,
+    enabled: bool,
+    label: &str,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(38.0, 22.0), sense);
     let id = response.id;
     if enabled && response.clicked() {
         *value = !*value;
@@ -364,6 +395,11 @@ pub fn toggle(ui: &mut Ui, palette: &Palette, value: &mut bool, enabled: bool) -
         7.5,
         alpha(knob_color, (255.0 * dim) as u8),
     );
+    if enabled && response.has_focus() {
+        focus_ring(ui, palette, rect, 11);
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *value, label));
 
     if enabled {
         response.on_hover_cursor(CursorIcon::PointingHand)
@@ -465,6 +501,12 @@ pub fn segmented<T: PartialEq + Copy>(
             galley,
             text_color,
         );
+        if enabled && response.has_focus() {
+            focus_ring(ui, palette, seg_rect, 6);
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, is_selected, label)
+        });
         if enabled && response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }

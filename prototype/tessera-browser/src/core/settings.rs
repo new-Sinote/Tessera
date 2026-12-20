@@ -24,7 +24,7 @@ pub enum MemorySaverMode {
     Aggressive,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
     pub density: Density,
@@ -32,6 +32,29 @@ pub struct AppearanceSettings {
     /// F20: shell language code (BCP-47-ish, e.g. "en", "de").
     /// Unknown codes fall back to English strings.
     pub language: String,
+    /// F5: shell UI zoom factor (page zoom is separate, per-tab).
+    /// Snapped to `UI_ZOOM_STEPS` in `sanitize`.
+    pub ui_zoom: f32,
+}
+
+/// F5: allowed shell zoom steps.
+pub const UI_ZOOM_STEPS: [f32; 7] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0];
+
+/// Snap/clamp a zoom factor to the nearest allowed step.
+pub fn snap_ui_zoom(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 1.0;
+    }
+    UI_ZOOM_STEPS
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            (a - value)
+                .abs()
+                .partial_cmp(&(b - value).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(1.0)
 }
 
 impl Default for AppearanceSettings {
@@ -40,6 +63,7 @@ impl Default for AppearanceSettings {
             density: Density::Comfortable,
             reduce_motion: false,
             language: "en".to_owned(),
+            ui_zoom: 1.0,
         }
     }
 }
@@ -118,7 +142,7 @@ impl Default for PrivacySettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub schema_version: u32,
@@ -196,6 +220,7 @@ pub const FEATURES: &[(&str, &str, FeatureClass)] = &[
     ),
     ("reduce_motion", "Reduce motion", FeatureClass::Optional),
     ("density", "Interface density", FeatureClass::Optional),
+    ("ui_zoom", "Interface zoom", FeatureClass::Optional),
     (
         "history_retention",
         "History retention",
@@ -263,6 +288,7 @@ impl Preset {
                     density: Density::Compact,
                     reduce_motion: false,
                     language: "en".to_owned(),
+                    ui_zoom: 1.0,
                 },
                 performance: PerformanceSettings {
                     memory_saver: MemorySaverMode::Relaxed,
@@ -277,6 +303,7 @@ impl Preset {
                     density: Density::Comfortable,
                     reduce_motion: false,
                     language: "en".to_owned(),
+                    ui_zoom: 1.0,
                 },
                 performance: PerformanceSettings {
                     memory_saver: MemorySaverMode::Aggressive,
@@ -352,6 +379,7 @@ impl Settings {
     pub fn sanitize(&mut self) {
         self.schema_version = SCHEMA_VERSION;
         self.performance.protect_activity = true;
+        self.appearance.ui_zoom = snap_ui_zoom(self.appearance.ui_zoom);
     }
 
     /// Reset one section to its default (F4 per-section reset).
@@ -455,6 +483,12 @@ pub fn summarize_diff_pub(before: &Settings, after: &Settings) -> String {
             "appearance.density: {} → {}",
             name(&before.appearance.density),
             name(&after.appearance.density)
+        ));
+    }
+    if (before.appearance.ui_zoom - after.appearance.ui_zoom).abs() > f32::EPSILON {
+        parts.push(format!(
+            "appearance.ui_zoom: {} → {}",
+            before.appearance.ui_zoom, after.appearance.ui_zoom
         ));
     }
     if parts.is_empty() {
@@ -839,6 +873,29 @@ mod tests {
     }
 
     #[test]
+    fn ui_zoom_snaps_and_defaults() {
+        // F5: zoom snaps to steps, clamps garbage, defaults to 1.0,
+        // and legacy JSON without the field loads as 1.0.
+        let mut s = Settings::default();
+        assert_eq!(s.appearance.ui_zoom, 1.0);
+        s.appearance.ui_zoom = 1.3;
+        s.sanitize();
+        assert_eq!(s.appearance.ui_zoom, 1.25);
+        s.appearance.ui_zoom = 99.0;
+        s.sanitize();
+        assert_eq!(s.appearance.ui_zoom, 2.0);
+        s.appearance.ui_zoom = f32::NAN;
+        s.sanitize();
+        assert_eq!(s.appearance.ui_zoom, 1.0);
+        let legacy =
+            migrate_settings_json(r#"{"schema_version":2,"appearance":{"density":"compact"}}"#)
+                .expect("legacy loads");
+        assert_eq!(legacy.appearance.ui_zoom, 1.0);
+        assert_eq!(snap_ui_zoom(0.8), 0.8);
+        assert_eq!(snap_ui_zoom(0.0), 0.8);
+    }
+
+    #[test]
     fn feature_registry_classifies_every_toggle() {
         // F2: every shipped toggle resolves to a class; invariants are
         // never Optional; security-sensitive defaults stay opt-in.
@@ -851,6 +908,7 @@ mod tests {
             "never_sleep_pinned",
             "reduce_motion",
             "density",
+            "ui_zoom",
             "history_retention",
         ] {
             assert_eq!(

@@ -159,6 +159,12 @@ fn summarize_settings_diff(
             name(&after.appearance.density)
         ));
     }
+    if (before.appearance.ui_zoom - after.appearance.ui_zoom).abs() > f32::EPSILON {
+        parts.push(format!(
+            "appearance.ui_zoom: {} → {}",
+            before.appearance.ui_zoom, after.appearance.ui_zoom
+        ));
+    }
     let _ = MemorySaverMode::Relaxed; // keep import used in all cfgs
     if parts.is_empty() {
         "Settings changed".to_owned()
@@ -263,7 +269,7 @@ fn toggle_row(
 ) -> bool {
     let mut changed = false;
     setting_row(ui, p, title, caption, 38.0, |ui| {
-        if widgets::toggle(ui, p, value, enabled).clicked() {
+        if widgets::toggle(ui, p, value, enabled, title).clicked() {
             changed = true;
         }
     });
@@ -1161,6 +1167,31 @@ impl TesseraApp {
                         &strings.t("appearance.reduce_motion.help"),
                         &mut self.settings.appearance.reduce_motion,
                         true,
+                    );
+                    row_separator(ui, p);
+                    setting_row(
+                        ui,
+                        p,
+                        "Interface zoom",
+                        "Scales the whole shell (menus, tabs, settings). Page zoom stays per-tab with Ctrl + / −.",
+                        196.0,
+                        |ui| {
+                            widgets::segmented(
+                                ui,
+                                p,
+                                &[
+                                    (0.8_f32, "80%"),
+                                    (0.9_f32, "90%"),
+                                    (1.0_f32, "100%"),
+                                    (1.1_f32, "110%"),
+                                    (1.25_f32, "125%"),
+                                    (1.5_f32, "150%"),
+                                    (2.0_f32, "200%"),
+                                ],
+                                &mut self.settings.appearance.ui_zoom,
+                                true,
+                            );
+                        },
                     );
                 });
                 ui.add_space(12.0);

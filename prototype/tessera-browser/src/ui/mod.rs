@@ -336,9 +336,16 @@ impl TesseraApp {
                 ),
             };
 
-        let palette = Palette::pure_black();
+        // F5: follow OS high-contrast at startup (rechecked only via
+        // settings writes + focus/theme events elsewhere).
+        let palette = if crate::platform::accessibility::high_contrast_on() {
+            Palette::high_contrast()
+        } else {
+            Palette::pure_black()
+        };
         let metrics = Metrics::from_density(settings.appearance.density);
         theme::apply_style(ctx, &palette, settings.appearance.reduce_motion);
+        ctx.set_zoom_factor(settings.appearance.ui_zoom.clamp(0.5, 3.0));
 
         // Open the profile DB beside settings.json and restore the saved
         // session when one exists. Any failure degrades to in-memory
@@ -943,9 +950,14 @@ impl TesseraApp {
         summary: &str,
         source: &'static str,
     ) {
-        self.palette = Palette::pure_black();
+        self.palette = if crate::platform::accessibility::high_contrast_on() {
+            Palette::high_contrast()
+        } else {
+            Palette::pure_black()
+        };
         self.metrics = Metrics::from_density(self.settings.appearance.density);
         theme::apply_style(ctx, &self.palette, self.settings.appearance.reduce_motion);
+        ctx.set_zoom_factor(self.settings.appearance.ui_zoom.clamp(0.5, 3.0));
 
         // F14: apply the history retention window whenever settings
         // are written through the single path (picker, presets, reset).
@@ -2424,6 +2436,7 @@ impl TesseraApp {
             print_page,
             close_find,
             new_private,
+            cycle_pane,
         ) = ctx.input_mut(|input| {
             let prev = input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
             let next = input.consume_key(Modifiers::CTRL, Key::Tab);
@@ -2431,6 +2444,10 @@ impl TesseraApp {
                 || input.consume_key(Modifiers::CTRL, Key::Plus)
                 || input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Plus);
             let close_find = self.find_open && input.consume_key(Modifiers::NONE, Key::Escape);
+            // F5: F6 cycles chrome panes (browser convention):
+            // omnibox -> page content -> sidebar -> omnibox…
+            let cycle_pane = input.consume_key(Modifiers::NONE, Key::F6)
+                || input.consume_key(Modifiers::SHIFT, Key::F6);
             (
                 input.consume_key(Modifiers::CTRL, Key::T),
                 input.consume_key(Modifiers::CTRL, Key::W),
@@ -2451,6 +2468,7 @@ impl TesseraApp {
                 input.consume_key(Modifiers::CTRL, Key::P),
                 close_find,
                 input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::N),
+                cycle_pane,
             )
         });
 
@@ -2509,6 +2527,19 @@ impl TesseraApp {
         }
         if new_private {
             self.new_private_tab(ctx);
+        }
+        if cycle_pane {
+            // F6: cycle focus chrome -> page -> chrome. Reaching the
+            // page means surrendering egui focus so CEF takes keys;
+            // reaching chrome focuses the omnibox (existing path).
+            let chrome_focused = ctx.memory(|memory| memory.focused().is_some());
+            if chrome_focused {
+                ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::NULL));
+                self.focus_omnibox = false;
+                self.engine.restore_page_focus();
+            } else {
+                self.focus_omnibox = true;
+            }
         }
     }
 

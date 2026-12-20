@@ -98,6 +98,23 @@ impl Palette {
             selection: rgb(0x2A, 0x2A, 0x2A),
         }
     }
+
+    /// F5 high-contrast palette (OS high-contrast on): maximum-contrast
+    /// neutral ramp; disabled text raised to >=4.5:1 on the window bg.
+    pub const fn high_contrast() -> Self {
+        Self {
+            bg: rgb(0x00, 0x00, 0x00),
+            surface: rgb(0x00, 0x00, 0x00),
+            elevated: rgb(0x1A, 0x1A, 0x1A),
+            hover: rgb(0x2E, 0x2E, 0x2E),
+            border: rgb(0x66, 0x66, 0x66),
+            border_strong: rgb(0xFF, 0xFF, 0xFF),
+            text_primary: rgb(0xFF, 0xFF, 0xFF),
+            text_secondary: rgb(0xFF, 0xFF, 0xFF),
+            text_disabled: rgb(0xAA, 0xAA, 0xAA),
+            selection: rgb(0xFF, 0xFF, 0xFF),
+        }
+    }
 }
 
 /// Converts a token color to a translucent variant.
@@ -306,6 +323,34 @@ mod tests {
         assert!(contrast(p.text_secondary, p.surface) >= 4.5);
         // Disabled text is intentionally below body contrast but still visible.
         assert!(contrast(p.text_disabled, p.bg) > 2.0);
+    }
+
+    #[test]
+    fn high_contrast_palette_is_neutral_and_readable() {
+        // F5: OS high-contrast palette stays neutral-only and every
+        // text token clears WCAG AA on its backgrounds.
+        let p = Palette::high_contrast();
+        for token in [
+            p.bg,
+            p.surface,
+            p.elevated,
+            p.hover,
+            p.border,
+            p.border_strong,
+            p.text_primary,
+            p.text_secondary,
+            p.text_disabled,
+            p.selection,
+        ] {
+            assert!(
+                token.r() == token.g() && token.g() == token.b(),
+                "neutral ramp"
+            );
+        }
+        assert!(contrast(p.text_primary, p.bg) >= 7.0);
+        assert!(contrast(p.text_secondary, p.bg) >= 7.0);
+        assert!(contrast(p.text_disabled, p.bg) >= 4.5);
+        assert!(contrast(p.text_primary, p.elevated) >= 4.5);
     }
 
     #[test]

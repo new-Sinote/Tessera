@@ -1,6 +1,7 @@
 //! Platform services boundary. Windows-specific path resolution lives here so
 //! the rest of the shell stays portable.
 
+pub mod accessibility;
 pub mod dll_hardening;
 pub mod job_object;
 pub mod profile_acl;
