@@ -10,7 +10,7 @@ use crate::engine::{ContextMenuEvent, UiWaker};
 use crate::engine::cef_state::CefState;
 
 use super::permission::{any_modal_pending, claim_tab_modal, refresh_tab_suspension};
-use super::{SharedState, ENGINE_SHUTTING_DOWN};
+use super::SharedState;
 
 /// Temporary context-menu probe logging switch (`TESSERA_CONTEXT_PROBE=1`).
 static CONTEXT_PROBE: OnceLock<bool> = OnceLock::new();
@@ -99,7 +99,7 @@ pub(super) fn begin_context_menu(
     mut event: ContextMenuEvent,
     callback: &RunContextMenuCallback,
 ) -> bool {
-    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) || any_modal_pending(state, tab_id) {
+    if state.lifecycle.shutting_down.load(Ordering::Acquire) || any_modal_pending(state, tab_id) {
         return false;
     }
     event.request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);

@@ -182,14 +182,16 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
-/// Lifecycle counters (F16): the process-wide open-browser /
-/// do-close / shutting-down globals move here in a later slice; this
-/// slice only makes the counters constructible inside `CefState`.
-#[allow(dead_code)]
+/// Lifecycle counters (F16): native-browser lifetime and shutdown
+/// signalling shared between the engine and CEF handlers/tasks.
 #[derive(Debug, Default)]
 pub(crate) struct LifecycleCounters {
     pub(crate) open_browsers: AtomicUsize,
+    /// Total `do_close` calls received; shutdown waits for one per closing tab
+    /// before destroying the parent window (see `CefEngine::shutdown`).
     pub(crate) do_close_count: AtomicUsize,
+    /// Set once app shutdown begins. Mid-run tab closes destroy their CEF child
+    /// HWND in `do_close`; during shutdown the parent-destruction path owns it.
     pub(crate) shutting_down: AtomicBool,
 }
 
@@ -205,7 +207,6 @@ pub(crate) struct CefState {
     pub(crate) contexts: ContextRegistry,
     pub(crate) certs: CertRegistry,
     pub(crate) adblock: AdblockRegistry,
-    #[allow(dead_code)] // read from F16 slice 4 (lifecycle globals)
     pub(crate) lifecycle: LifecycleCounters,
     pub(crate) next_request_id: AtomicU64,
 }

@@ -18,7 +18,7 @@ use super::network::{https_first_enabled, https_upgrade};
 use super::permission::{refresh_tab_suspension, PermissionCallback};
 use super::{
     lock_state, userfree_to_string, vault_http_auth, CefResourceRequestHandler, LoadFailure,
-    SharedState, ENGINE_SHUTTING_DOWN,
+    SharedState,
 };
 
 /// What `on_open_urlfrom_tab` should do for one call.
@@ -464,7 +464,7 @@ wrap_request_handler! {
                 disposition,
                 user_gesture != 0,
                 url.is_empty(),
-                ENGINE_SHUTTING_DOWN.load(Ordering::Acquire),
+                self.state.lifecycle.shutting_down.load(Ordering::Acquire),
             ) {
                 // Not a new-tab intent: proceed in the source browser.
                 OpenUrlAction::ProceedSource => 0,

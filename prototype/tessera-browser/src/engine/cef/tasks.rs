@@ -15,10 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 use crate::engine::cef_state::CefState;
 
 use super::permission::{refresh_tab_suspension, PermissionCallback};
-use super::{
-    apply_tab_window, create_browser, lock_state, SharedState, UiWaker, BROWSERS,
-    ENGINE_SHUTTING_DOWN,
-};
+use super::{apply_tab_window, create_browser, lock_state, SharedState, UiWaker, BROWSERS};
 
 wrap_task! {
     pub(super) struct CreateTabTask {
@@ -94,6 +91,7 @@ wrap_task! {
 wrap_task! {
     pub(super) struct CloseTabTask {
         tab_id: u64,
+        state: Arc<CefState>,
     }
 
     impl Task {
@@ -103,7 +101,7 @@ wrap_task! {
                 return;
             };
             if let Some(host) = browser.host() {
-                if !ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+                if !self.state.lifecycle.shutting_down.load(Ordering::Acquire) {
                     let hwnd = host.window_handle().0 as isize;
                     if hwnd != 0 {
                         // Hide first: `do_close` returning 1 makes the app

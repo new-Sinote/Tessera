@@ -27,7 +27,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -120,13 +120,6 @@ fn cef_cache_dir() -> std::path::PathBuf {
 
 static INIT: OnceLock<Result<(), String>> = OnceLock::new();
 static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
-static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
-/// Total `do_close` calls received; shutdown waits for one per closing tab
-/// before destroying the parent window (see `CefEngine::shutdown`).
-static DO_CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Set once app shutdown begins. Mid-run tab closes destroy their CEF child
-/// HWND in `do_close`; during shutdown the parent-destruction path owns it.
-static ENGINE_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     // CEF wrapper objects are not safe to move between threads; the map is
@@ -556,17 +549,20 @@ impl CefEngine {
             return;
         }
         self.shutting_down = true;
-        ENGINE_SHUTTING_DOWN.store(true, Ordering::Release);
+        self.state
+            .lifecycle
+            .shutting_down
+            .store(true, Ordering::Release);
         self.active_tab = None;
         let tabs = std::mem::take(&mut self.tabs);
-        let do_close_base = DO_CLOSE_COUNT.load(Ordering::Acquire);
+        let do_close_base = self.state.lifecycle.do_close_count.load(Ordering::Acquire);
         let expected_do_close = do_close_base + tabs.len();
         for (id, tab) in tabs {
             {
                 let mut state = lock_state(&tab.shared);
                 state.closed = true;
             }
-            let mut task = CloseTabTask::new(id);
+            let mut task = CloseTabTask::new(id, Arc::clone(&self.state));
             let _ = post_task(ThreadId::UI, Some(&mut task));
         }
         // Destroying the top-level parent window (owned by this winit/main
@@ -577,8 +573,8 @@ impl CefEngine {
         // destroying the parent earlier races CEF's own close processing
         // and can strand a browser without on_before_close.
         let do_close_deadline = Instant::now() + Duration::from_millis(2_000);
-        while DO_CLOSE_COUNT.load(Ordering::Acquire) < expected_do_close
-            && OPEN_BROWSERS.load(Ordering::Acquire) > 0
+        while self.state.lifecycle.do_close_count.load(Ordering::Acquire) < expected_do_close
+            && self.state.lifecycle.open_browsers.load(Ordering::Acquire) > 0
             && Instant::now() < do_close_deadline
         {
             std::thread::sleep(Duration::from_millis(10));
@@ -592,10 +588,12 @@ impl CefEngine {
             }
         }
         let deadline = Instant::now() + Duration::from_millis(5_000);
-        while OPEN_BROWSERS.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        while self.state.lifecycle.open_browsers.load(Ordering::Acquire) > 0
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let open = OPEN_BROWSERS.load(Ordering::Acquire);
+        let open = self.state.lifecycle.open_browsers.load(Ordering::Acquire);
         if open > 0 {
             // cef::shutdown with live browsers blocks forever waiting for
             // teardown that needs this thread; exit instead of wedging.
@@ -1135,7 +1133,7 @@ impl CefEngine {
             }
             state.discarded = true;
         }
-        let mut task = CloseTabTask::new(tab_id);
+        let mut task = CloseTabTask::new(tab_id, Arc::clone(&self.state));
         let _ = post_task(ThreadId::UI, Some(&mut task));
     }
 
@@ -1531,7 +1529,7 @@ impl CefEngine {
                 state.closed = true;
                 state.visible = false;
             }
-            let mut task = CloseTabTask::new(id);
+            let mut task = CloseTabTask::new(id, Arc::clone(&self.state));
             let _ = post_task(ThreadId::UI, Some(&mut task));
         }
     }

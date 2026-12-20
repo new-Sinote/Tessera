@@ -13,10 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use super::downloads::remove_zero_byte_reserved;
 use super::permission::PermissionCallback;
 use super::popup::popup_probe_enabled;
-use super::{
-    apply_tab_window, lock_state, same_url, CefClient, SharedState, UiWaker, BROWSERS,
-    DO_CLOSE_COUNT, ENGINE_SHUTTING_DOWN, OPEN_BROWSERS,
-};
+use super::{apply_tab_window, lock_state, same_url, CefClient, SharedState, UiWaker, BROWSERS};
 
 wrap_life_span_handler! {
     pub(super) struct CefLifeSpanHandler {
@@ -73,7 +70,7 @@ wrap_life_span_handler! {
             // the denylist version leaked OTR/error requests into normal
             // profile tabs. Popups racing app shutdown are cancelled too:
             // the shell event loop and parent HWND are going away.
-            if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire)
+            if self.state.lifecycle.shutting_down.load(Ordering::Acquire)
                 || user_gesture == 0
                 || !(3..=6).contains(&disposition)
             {
@@ -202,7 +199,7 @@ wrap_life_span_handler! {
                         .is_none()
                 });
                 if inserted {
-                    OPEN_BROWSERS.fetch_add(1, Ordering::AcqRel);
+                    self.state.lifecycle.open_browsers.fetch_add(1, Ordering::AcqRel);
                 }
                 {
                     let mut state = lock_state(&self.shared);
@@ -231,7 +228,7 @@ wrap_life_span_handler! {
                     .is_none()
             });
             if inserted {
-                OPEN_BROWSERS.fetch_add(1, Ordering::AcqRel);
+                self.state.lifecycle.open_browsers.fetch_add(1, Ordering::AcqRel);
             }
             if popup_probe_enabled() {
                 eprintln!(
@@ -289,8 +286,8 @@ wrap_life_span_handler! {
             // shell forever. The winit main thread keeps pumping messages
             // mid-run, so cross-thread destroy notifications to the parent
             // are serviced (unlike in shutdown, where it is blocked).
-            DO_CLOSE_COUNT.fetch_add(1, Ordering::AcqRel);
-            if !ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+            self.state.lifecycle.do_close_count.fetch_add(1, Ordering::AcqRel);
+            if !self.state.lifecycle.shutting_down.load(Ordering::Acquire) {
                 if let Some(browser) = browser {
                     if let Some(host) = browser.host() {
                         let hwnd = host.window_handle().0 as isize;
@@ -355,7 +352,7 @@ wrap_life_span_handler! {
             self.state.downloads.retain_tab(self.tab_id);
             let removed = BROWSERS.with(|browsers| browsers.borrow_mut().remove(&self.tab_id));
             if removed.is_some() {
-                OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel);
+                self.state.lifecycle.open_browsers.fetch_sub(1, Ordering::AcqRel);
             }
             {
                 let mut state = lock_state(&self.shared);

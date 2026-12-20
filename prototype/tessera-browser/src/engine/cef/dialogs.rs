@@ -11,7 +11,7 @@ use cef::{
 use crate::engine::{JsDialogEvent, JsDialogKind, UiWaker};
 
 use super::permission::{any_modal_pending, claim_tab_modal, refresh_tab_suspension};
-use super::{SharedState, ENGINE_SHUTTING_DOWN};
+use super::SharedState;
 use crate::engine::cef_state::{CefState, ModalKind};
 
 /// Pending custom JS dialog callbacks: request_id -> (tab_id, callback).
@@ -68,7 +68,7 @@ pub(super) fn begin_js_dialog(
     let Some(callback) = callback else {
         return false;
     };
-    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+    if state.lifecycle.shutting_down.load(Ordering::Acquire) {
         return false;
     }
     // Cross-registry exclusivity (F10, see begin_permission_prompt).
@@ -149,7 +149,7 @@ wrap_jsdialog_handler! {
                 2 => JsDialogKind::Prompt,
                 _ => JsDialogKind::Alert,
             };
-            if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire)
+            if self.state.lifecycle.shutting_down.load(Ordering::Acquire)
                 || !begin_js_dialog(
                     &self.state,
                     self.tab_id,
@@ -188,7 +188,7 @@ wrap_jsdialog_handler! {
                     self.tab_id, message,
                 );
             }
-            if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+            if self.state.lifecycle.shutting_down.load(Ordering::Acquire) {
                 // Stay, via our own continuation — never the native
                 // default window (it can stall shutdown teardown).
                 if let Some(callback) = callback {

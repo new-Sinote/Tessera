@@ -12,7 +12,7 @@ use cef::{
 use crate::engine::{PermissionPromptEvent, UiWaker};
 
 use super::super::cef_state::{CefState, ModalKind};
-use super::{lock_state, SharedState, ENGINE_SHUTTING_DOWN};
+use super::{lock_state, SharedState};
 
 /// Temporary permission-probe logging switch (`TESSERA_PERMISSION_PROBE=1`).
 static PERMISSION_PROBE: OnceLock<bool> = OnceLock::new();
@@ -144,7 +144,7 @@ pub(super) fn begin_permission_prompt(
     cef_prompt_id: Option<u64>,
     callback: PermissionCallback,
 ) -> bool {
-    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
+    if state.lifecycle.shutting_down.load(Ordering::Acquire) {
         return false;
     }
     // Cross-registry exclusivity (F10): a JS dialog and a permission
