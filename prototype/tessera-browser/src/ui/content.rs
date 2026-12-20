@@ -822,9 +822,212 @@ impl TesseraApp {
         }
     }
 
+    /// F4: preset picker + settings search + export/import preview.
+    /// Rendered at the top of the Appearance section; applies only
+    /// through the single logged write path.
+    fn settings_preset_search(&mut self, ui: &mut Ui, p: &Palette) {
+        use crate::core::settings::Preset;
+        group(ui, p, |ui| {
+            paragraph(
+                ui,
+                "Preset",
+                theme::medium(13.0),
+                p.text_primary,
+                ui.available_width(),
+            );
+            ui.add_space(4.0);
+            paragraph(
+                ui,
+                "Simple, Standard or Everything are named states over the same settings. Security-sensitive features stay off in every preset.",
+                theme::font(12.0),
+                p.text_secondary,
+                ui.available_width(),
+            );
+            ui.add_space(8.0);
+            let mut selected =
+                crate::core::settings::preset_matching(&self.settings).unwrap_or(Preset::Standard);
+            let before_custom = selected;
+            let options: Vec<(Preset, &'static str)> = Preset::all()
+                .iter()
+                .map(|preset| (*preset, preset.name()))
+                .collect();
+            if widgets::segmented(ui, p, &options, &mut selected, true) {
+                let _ = before_custom;
+                let ctx = ui.ctx().clone();
+                self.apply_preset(&ctx, selected);
+            }
+        });
+        ui.add_space(12.0);
+        group(ui, p, |ui| {
+            paragraph(
+                ui,
+                "Search settings",
+                theme::medium(13.0),
+                p.text_primary,
+                ui.available_width(),
+            );
+            ui.add_space(6.0);
+            let mut query = self.settings_search.clone();
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut query)
+                    .id(egui::Id::unique("tessera_settings_search"))
+                    .desired_width(ui.available_width().min(420.0))
+                    .hint_text("Search by name, e.g. cookies"),
+            );
+            if response.changed() {
+                self.settings_search = query.clone();
+            }
+            if !query.trim().is_empty() {
+                ui.add_space(8.0);
+                for (id, name, class) in crate::core::settings::search_features(&query) {
+                    paragraph(
+                        ui,
+                        &format!("{name}  ·  {}  ·  {class:?}", id),
+                        theme::font(11.5),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(2.0);
+                }
+            }
+        });
+        ui.add_space(12.0);
+        group(ui, p, |ui| {
+            paragraph(
+                ui,
+                "Export / import",
+                theme::medium(13.0),
+                p.text_primary,
+                ui.available_width(),
+            );
+            ui.add_space(4.0);
+            paragraph(
+                ui,
+                "Export writes a JSON copy of your settings (no secrets are stored in settings). Import previews the changes before applying anything.",
+                theme::font(12.0),
+                p.text_secondary,
+                ui.available_width(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if button(ui, p, "Export settings", None, ButtonKind::Secondary).clicked() {
+                    match self.settings.export_json() {
+                        Ok(json) => {
+                            ui.ctx().copy_text(json);
+                            self.show_toast(
+                                ui.ctx(),
+                                "Settings JSON copied to clipboard",
+                                ToastKind::Info,
+                            );
+                        }
+                        Err(err) => self.show_toast(
+                            ui.ctx(),
+                            format!("Export failed: {err}"),
+                            ToastKind::Error,
+                        ),
+                    }
+                }
+                ui.add_space(12.0);
+                if button(ui, p, "Import settings JSON", None, ButtonKind::Secondary).clicked() {
+                    // Paste target below (Ctrl+V into the multiline
+                    // field): keeps the flow explicit and previewable.
+                    self.import_clipboard_pending = true;
+                }
+                if self.import_clipboard_pending {
+                    ui.add_space(6.0);
+                    paragraph(
+                        ui,
+                        "Paste settings JSON here, then Preview:",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    let mut draft = self.import_draft.clone();
+                    if ui
+                        .add(egui::TextEdit::multiline(&mut draft).desired_rows(4))
+                        .changed()
+                    {
+                        self.import_draft = draft.clone();
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, p, "Preview import", None, ButtonKind::Primary).clicked() {
+                            match crate::core::settings::Settings::import_preview(
+                                &self.import_draft,
+                                &self.settings,
+                            ) {
+                                Ok((imported, summary)) => {
+                                    self.import_pending = Some(imported);
+                                    self.import_summary = summary;
+                                }
+                                Err(err) => self.show_toast(
+                                    ui.ctx(),
+                                    format!("Import preview failed: {err}"),
+                                    ToastKind::Error,
+                                ),
+                            }
+                        }
+                        if button(ui, p, "Cancel", None, ButtonKind::Secondary).clicked() {
+                            self.import_clipboard_pending = false;
+                            self.import_pending = None;
+                            self.import_summary.clear();
+                        }
+                    });
+                    if let Some(imported) = &self.import_pending {
+                        ui.add_space(6.0);
+                        paragraph(
+                            ui,
+                            &format!("Preview: {}", self.import_summary),
+                            theme::font(12.0),
+                            p.text_secondary,
+                            ui.available_width(),
+                        );
+                        ui.add_space(6.0);
+                        let imported = imported.clone();
+                        if button(ui, p, "Apply import", None, ButtonKind::Primary).clicked() {
+                            let summary = self.import_summary.clone();
+                            self.settings = imported;
+                            self.import_clipboard_pending = false;
+                            self.import_pending = None;
+                            let ctx = ui.ctx().clone();
+                            self.settings_changed_logged(
+                                &ctx,
+                                &format!("Import: {summary}"),
+                                "import",
+                            );
+                            self.import_summary.clear();
+                        }
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for section in ["appearance", "performance", "privacy"] {
+                    if button(
+                        ui,
+                        p,
+                        &format!("Reset {section}"),
+                        None,
+                        ButtonKind::Secondary,
+                    )
+                    .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.reset_section(&ctx, section);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+        });
+    }
+
     fn settings_section_body(&mut self, ui: &mut Ui, p: &Palette) {
         match self.settings_section {
             SettingsSection::Appearance => {
+                // F4: presets + search live at the top of every section
+                // (rendered once per frame via the Appearance arm).
+                self.settings_preset_search(ui, p);
+                ui.add_space(16.0);
                 section_header(
                     ui,
                     p,

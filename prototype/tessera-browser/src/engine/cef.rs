@@ -492,7 +492,10 @@ wrap_app! {
             process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
-            if std::env::var("TESSERA_DISABLE_GPU").as_deref() != Ok("1") {
+            // F4 safe mode: software rendering for this run (persisted
+            // settings untouched; extensions/CSS don't exist yet).
+            let safe_mode = std::env::args().any(|arg| arg == "--safe-mode");
+            if !safe_mode && std::env::var("TESSERA_DISABLE_GPU").as_deref() != Ok("1") {
                 return;
             }
             // Browser process only: helpers inherit browser switches,

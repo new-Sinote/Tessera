@@ -272,6 +272,12 @@ pub struct TesseraApp {
     pub(super) toast: Option<Toast>,
     /// F1 inline Space rename: (space index, draft text) while editing.
     pub(super) renaming_space: Option<(usize, String)>,
+    /// F4 settings search query + import draft state.
+    pub(super) settings_search: String,
+    pub(super) import_clipboard_pending: bool,
+    pub(super) import_draft: String,
+    pub(super) import_pending: Option<Settings>,
+    pub(super) import_summary: String,
     pub(super) save_state: SaveState,
     pub(super) save_error: Option<String>,
     pub(super) maximized: bool,
@@ -448,6 +454,11 @@ impl TesseraApp {
             permission_decisions: HashMap::new(),
             toast: None,
             renaming_space: None,
+            settings_search: String::new(),
+            import_clipboard_pending: false,
+            import_draft: String::new(),
+            import_pending: None,
+            import_summary: String::new(),
             save_state: SaveState::Idle,
             save_error: None,
             maximized: false,
@@ -834,6 +845,27 @@ impl TesseraApp {
         self.settings = Settings::default();
         self.settings_changed_logged(ctx, "Reset to defaults", "user");
         self.show_toast(ctx, "Settings restored to defaults", ToastKind::Info);
+    }
+
+    /// F4: apply a named preset over the F2 registry (logged as a
+    /// preset change through the single write path).
+    pub(super) fn apply_preset(&mut self, ctx: &Context, preset: crate::core::settings::Preset) {
+        self.settings = preset.settings();
+        let summary = format!("Preset applied: {}", preset.name());
+        self.settings_changed_logged(ctx, &summary, "preset");
+        self.show_toast(
+            ctx,
+            format!("{} preset applied", preset.name()),
+            ToastKind::Info,
+        );
+    }
+
+    /// F4: reset one settings section (logged).
+    pub(super) fn reset_section(&mut self, ctx: &Context, section: &str) {
+        self.settings.reset_section(section);
+        let summary = format!("Reset section: {section}");
+        self.settings_changed_logged(ctx, &summary, "user");
+        self.show_toast(ctx, format!("{section} reset to defaults"), ToastKind::Info);
     }
 
     /// R4a lifecycle pass (main thread, frame-adjacent): touch the

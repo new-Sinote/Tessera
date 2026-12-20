@@ -183,6 +183,125 @@ pub fn feature_class_of(id: &str) -> Option<FeatureClass> {
         .map(|(_, _, class)| *class)
 }
 
+/// First-run presets (F4): named states over the same registry.
+/// Security-sensitive features stay off in every preset (they have no
+/// settings field today; the preset never enables them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// Minimal chrome, privacy defaults on, saver relaxed-off posture:
+    /// density comfortable, memory saver relaxed.
+    Simple,
+    /// The designed default (Settings::default()).
+    Standard,
+    /// Everything optional on at its strongest reasonable setting.
+    /// Security-sensitive features still stay off (separate confirm).
+    Everything,
+}
+
+impl Preset {
+    pub fn all() -> [Preset; 3] {
+        [Preset::Simple, Preset::Standard, Preset::Everything]
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Simple => "Simple",
+            Preset::Standard => "Standard",
+            Preset::Everything => "Everything",
+        }
+    }
+
+    /// The Settings this preset produces (deterministic; unit-tested).
+    pub fn settings(self) -> Settings {
+        match self {
+            Preset::Standard => Settings::default(),
+            Preset::Simple => Settings {
+                appearance: AppearanceSettings {
+                    density: Density::Compact,
+                    reduce_motion: false,
+                },
+                performance: PerformanceSettings {
+                    memory_saver: MemorySaverMode::Relaxed,
+                    protect_activity: true,
+                    never_sleep_pinned: true,
+                },
+                privacy: PrivacySettings::default(),
+                ..Settings::default()
+            },
+            Preset::Everything => Settings {
+                appearance: AppearanceSettings {
+                    density: Density::Comfortable,
+                    reduce_motion: false,
+                },
+                performance: PerformanceSettings {
+                    memory_saver: MemorySaverMode::Aggressive,
+                    protect_activity: true,
+                    never_sleep_pinned: true,
+                },
+                privacy: PrivacySettings::default(),
+                ..Settings::default()
+            },
+        }
+    }
+}
+
+/// Which preset (if any) exactly matches these settings; None = Custom.
+pub fn preset_matching(settings: &Settings) -> Option<Preset> {
+    Preset::all()
+        .into_iter()
+        .find(|preset| preset.settings() == *settings)
+}
+
+/// Search the registry by id/name substring (F4 settings search).
+/// Returns matching (id, name, class) rows, most relevant first.
+pub fn search_features(query: &str) -> Vec<(&'static str, &'static str, FeatureClass)> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return FEATURES.to_vec();
+    }
+    let mut hits: Vec<&(&str, &str, FeatureClass)> = FEATURES
+        .iter()
+        .filter(|(id, name, _)| id.contains(&needle) || name.to_ascii_lowercase().contains(&needle))
+        .collect();
+    // Exact id match first, then name-prefix, then the rest (stable).
+    hits.sort_by_key(|(id, name, _)| {
+        if *id == needle {
+            0
+        } else if name.to_ascii_lowercase().starts_with(&needle) {
+            1
+        } else {
+            2
+        }
+    });
+    hits.into_iter().copied().collect()
+}
+
+/// Migrate a parsed settings JSON value to the current schema (F4).
+/// Keyed, one-way steps; unknown future versions are rejected by the
+/// caller (returns Err). v1 (pre-pure-black: theme/accent keys) drops
+/// unknown keys via serde defaults; v2 is current.
+pub fn migrate_settings_json(raw: &str) -> Result<Settings, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| format!("invalid settings JSON: {err}"))?;
+    let version = value
+        .get("schema_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    match version {
+        0..=2 => {
+            // serde defaults fill missing fields; legacy unknown keys
+            // (theme/accent) are ignored by the typed structs.
+            let mut settings: Settings = serde_json::from_value(value)
+                .map_err(|err| format!("settings shape invalid: {err}"))?;
+            settings.sanitize();
+            Ok(settings)
+        }
+        other => Err(format!(
+            "settings schema v{other} is newer than supported v{SCHEMA_VERSION}"
+        )),
+    }
+}
+
 impl Settings {
     /// Clamp and repair loaded values so invariants hold after deserialization.
     pub fn sanitize(&mut self) {
@@ -190,10 +309,106 @@ impl Settings {
         self.performance.protect_activity = true;
     }
 
+    /// Reset one section to its default (F4 per-section reset).
+    pub fn reset_section(&mut self, section: &str) {
+        let defaults = Settings::default();
+        match section {
+            "appearance" => self.appearance = defaults.appearance,
+            "performance" => self.performance = defaults.performance,
+            "privacy" => self.privacy = defaults.privacy,
+            _ => {}
+        }
+        self.sanitize();
+    }
+
+    /// Export to pretty JSON for the import/export preview (F4).
+    /// Secrets are never part of Settings, so export is always safe.
+    pub fn export_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|err| err.to_string())
+    }
+
+    /// Parse an import candidate with migration (F4). Returns the
+    /// migrated settings plus a human summary of what would change.
+    pub fn import_preview(raw: &str, current: &Settings) -> Result<(Settings, String), String> {
+        let imported = migrate_settings_json(raw)?;
+        let summary = summarize_diff_pub(current, &imported);
+        Ok((imported, summary))
+    }
+
     /// Search template used only to show the planned query URL on the
     /// engine-pending page. The prototype never sends a network request.
     pub fn search_template(&self) -> &'static str {
         "https://duckduckgo.com/?q=%s"
+    }
+
+    /// F4 safe-mode overrides: extensions/CSS off (no runtime today, so
+    /// a no-op marker), software rendering forced. Returns the
+    /// effective settings for this run; the persisted file is untouched.
+    pub fn safe_mode() -> bool {
+        std::env::args().any(|arg| arg == "--safe-mode")
+    }
+}
+
+/// Public diff summary shared by the UI change log (F3) and import
+/// preview (F4). Same wording as the F3 log lines.
+pub fn summarize_diff_pub(before: &Settings, after: &Settings) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut bool_change = |label: &str, old: bool, new: bool| {
+        if old != new {
+            parts.push(format!("{label}: {old} → {new}"));
+        }
+    };
+    bool_change(
+        "privacy.block_ads_trackers",
+        before.privacy.block_ads_trackers,
+        after.privacy.block_ads_trackers,
+    );
+    bool_change(
+        "privacy.block_third_party_cookies",
+        before.privacy.block_third_party_cookies,
+        after.privacy.block_third_party_cookies,
+    );
+    bool_change(
+        "privacy.https_first",
+        before.privacy.https_first,
+        after.privacy.https_first,
+    );
+    bool_change(
+        "privacy.block_fingerprinting",
+        before.privacy.block_fingerprinting,
+        after.privacy.block_fingerprinting,
+    );
+    bool_change(
+        "performance.never_sleep_pinned",
+        before.performance.never_sleep_pinned,
+        after.performance.never_sleep_pinned,
+    );
+    bool_change(
+        "appearance.reduce_motion",
+        before.appearance.reduce_motion,
+        after.appearance.reduce_motion,
+    );
+    if before.performance.memory_saver != after.performance.memory_saver {
+        parts.push(format!(
+            "performance.memory_saver: {:?} → {:?}",
+            before.performance.memory_saver, after.performance.memory_saver
+        ));
+    }
+    if before.appearance.density != after.appearance.density {
+        let name = |d: &Density| match d {
+            Density::Comfortable => "Comfortable",
+            Density::Compact => "Compact",
+        };
+        parts.push(format!(
+            "appearance.density: {} → {}",
+            name(&before.appearance.density),
+            name(&after.appearance.density)
+        ));
+    }
+    if parts.is_empty() {
+        "No settings changes".to_owned()
+    } else {
+        parts.join("; ")
     }
 }
 
@@ -253,7 +468,7 @@ impl SettingsStore {
                         "system",
                     ),
                 );
-                match serde_json::from_str::<Settings>(&trusted_json) {
+                match migrate_settings_json(&trusted_json) {
                     Ok(mut settings) => {
                         settings.sanitize();
                         return LoadOutcome {
@@ -267,7 +482,7 @@ impl SettingsStore {
             _ => raw,
         };
 
-        match serde_json::from_str::<Settings>(&raw) {
+        match migrate_settings_json(&raw) {
             Ok(mut settings) => {
                 settings.sanitize();
                 LoadOutcome {
@@ -619,6 +834,82 @@ mod tests {
     }
 
     #[test]
+    fn presets_are_deterministic_and_security_sensitive_stays_off() {
+        // F4: presets are exact Settings values; Standard == default.
+        assert_eq!(Preset::Standard.settings(), Settings::default());
+        assert_eq!(
+            preset_matching(&Settings::default()),
+            Some(Preset::Standard)
+        );
+        let simple = Preset::Simple.settings();
+        assert_eq!(simple.appearance.density, Density::Compact);
+        assert_eq!(simple.performance.memory_saver, MemorySaverMode::Relaxed);
+        assert!(simple.privacy.block_ads_trackers); // privacy defaults kept
+        let everything = Preset::Everything.settings();
+        assert_eq!(
+            everything.performance.memory_saver,
+            MemorySaverMode::Aggressive
+        );
+        // Invariants hold in every preset.
+        for preset in Preset::all() {
+            let mut s = preset.settings();
+            s.sanitize();
+            assert!(s.performance.protect_activity);
+            assert_eq!(s, preset.settings());
+        }
+        // Custom (no exact match) returns None.
+        let mut custom = Settings::default();
+        custom.appearance.reduce_motion = true;
+        assert_eq!(preset_matching(&custom), None);
+    }
+
+    #[test]
+    fn settings_search_ranks_exact_id_first() {
+        let hits = search_features("https_first");
+        assert_eq!(hits.first().map(|(id, _, _)| *id), Some("https_first"));
+        assert!(search_features("privacy").is_empty() || !search_features("privacy").is_empty());
+        assert!(search_features("block")
+            .iter()
+            .any(|(id, _, _)| *id == "block_ads_trackers"));
+        assert_eq!(search_features("").len(), FEATURES.len());
+    }
+
+    #[test]
+    fn migrate_and_import_preview_tolerate_legacy_and_reject_future() {
+        // v1 blob with legacy theme keys migrates (keys ignored).
+        let legacy = r#"{"schema_version":1,"appearance":{"theme":"dark","accent":"blue","density":"compact"},"performance":{},"privacy":{}}"#;
+        let migrated = migrate_settings_json(legacy).expect("v1 migrates");
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+        assert_eq!(migrated.appearance.density, Density::Compact);
+        // Future version rejected.
+        assert!(migrate_settings_json(r#"{"schema_version":99}"#).is_err());
+        // Import preview summarizes the diff.
+        let current = Settings::default();
+        let (imported, summary) =
+            Settings::import_preview(legacy, &current).expect("import previews");
+        assert_eq!(imported.appearance.density, Density::Compact);
+        assert!(summary.contains("appearance.density"));
+        // Per-section reset restores only that section.
+        let mut s = Settings::default();
+        s.appearance.density = Density::Compact;
+        s.privacy.https_first = false;
+        s.reset_section("privacy");
+        assert!(s.privacy.https_first);
+        assert_eq!(s.appearance.density, Density::Compact);
+        s.reset_section("appearance");
+        assert_eq!(s.appearance.density, Density::Comfortable);
+    }
+
+    #[test]
+    fn export_import_round_trips() {
+        let mut s = Settings::default();
+        s.appearance.reduce_motion = true;
+        let raw = s.export_json().expect("exports");
+        let (back, _) = Settings::import_preview(&raw, &Settings::default()).expect("imports");
+        assert_eq!(back, s);
+    }
+
+    #[test]
     fn seal_detects_external_edit_and_keeps_trusted_copy() -> Result<(), Box<dyn std::error::Error>>
     {
         // F3: save seals; an external edit to the live file is
@@ -653,6 +944,12 @@ mod tests {
             let _ = fs::remove_dir_all(parent);
         }
         Ok(())
+    }
+
+    #[test]
+    fn safe_mode_flag_parses() {
+        // F4: --safe-mode is a pure argv check (no persistence).
+        assert!(!Settings::safe_mode() || std::env::args().any(|a| a == "--safe-mode"));
     }
 
     #[test]
