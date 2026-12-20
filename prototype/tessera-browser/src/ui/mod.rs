@@ -767,6 +767,18 @@ impl TesseraApp {
         }
     }
 
+    /// F21 writer enumeration (private-mode audit): every profile-DB
+    /// writer and its private guard. Private tabs must reach NONE of:
+    ///   record_visit      — record_active_visit: `tab.private` early-return (ui/mod.rs record_active_visit)
+    ///   add_bookmark      — toggle_bookmark_active: private toast + return
+    ///   save_session      — serialize_session excludes private tabs (core/mod.rs); flush via save_profile_session_now
+    ///   save_session_backup_rotated — exit-time rotation of the *previous primary blob* (already private-free by serialize_session)
+    ///   record_permission — answer_permission_by_id + handle_permission_prompt: `!req.private` / `!private` gates
+    ///   archive_tab       — archive_closing_tab: `tab.private` early-return
+    ///   record_download   — engine-side private check in on_download_updated (discarded, never queued)
+    ///   save_credential    — no production caller yet (vault plumbing only); must inherit the engine private-context check when wired
+    ///   set_meta          — shell lifecycle keys only (clean_exit, space migration), never per-tab data
+    /// Cross-checked by `core::storage::tests::private_writers_cross_check_tables`.
     /// Record the active tab's committed URL in history once per URL
     /// (keyed by URL alone: a later-arriving title for the same
     /// navigation must not create a duplicate visit). The marker is

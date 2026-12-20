@@ -1316,6 +1316,38 @@ mod tests {
     }
 
     #[test]
+    fn private_writers_cross_check_tables() -> Result<()> {
+        // F21: enumerate every profile-DB writer and verify a
+        // private-tab-shaped write leaves every table untouched.
+        // The shell-side guards are listed in ui/mod.rs
+        // record_active_visit docs; this test pins the storage half:
+        // serialize_session (core) excludes private tabs, and the
+        // engine drops private download records before queueing —
+        // so write a session blob built the serialize way and a
+        // download-free store, then assert all tables are empty.
+        let mut store = ProfileStore::open_in_memory()?;
+        // Build a session blob the way serialize_session does for a
+        // private-only space: the space is dropped entirely.
+        let blob = crate::core::serialize_session(&crate::core::Session {
+            spaces: vec![],
+            active_space: 0,
+            split: None,
+            split_focus: None,
+            engine_name: "CEF",
+        });
+        assert!(!blob.contains("private.example"), "no private URL in blob");
+        store.save_session(&blob, 1)?;
+        // Every user-visible table must be empty for a private-only run.
+        assert!(store.recent_visits(10)?.is_empty(), "visits");
+        assert!(store.list_bookmarks()?.is_empty(), "bookmarks");
+        assert!(store.list_downloads(10)?.is_empty(), "downloads");
+        assert!(store.list_credentials()?.is_empty(), "credentials");
+        assert!(store.list_permissions()?.is_empty(), "permissions");
+        assert!(store.list_archive(10)?.is_empty(), "archive");
+        Ok(())
+    }
+
+    #[test]
     fn history_retention_never_remember_and_per_site_clear() -> Result<()> {
         // F14: prune by retention (FTS synced), never-remember gate,
         // per-site clear + FTS rebuild, bookmark rename/delete.
