@@ -300,4 +300,139 @@ records the active pane's bounds into its `SharedState` (previously
 only egui's `paint_active_content` wrote them, from the same map).
 Required for GPUI resize tracking; egui behavior unchanged (identical
 values). The egui suite stays green: 153 passed (151 + 2 new UiWaker
-seam tests); spike: 13 passed.
+seam tests); spike: 15 passed.
+
+## 9. Spike decision (2026-12-21): CONDITIONAL NO-GO for cutover
+
+**Verdict: NO-GO for replacing the egui shell at this time.** The core
+seam is proven live — a CEF child under a GPUI-owned parent loads real
+pages, tracks resize, and shuts down gracefully — so the GPUI direction
+is viable and the spike is not a concept failure. But §6 gate items 3
+(mouse/keyboard routing incl. Forward and page-click focus), 4 (CJK
+IME), and 5 (overlay above the CEF child) are not proven live, and the
+production sandbox bundle mode is unproven. Those are cutover blockers,
+not polish. The egui shell remains the production shell; the smallest
+steps that close each named gap are listed below and must pass before
+any GO and before any egui removal. Parked Tasks 1–4 review minors are
+tracked in the SDD ledger (`.superpowers/sdd/2026-12-20-tessera-gpui-spike/progress.md`)
+and are deferred to the separate final whole-branch review; none is
+fixed by this record.
+
+### 9.1 Live-check results (restated from §8 — not re-litigated)
+
+Source: §8 outcome table and Fix round 1 subsection above. Labels are
+carried over unchanged; the only updates are where Fix round 1 recorded
+new live evidence (shutdown route) or a diagnosed blocker (session URL
+sync behind Forward).
+
+| Check | Result | Basis (§8) |
+| --- | --- | --- |
+| Window opens, title "Tessera" | PASS | Process/window enumeration |
+| HTTPS page loads in CEF child | PASS | `before_browse` probe + screenshot; tab title synced |
+| Submit navigation | PASS | Pill click → type → Enter; URL synced to pill |
+| Back | PASS (Task 4 session) | Post-Back omnibox = `tessera://newtab`. Fix-round driver session showed Back disabled (session URL never synced from engine) — same gap as Forward below |
+| Reload | PASS | Second `before_browse`, `transition=8` |
+| Forward | NOT PERFORMED | Never driven live; blocked by the session URL-sync gap (Back/Forward stayed disabled after submit in the fix-round driver session; session history logic itself is unit-tested) |
+| Tab create/switch/close | PARTIAL | Ctrl+T/Ctrl+W dispatched live via driver and shell stayed responsive; sidebar activation unit-tested only; close not driven end-to-end live |
+| Space switch | PASS (incidental) | Probe `tab=4`: Research space active after row click |
+| Resize tracks content area | PASS | Child rect delta exactly −280×−100 on window resize |
+| CJK IME in omnibox | NOT PERFORMED | Driver typing bypasses IME composition; host user preload is en-US only, no CJK IME automation available |
+| Ctrl+L focuses omnibox | PASS (driver-delivered) | Text input focused with synced value at startup and after submit (required explicit root `FocusHandle` management) |
+| Page-click focus detection | NOT PERFORMED live | Implemented (foreground-window check + GPUI focus state) and unit-tested; driver cannot click the native CEF child |
+| JS/permission/context/protocol prompts | NOT PERFORMED live | Queue + minimal strip UI + `answer_*` wiring implemented and unit-tested; no page dialog driven |
+| Clean shutdown, no orphans | PASS (WM_CLOSE route) | Fix round 1: WM_CLOSE exits in ~1s with graceful `cef::shutdown()`, no fallback message, zero processes remaining. Caveat: driver `quit` still leaves the window up until an explicit WM_CLOSE |
+| Sandbox bundle mode | NOT PERFORMED | Spike ran plain-binary only (`default-features = false`, `no_sandbox = 1`); see §9.2 |
+
+Gate mapping (§6): items 1 (live CEF child), 2 (resize/DPI tracking —
+resize proven; no dedicated 150%-scaling pass recorded beyond resize),
+6 (clean shutdown, WM_CLOSE route), and 7 (green build — spike tests
+15/15 `@cargo test --offline` in `prototype/tessera-gpui`, verified
+2026-12-21; fmt/clippy clean per §8 fix round) are met. Items 3, 4, 5
+are not met live. Item 2's DPI/150% sub-clause remains only partially
+evidenced and is carried into §9.3.
+
+### 9.2 Exact versions and bundle mode tested
+
+Verified 2026-12-21 from `prototype/tessera-gpui/Cargo.lock`,
+`prototype/tessera-gpui/Cargo.toml`, and `prototype/tessera-browser/Cargo.toml`:
+
+| Component | Version | Source |
+| --- | --- | --- |
+| `gpui-kit` | 1.0.0 | spike `Cargo.toml` = `"1.0.0"`; lockfile 1.0.0 |
+| `gpui-component` | 1.0.0 | transitive (lockfile), via `gpui-kit` |
+| `gpui` | 0.3.0 | transitive (lockfile) |
+| `cef` crate | 158.1.1+158.0.7 | `tessera-browser` pins `=158.1.1`; lockfile 158.1.1+158.0.7 (CEF 158.0.7 binaries) |
+| `raw-window-handle` | 0.6 | spike `Cargo.toml` |
+| `async-channel` | 2 | spike `Cargo.toml` |
+| `windows-sys` | 0.61 | both crates |
+
+Bundle mode: **plain binary, no sandbox** — the spike depends on
+`tessera-browser` with `default-features = false`, so `no_sandbox = 1`
+(§8). The sandbox bundle (`bootstrap.exe` → `tessera_browser.dll`
+exporting `RunWinMain`, currently the egui entry) cannot host this
+spike and was not tested. No sandbox parity is claimed.
+
+Test counts (verified 2026-12-21): spike **15 passed**
+(`cargo test --offline` in `prototype/tessera-gpui`); egui suite
+**153 passed** (`cargo test --offline --lib --bins` in
+`prototype/tessera-browser`). Egui release build re-verified after the
+spike work: `cargo build --offline --release` in
+`prototype/tessera-browser` — PASS (exit 0), proving the spike did not
+disturb the current shell.
+
+### 9.3 Smallest next steps to close each open item
+
+In dependency order; each step ends with a live check, not only unit
+tests. No step starts the §9.4 parity slices.
+
+1. **Forward / session URL sync (unblocks Back+Forward enablement).**
+   Diagnose why the session URL did not sync from the engine in the
+   fix-round driver session. Reference behavior: egui calls
+   `sync_engine_to_session()` in its frame flow
+   (`prototype/tessera-browser/src/ui/mod.rs:783`, call sites `:3148`,
+   `:3221`) in addition to reconcile; the spike syncs only on
+   `EngineWake`. Smallest change: mirror the engine→session sync point
+   in the spike shell (on wake and/or per frame), add a regression
+   test for submit → Back enabled, then live-drive
+   submit → Back → Forward → Back and record button states.
+2. **Tab create/switch/close live.** Drive Ctrl+T, activate a tab via
+   the sidebar, Ctrl+W close; verify CEF child count/bounds per pane
+   and no orphaned panes after close.
+3. **CJK IME.** Enable a CJK text-input layout/TIP on the host
+   (e.g. Japanese or Chinese Pinyin), compose in the omnibox, and
+   prove: composition does not submit/navigate, Enter commits,
+   cancel restores the pre-composition text, parent focus is retained.
+   (Driver typing cannot prove this; needs real IME input.)
+4. **Page-click focus.** Click the native CEF child with OS-level
+   synthetic input (the gpui-kit driver cannot click a native child
+   window) and prove Chrome→Page and Page→Chrome ownership transfer
+   both directions, incl. the F6-style surrender/restore paths.
+5. **Live dialogs.** Drive one real page dialog end-to-end from a
+   local fixture page (alert first, then permission prompt): strip
+   renders above the CEF child (z-order, §6 item 5), `answer_*`
+   round-trips, focus restores to the prior owner on dismiss.
+6. **Sandbox bundle decision.** Decide the GPUI `RunWinMain` entry
+   (the bundle loads the client DLL whose `RunWinMain` is the egui
+   entry today), then prove one bundle-mode launch. Until then,
+   production bundling of a GPUI shell is unproven even if the plain
+   binary works.
+7. **Driver-quit shutdown route.** Make the app-quit path complete
+   graceful `cef::shutdown()` without requiring an explicit WM_CLOSE,
+   or record WM_CLOSE-only evidence as an accepted limitation with a
+   named follow-up. Also re-check the 150%-scaling/DPI sub-clause of
+   §6 item 2 with a DPI change.
+
+### 9.4 If the GO criteria are met — follow-up parity slices (future work, not started)
+
+Only after §9.3 items 1–7 pass live may a GO be reconsidered. The
+remaining §3 one-for-one parity work is then done as separate slices,
+in the §7 migration order — explicitly **not** started by this spike
+or this record: settings page (appearance/density/UI zoom,
+performance, privacy incl. history retention, network inventory,
+saved sign-ins CSV, permissions dashboard, default-browser status);
+downloads page; bookmarks/history pages; new-tab page; full dialog
+parity (JS dialogs, permission prompts, protocol consent, context
+menu, toasts with single-modal-owner semantics); split view;
+find-in-page, zoom, full shortcut map; accessibility pass (names,
+roles, focus order, high-contrast theme, reduce motion). The egui
+shell is removed only at §7 step 7 parity, never before.
