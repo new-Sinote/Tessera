@@ -280,6 +280,12 @@ pub struct TesseraApp {
     /// (origin, space_key, media, mask) -> allowed (R4d scoping; the
     /// legacy Space's key is its name, DB hosts stay plain there).
     pub(super) permission_decisions: HashMap<(String, String, bool, u32), bool>,
+    /// S2 vault auto-lock state (default locked; watcher thread and
+    /// idle policy lock it). Held for the app lifetime.
+    pub(super) vault_lock: std::sync::Arc<std::sync::Mutex<crate::core::vault::VaultLock>>,
+    /// S2: workstation-lock watcher handle (kept alive; drop stops it).
+    #[allow(dead_code)]
+    pub(super) session_watcher: Option<crate::platform::session_watch::SessionWatcher>,
     pub(super) toast: Option<Toast>,
     /// F1 inline Space rename: (space index, draft text) while editing.
     pub(super) renaming_space: Option<(usize, String)>,
@@ -332,115 +338,138 @@ impl TesseraApp {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                match ProfileStore::open_with_quarantine(&path) {
-                    Ok(opened) => {
-                        let mut store = opened.store;
-                        // F12: corrupt file was quarantined and replaced
-                        // with a fresh store — surface it, never loop.
-                        if let Some(quarantined) = &opened.quarantined {
-                            eprintln!(
+                // S2: refuse a world-writable profile directory —
+                // degrade to session-only with a visible notice.
+                let acl_refused = path.parent().is_some_and(|parent| {
+                    if crate::platform::profile_acl::is_world_writable(parent) {
+                        eprintln!(
+                            "tessera: {}",
+                            crate::platform::profile_acl::refusal_message(parent)
+                        );
+                        if storage_notice.is_none() {
+                            storage_notice =
+                                Some(crate::platform::profile_acl::refusal_message(parent));
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !acl_refused {
+                    match ProfileStore::open_with_quarantine(&path) {
+                        Ok(opened) => {
+                            let mut store = opened.store;
+                            // F12: corrupt file was quarantined and replaced
+                            // with a fresh store — surface it, never loop.
+                            if let Some(quarantined) = &opened.quarantined {
+                                eprintln!(
                                 "tessera: profile database was corrupt; quarantined to {} and started fresh",
                                 quarantined.display()
                             );
-                            if storage_notice.is_none() {
-                                storage_notice = Some(
+                                if storage_notice.is_none() {
+                                    storage_notice = Some(
                                     "Your profile database was damaged and has been moved aside; Tessera started with a fresh profile."
                                         .to_owned(),
                                 );
+                                }
                             }
-                        }
-                        // F12 upkeep: passive WAL checkpoint + optimize.
-                        let _ = store.checkpoint_and_optimize();
-                        // R4c crash marker: the previous run sets
-                        // clean_exit=1 only from Runtime::drop. A stored
-                        // "0" therefore means the last run died without
-                        // a clean exit (absent = first run / pre-R4c DB,
-                        // treated as unknown, not a crash).
-                        let crashed =
-                            store.get_meta("clean_exit").ok().flatten().as_deref() == Some("0");
-                        if let Err(err) = store.set_meta("clean_exit", "0") {
-                            eprintln!("tessera: could not set crash marker: {err}");
-                        }
-                        if crashed && storage_notice.is_none() {
-                            storage_notice = Some(
+                            // F12 upkeep: passive WAL checkpoint + optimize.
+                            let _ = store.checkpoint_and_optimize();
+                            // R4c crash marker: the previous run sets
+                            // clean_exit=1 only from Runtime::drop. A stored
+                            // "0" therefore means the last run died without
+                            // a clean exit (absent = first run / pre-R4c DB,
+                            // treated as unknown, not a crash).
+                            let crashed =
+                                store.get_meta("clean_exit").ok().flatten().as_deref() == Some("0");
+                            if let Err(err) = store.set_meta("clean_exit", "0") {
+                                eprintln!("tessera: could not set crash marker: {err}");
+                            }
+                            if crashed && storage_notice.is_none() {
+                                storage_notice = Some(
                                 "The previous run did not exit cleanly. Your session was restored where possible."
                                     .to_owned(),
                             );
-                        }
-                        // Restore chain (R4c): primary blob, then the
-                        // rolling backups newest-first, then starter.
-                        // A blob that fails to restore is preserved in
-                        // the rotation before any later save overwrites
-                        // the primary slot.
-                        let mut restored = None;
-                        // F13: active tab loads live; every other tab
-                        // returns discarded (URL+title only).
-                        let restore_policy = crate::core::RestorePolicy::ActiveOnly;
-                        if let Ok(Some(blob)) = store.load_session() {
-                            match restore_session_policy(&blob, restore_policy) {
-                                Some(restored_session) => restored = Some(restored_session),
-                                None => {
-                                    eprintln!(
+                            }
+                            // Restore chain (R4c): primary blob, then the
+                            // rolling backups newest-first, then starter.
+                            // A blob that fails to restore is preserved in
+                            // the rotation before any later save overwrites
+                            // the primary slot.
+                            let mut restored = None;
+                            // F13: active tab loads live; every other tab
+                            // returns discarded (URL+title only).
+                            let restore_policy = crate::core::RestorePolicy::ActiveOnly;
+                            if let Ok(Some(blob)) = store.load_session() {
+                                match restore_session_policy(&blob, restore_policy) {
+                                    Some(restored_session) => restored = Some(restored_session),
+                                    None => {
+                                        eprintln!(
                                         "tessera: saved session could not be restored; backed up to session_backups"
                                     );
-                                    let _ = store.save_session_backup_rotated(&blob, now_ms());
+                                        let _ = store.save_session_backup_rotated(&blob, now_ms());
+                                    }
                                 }
                             }
-                        }
-                        if restored.is_none() {
-                            for backup in store.load_session_backups().unwrap_or_default() {
-                                if let Some(restored_session) =
-                                    restore_session_policy(&backup, restore_policy)
-                                {
-                                    if storage_notice.is_none() {
-                                        storage_notice = Some(
+                            if restored.is_none() {
+                                for backup in store.load_session_backups().unwrap_or_default() {
+                                    if let Some(restored_session) =
+                                        restore_session_policy(&backup, restore_policy)
+                                    {
+                                        if storage_notice.is_none() {
+                                            storage_notice = Some(
                                             "Your saved session was damaged; recovered the most recent backup."
                                                 .to_owned(),
                                         );
+                                        }
+                                        restored = Some(restored_session);
+                                        break;
                                     }
-                                    restored = Some(restored_session);
-                                    break;
                                 }
                             }
-                        }
-                        if let Some(restored_session) = restored {
-                            session = restored_session;
-                        }
-                        // F1 one-time migration: rewrite legacy
-                        // name-keyed permission hosts to stable id
-                        // keys using the restored (or starter) Space
-                        // ids, gated by a meta flag so it runs once.
-                        let migrated = store
-                            .get_meta("space_id_permissions_migrated")
-                            .ok()
-                            .flatten()
-                            .as_deref()
-                            == Some("1");
-                        if !migrated {
-                            let space_ids: Vec<(u64, String)> = session
-                                .spaces
-                                .iter()
-                                .map(|space| (space.id, space.name.clone()))
-                                .collect();
-                            match store.migrate_permission_hosts_to_ids(&space_ids) {
-                                Ok(count) => {
-                                    if count > 0 {
-                                        eprintln!(
+                            if let Some(restored_session) = restored {
+                                session = restored_session;
+                            }
+                            // F1 one-time migration: rewrite legacy
+                            // name-keyed permission hosts to stable id
+                            // keys using the restored (or starter) Space
+                            // ids, gated by a meta flag so it runs once.
+                            let migrated = store
+                                .get_meta("space_id_permissions_migrated")
+                                .ok()
+                                .flatten()
+                                .as_deref()
+                                == Some("1");
+                            if !migrated {
+                                let space_ids: Vec<(u64, String)> = session
+                                    .spaces
+                                    .iter()
+                                    .map(|space| (space.id, space.name.clone()))
+                                    .collect();
+                                match store.migrate_permission_hosts_to_ids(&space_ids) {
+                                    Ok(count) => {
+                                        if count > 0 {
+                                            eprintln!(
                                             "tessera: migrated {count} permission rows to Space ids"
                                         );
+                                        }
+                                        let _ =
+                                            store.set_meta("space_id_permissions_migrated", "1");
                                     }
-                                    let _ = store.set_meta("space_id_permissions_migrated", "1");
-                                }
-                                Err(err) => {
-                                    eprintln!("tessera: permission host migration failed: {err}");
+                                    Err(err) => {
+                                        eprintln!(
+                                            "tessera: permission host migration failed: {err}"
+                                        );
+                                    }
                                 }
                             }
+                            profile = Some(store);
                         }
-                        profile = Some(store);
-                    }
-                    Err(err) => {
-                        if storage_notice.is_none() {
-                            storage_notice = Some(format!("Profile database unavailable: {err}"));
+                        Err(err) => {
+                            if storage_notice.is_none() {
+                                storage_notice =
+                                    Some(format!("Profile database unavailable: {err}"));
+                            }
                         }
                     }
                 }
@@ -490,6 +519,10 @@ impl TesseraApp {
             permission_prompts: VecDeque::new(),
             context_menus: VecDeque::new(),
             permission_decisions: HashMap::new(),
+            vault_lock: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::core::vault::VaultLock::default(),
+            )),
+            session_watcher: None,
             toast: None,
             renaming_space: None,
             settings_search: String::new(),
@@ -502,6 +535,17 @@ impl TesseraApp {
             maximized: false,
             close_requested: false,
         };
+        // S2: start the workstation-lock watcher (locks the vault on
+        // session lock). Best-effort; failure leaves the default
+        // locked state + idle policy in charge.
+        {
+            let lock = std::sync::Arc::clone(&app.vault_lock);
+            app.session_watcher = crate::platform::session_watch::spawn(move || {
+                if let Ok(mut guard) = lock.lock() {
+                    guard.on_workstation_lock();
+                }
+            });
+        }
         let engine_name = app.engine.display_name();
         app.session.set_engine_name(engine_name);
         app.refresh_omnibox_from_tab();

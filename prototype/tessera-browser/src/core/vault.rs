@@ -31,6 +31,91 @@ pub const SEALED_VERSION: u32 = 1;
 /// are zero until a real cipher is wired; DPAPI itself needs none.
 pub const NONCE_LEN: usize = 16;
 
+/// Vault lock state (S2 auto-lock). The vault is *locked* by
+/// default; [`VaultLock::unlock`] requires explicit user action and
+/// [`VaultLock::lock`] is forced on workstation lock / idle timeout.
+/// While locked, credential reads must re-consent (Hello) — the
+/// shell consults this before any `unseal_secret` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultState {
+    Locked,
+    Unlocked,
+}
+
+/// Auto-lock state machine (S2). Pure; tested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultLock {
+    state: VaultState,
+    /// Unix-ms of last successful unlock / activity refresh.
+    last_activity_ms: i64,
+    /// Idle timeout in ms; 0 = never auto-lock on idle.
+    idle_timeout_ms: i64,
+}
+
+impl Default for VaultLock {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl VaultLock {
+    pub fn new(idle_timeout_ms: i64) -> Self {
+        Self {
+            state: VaultState::Locked,
+            last_activity_ms: 0,
+            idle_timeout_ms: idle_timeout_ms.max(0),
+        }
+    }
+
+    pub fn state(&self) -> VaultState {
+        self.state
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.state == VaultState::Locked
+    }
+
+    pub fn unlock(&mut self, now_ms: i64) {
+        self.state = VaultState::Unlocked;
+        self.last_activity_ms = now_ms;
+    }
+
+    pub fn lock(&mut self) {
+        self.state = VaultState::Locked;
+    }
+
+    /// Refresh activity (successful vault use); no-op while locked.
+    pub fn touch(&mut self, now_ms: i64) {
+        if self.state == VaultState::Unlocked {
+            self.last_activity_ms = now_ms;
+        }
+    }
+
+    /// True when idle timeout has elapsed (S2). Pure: 0 = disabled.
+    pub fn idle_expired(&self, now_ms: i64) -> bool {
+        self.state == VaultState::Unlocked
+            && self.idle_timeout_ms > 0
+            && now_ms.saturating_sub(self.last_activity_ms) >= self.idle_timeout_ms
+    }
+
+    /// Apply idle policy; returns true if this call locked the vault.
+    pub fn apply_idle(&mut self, now_ms: i64) -> bool {
+        if self.idle_expired(now_ms) {
+            self.lock();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Workstation-lock event (S2): always locks, regardless of idle.
+    pub fn on_workstation_lock(&mut self) -> bool {
+        let was = self.state == VaultState::Unlocked;
+        self.lock();
+        was
+    }
+}
+
 /// Errors from the vault core. Carries no secret material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultError {
@@ -621,6 +706,33 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn vault_lock_idle_and_workstation_lock() {
+        // S2: starts locked; unlock+touch refreshes; idle expiry
+        // requires the timeout; workstation lock always locks.
+        let mut lock = VaultLock::new(1_000);
+        assert!(lock.is_locked());
+        assert!(!lock.idle_expired(10_000), "locked: never idle-expired");
+        lock.touch(500); // no-op while locked
+        lock.unlock(1_000);
+        assert!(!lock.is_locked());
+        assert!(!lock.idle_expired(1_999));
+        assert!(lock.idle_expired(2_000));
+        lock.touch(1_500);
+        assert!(!lock.idle_expired(2_499));
+        assert!(lock.apply_idle(2_500), "idle apply locks");
+        assert!(lock.is_locked());
+        assert!(!lock.apply_idle(9_999), "already locked: nothing to do");
+        lock.unlock(3_000);
+        assert!(lock.on_workstation_lock());
+        assert!(lock.is_locked());
+        assert!(!lock.on_workstation_lock(), "second lock reports false");
+        // Zero timeout disables idle locking entirely.
+        let mut never = VaultLock::new(0);
+        never.unlock(0);
+        assert!(!never.idle_expired(i64::MAX / 2));
+    }
+
     #[test]
     fn dpapi_round_trip_on_current_user() {
         let sealed = seal_secret(b"hunter2").expect("dpapi seals");
