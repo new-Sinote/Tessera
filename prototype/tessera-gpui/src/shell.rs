@@ -191,6 +191,7 @@ impl BrowserShell {
             if let Some(tab_index) = space.tabs.iter().position(|tab| tab.id == id) {
                 self.session.active_space = space_index;
                 self.session.spaces[space_index].active_tab = tab_index;
+                self.reconcile_engine();
                 return true;
             }
         }
@@ -199,11 +200,13 @@ impl BrowserShell {
 
     pub fn close_tab_by_id(&mut self, id: u64) {
         self.session.close_tab_by_id(id);
+        self.omnibox_editing = false;
         self.reconcile_engine();
     }
 
     pub fn new_tab(&mut self) -> u64 {
         let id = self.session.new_tab();
+        self.omnibox_editing = false;
         self.reconcile_engine();
         id
     }
@@ -402,7 +405,6 @@ impl BrowserShell {
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             if this.activate_tab_by_id(tab_id) {
                                 this.sync_omnibox_to_active_tab(window, cx);
-                                this.reconcile_engine();
                             }
                             cx.notify();
                         }))
@@ -418,9 +420,10 @@ impl BrowserShell {
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(theme.sidebar_accent))
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                .on_click(cx.listener(move |this, _event, window, cx| {
                                     cx.stop_propagation();
                                     this.close_tab_by_id(tab_id);
+                                    this.sync_omnibox_to_active_tab(window, cx);
                                     cx.notify();
                                 }))
                                 .child(Icon::new(gpui_kit::assets::IconName::X)),
@@ -440,8 +443,9 @@ impl BrowserShell {
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.sidebar_accent))
-                .on_click(cx.listener(|this, _event, _window, cx| {
+                .on_click(cx.listener(|this, _event, window, cx| {
                     this.new_tab();
+                    this.sync_omnibox_to_active_tab(window, cx);
                     cx.notify();
                 }))
                 .child(IconName::Plus)
@@ -588,13 +592,15 @@ impl Render for BrowserShell {
             .on_action(cx.listener(|this, _: &FocusOmnibox, window, cx| {
                 this.focus_omnibox(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &NewBrowserTab, _window, cx| {
+            .on_action(cx.listener(|this, _: &NewBrowserTab, window, cx| {
                 this.new_tab();
+                this.sync_omnibox_to_active_tab(window, cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &CloseBrowserTab, _window, cx| {
+            .on_action(cx.listener(|this, _: &CloseBrowserTab, window, cx| {
                 if let Some(id) = this.session.active_tab().map(|tab| tab.id) {
                     this.close_tab_by_id(id);
+                    this.sync_omnibox_to_active_tab(window, cx);
                 }
                 cx.notify();
             }))
@@ -744,6 +750,28 @@ mod tests {
             "only-tab close yields a fresh New Tab"
         );
         assert_ne!(active_id(&solo), only, "replacement gets a fresh id");
+    }
+
+    #[test]
+    fn new_and_close_tabs_exit_omnibox_edit_mode() {
+        // State-level half of the sync postcondition: new/close must
+        // leave edit mode so the pill re-derives from the session
+        // instead of showing the previous tab's URL. The value sync
+        // itself needs a Window and is covered by handler code paths.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.omnibox_editing = true;
+        shell.new_tab();
+        assert!(!shell.omnibox_editing, "new tab exits omnibox edit mode");
+        assert_eq!(
+            shell.session.active_url(),
+            tessera_browser::core::NEWTAB_URL,
+            "pill source is the new tab"
+        );
+
+        shell.omnibox_editing = true;
+        let active = active_id(&shell);
+        shell.close_tab_by_id(active);
+        assert!(!shell.omnibox_editing, "close tab exits omnibox edit mode");
     }
 
     #[test]
