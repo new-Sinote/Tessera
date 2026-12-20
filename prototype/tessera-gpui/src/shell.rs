@@ -16,7 +16,7 @@
 //! reports `false` so engine callers roll back per their contracts.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -35,7 +35,10 @@ use gpui_kit::{
     KeyBinding, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Subscription,
     Window,
 };
-use tessera_browser::core::{parse_omnibox, protocol, shell_url_for_target, Session};
+use tessera_browser::core::storage::{Bookmark, Visit};
+use tessera_browser::core::{
+    omnibox_suggestions, parse_omnibox, protocol, shell_url_for_target, Session, Space,
+};
 use tessera_browser::engine::cef::PaneSpec;
 use tessera_browser::engine::{
     ContextMenuEvent, Engine, JsDialogEvent, JsDialogKind, PermissionPromptEvent,
@@ -67,8 +70,53 @@ actions!(
         GoForward,
         /// Reload the active tab (Ctrl+R).
         ReloadTab,
+        /// Toggle the find bar (Ctrl+F).
+        ToggleFind,
     ]
 );
+
+/// Sidebar sections for one Space (Echo/Orbit Pinned + Today
+/// model): pinned tab ids first-class at the top, every other tab
+/// in the "Today" list. Stored order is preserved in both lists;
+/// identity is by tab id, never by position.
+fn sidebar_sections(space: &Space) -> (Vec<u64>, Vec<u64>) {
+    let mut pinned = Vec::new();
+    let mut today = Vec::new();
+    for tab in &space.tabs {
+        if tab.pinned {
+            pinned.push(tab.id);
+        } else {
+            today.push(tab.id);
+        }
+    }
+    (pinned, today)
+}
+
+/// Download row percentage (Orbit `downloads_ui` pattern): `None`
+/// renders an indeterminate row. Zero/negative totals (unknown
+/// sizes) never divide.
+fn download_percent(received: i64, total: i64) -> Option<u64> {
+    if total <= 0 || received < 0 {
+        return None;
+    }
+    Some(((received as u128 * 100) / total as u128) as u64)
+}
+
+/// File name for a download row/toast: the record path's final
+/// component, else the URL's final segment, else "Download".
+fn download_label(path: &str, url: &str) -> String {
+    for candidate in [path, url] {
+        let tail = candidate.rsplit(['/', '\\']).find(|s| !s.is_empty());
+        if let Some(tail) = tail {
+            return tail.to_owned();
+        }
+    }
+    "Download".to_owned()
+}
+
+/// Max toast strips shown at once (Orbit toast pattern); older
+/// toasts drop off the front.
+const MAX_TOASTS: usize = 3;
 
 /// Who currently owns keyboard focus: GPUI chrome or the CEF page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +300,26 @@ pub struct BrowserShell {
     engine: Option<Engine>,
     omnibox: Option<Entity<InputState>>,
     omnibox_editing: bool,
+    /// Find bar (Orbit `render_find_bar` pattern): its own input
+    /// entity + visibility flag; engine find calls go through
+    /// `Engine::find_active`/`stop_finding_active`.
+    find_input: Option<Entity<InputState>>,
+    find_visible: bool,
+    _find_subscription: Option<Subscription>,
+    /// Toast strips (Orbit `show_toast`/`render_toast` pattern),
+    /// rendered under the toolbar like the prompt strip — a true
+    /// overlay over the native CEF child is impossible.
+    toasts: VecDeque<String>,
+    /// Download keys seen in the last active snapshot, for the
+    /// finish toast (a key that vanishes ended — completed,
+    /// canceled, or interrupted; the toast says so honestly).
+    seen_downloads: HashMap<(u64, u32), String>,
+    /// Read-only history/bookmark caches for omnibox suggestions
+    /// (Orbit command-bar ranking via Tessera's
+    /// `omnibox_suggestions`). Loaded opportunistically on
+    /// omnibox focus; empty when the profile DB is absent.
+    suggestion_visits: Vec<Visit>,
+    suggestion_bookmarks: Vec<Bookmark>,
     content_bounds: Option<Bounds<Pixels>>,
     /// Written by the page area's prepaint callback; synced into
     /// `content_bounds` on the next frame's render.
@@ -278,6 +346,7 @@ impl BrowserShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = Session::starter();
         let omnibox = cx.new(|cx| InputState::new(window, cx));
+        let find_input = cx.new(|cx| InputState::new(window, cx));
         let initial_url = session.active_url().to_owned();
 
         cx.bind_keys([
@@ -286,9 +355,35 @@ impl BrowserShell {
             KeyBinding::new("ctrl-w", CloseBrowserTab, Some("BrowserShell")),
             KeyBinding::new("ctrl-b", ToggleSidebar, Some("BrowserShell")),
             KeyBinding::new("ctrl-r", ReloadTab, Some("BrowserShell")),
+            KeyBinding::new("ctrl-f", ToggleFind, Some("BrowserShell")),
             KeyBinding::new("alt-left", GoBack, Some("BrowserShell")),
             KeyBinding::new("alt-right", GoForward, Some("BrowserShell")),
         ]);
+
+        // Find input: Enter repeats the search forward; typing
+        // searches as-is (each Change re-runs from the top, like
+        // the egui find bar's text-change path).
+        let find_subscription =
+            cx.subscribe_in(&find_input, window, |this, _input, event, _window, cx| {
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        let text = this
+                            .find_input
+                            .as_ref()
+                            .map_or_else(String::new, |input| input.read(cx).value().to_string());
+                        this.run_find(&text, true, true);
+                    }
+                    InputEvent::Change => {
+                        let text = this
+                            .find_input
+                            .as_ref()
+                            .map_or_else(String::new, |input| input.read(cx).value().to_string());
+                        this.run_find(&text, true, false);
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                }
+                cx.notify();
+            });
 
         let subscription = cx.subscribe_in(&omnibox, window, |this, _input, event, window, cx| {
             match event {
@@ -341,6 +436,13 @@ impl BrowserShell {
             engine: None,
             omnibox: Some(omnibox.clone()),
             omnibox_editing: false,
+            find_input: Some(find_input.clone()),
+            find_visible: false,
+            _find_subscription: Some(find_subscription),
+            toasts: VecDeque::new(),
+            seen_downloads: HashMap::new(),
+            suggestion_visits: Vec::new(),
+            suggestion_bookmarks: Vec::new(),
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -374,6 +476,13 @@ impl BrowserShell {
             engine: None,
             omnibox: None,
             omnibox_editing: false,
+            find_input: None,
+            find_visible: false,
+            _find_subscription: None,
+            toasts: VecDeque::new(),
+            seen_downloads: HashMap::new(),
+            suggestion_visits: Vec::new(),
+            suggestion_bookmarks: Vec::new(),
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -627,6 +736,8 @@ impl BrowserShell {
                 }
             }
             ShellShortcut::ToggleSidebar => self.toggle_sidebar(),
+            ShellShortcut::Find => self.open_find(window, cx),
+            ShellShortcut::CloseFind => self.close_find(window, cx),
             ShellShortcut::OpenSettings => {
                 let was_editing = self.omnibox_editing;
                 self.session
@@ -661,12 +772,10 @@ impl BrowserShell {
                     self.sync_omnibox_to_active_tab(window, cx);
                 }
             }
-            ShellShortcut::Find
-            | ShellShortcut::ZoomIn
+            ShellShortcut::ZoomIn
             | ShellShortcut::ZoomOut
             | ShellShortcut::ZoomReset
-            | ShellShortcut::Print
-            | ShellShortcut::CloseFind => {
+            | ShellShortcut::Print => {
                 eprintln!("tessera-gpui-spike: shortcut {shortcut:?} has no spike surface yet");
             }
         }
@@ -904,11 +1013,168 @@ impl BrowserShell {
     /// pending prompt) through the engine seam; used on tab
     /// activation/switch and prompt-drain paths.
     fn sync_engine_host_focus(&mut self) {
-        let chrome_focused = self.omnibox_editing || !self.pending_prompts.is_empty();
+        let chrome_focused =
+            self.omnibox_editing || self.find_visible || !self.pending_prompts.is_empty();
         self.sync_engine_focus(chrome_focused);
     }
 
+    /// Reloads the read-only suggestion caches (Orbit command-bar
+    /// pattern over Tessera's store). Never creates or mutates the
+    /// profile DB: `open_read_only` fails on a missing file and the
+    /// caches simply stay empty. Private tabs get no suggestions
+    /// (their queries must not touch stored history — F21 rule).
+    fn refresh_suggestions(&mut self) {
+        if self.session.active_tab().is_some_and(|tab| tab.private) {
+            self.suggestion_visits.clear();
+            self.suggestion_bookmarks.clear();
+            return;
+        }
+        let Ok(path) = tessera_browser::platform::profile_db_path() else {
+            return;
+        };
+        let Ok(store) = tessera_browser::core::storage::ProfileStore::open_read_only(&path) else {
+            return;
+        };
+        if let Ok(visits) = store.recent_visits(200) {
+            self.suggestion_visits = visits;
+        }
+        if let Ok(bookmarks) = store.list_bookmarks() {
+            self.suggestion_bookmarks = bookmarks;
+        }
+    }
+
+    /// Ranked omnibox suggestions for the current input text:
+    /// store-backed matches first (bookmarks, then recency — the
+    /// shared `omnibox_suggestions` contract), then other open
+    /// tabs. Empty while editing nothing or on a private tab.
+    fn current_suggestions(&self, query: &str) -> Vec<tessera_browser::core::OmniboxSuggestion> {
+        if query.trim().is_empty() || self.session.active_tab().is_some_and(|tab| tab.private) {
+            return Vec::new();
+        }
+        let mut out = omnibox_suggestions(
+            query,
+            &self.suggestion_visits,
+            &self.suggestion_bookmarks,
+            6,
+        );
+        let needle = query.trim().to_ascii_lowercase();
+        let mut seen: HashSet<String> = out.iter().map(|s| s.insert.clone()).collect();
+        for space in &self.session.spaces {
+            for tab in &space.tabs {
+                if out.len() >= 6 {
+                    return out;
+                }
+                let matches = tab.url.to_ascii_lowercase().contains(&needle)
+                    || tab.title.to_ascii_lowercase().contains(&needle);
+                if matches && seen.insert(tab.url.clone()) {
+                    out.push(tessera_browser::core::OmniboxSuggestion {
+                        insert: tab.url.clone(),
+                        title: tab.title.clone(),
+                        kind: "tab",
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Shows a toast strip (Orbit pattern). Toasts stack newest
+    /// last and drop off the front past `MAX_TOASTS`.
+    pub fn show_toast(&mut self, text: String) {
+        self.toasts.push_back(text);
+        while self.toasts.len() > MAX_TOASTS {
+            self.toasts.pop_front();
+        }
+    }
+
+    /// Dismisses the oldest toast.
+    pub fn dismiss_oldest_toast(&mut self) {
+        self.toasts.pop_front();
+    }
+
+    /// Runs one find step on the active tab's page. Blank text
+    /// clears the highlight (`find_active` with "" is the engine's
+    /// stop path); no engine means no-op.
+    fn run_find(&mut self, text: &str, forward: bool, find_next: bool) {
+        if let Some(engine) = &mut self.engine {
+            engine.find_active(text, forward, find_next);
+        }
+    }
+
+    /// Opens the find bar and focuses its input (Ctrl+F / engine
+    /// Find shortcut). Reopening while visible just refocuses.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_visible = true;
+        self.focus.omnibox_focused();
+        if let Some(engine) = &self.engine {
+            engine.focus_shell();
+        }
+        self.sync_engine_focus(true);
+        if let Some(input) = &self.find_input {
+            input
+                .clone()
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Closes the find bar, stops finding, and lands focus on the
+    /// root handle so shell keybindings keep dispatching.
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_visible {
+            return;
+        }
+        self.find_visible = false;
+        if let Some(engine) = &mut self.engine {
+            engine.stop_finding_active();
+        }
+        self.focus_root(window, cx);
+        self.sync_engine_host_focus();
+        cx.notify();
+    }
+
+    /// Ctrl+F toggle.
+    pub fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_visible {
+            self.close_find(window, cx);
+        } else {
+            self.open_find(window, cx);
+        }
+    }
+
+    /// Diffs the engine's active-download snapshot against the
+    /// last frame's: vanished keys ended (completed, canceled, or
+    /// interrupted) and earn one toast each. Runs per render — the
+    /// snapshot is a cheap locked clone, same as the egui
+    /// downloads page's per-frame read.
+    fn note_download_changes(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let active = engine.active_downloads();
+        let current: HashMap<(u64, u32), String> = active
+            .iter()
+            .map(|d| {
+                (
+                    (d.tab_id, d.id),
+                    download_label(&d.record.path, &d.record.url),
+                )
+            })
+            .collect();
+        let mut ended: Vec<String> = Vec::new();
+        for (key, label) in &self.seen_downloads {
+            if !current.contains_key(key) {
+                ended.push(format!("Download ended: {label}"));
+            }
+        }
+        self.seen_downloads = current;
+        for toast in ended {
+            self.show_toast(toast);
+        }
+    }
+
     fn focus_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_suggestions();
         self.omnibox_editing = true;
         self.focus.omnibox_focused();
         if let Some(engine) = &self.engine {
@@ -1016,6 +1282,7 @@ impl BrowserShell {
 
         for (space_index, space) in self.session.spaces.iter().enumerate() {
             let is_active_space = space_index == self.session.active_space;
+            let space_color = space.color;
             column = column.child(
                 div()
                     .id(format!("space-{}", space.id))
@@ -1042,7 +1309,21 @@ impl BrowserShell {
                         this.sync_engine_host_focus();
                         cx.notify();
                     }))
-                    .child(div().truncate().child(space.name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(8.0))
+                                    .rounded_full()
+                                    .bg(crate::theme::space_dot(space_color)),
+                            )
+                            .child(div().truncate().child(space.name.clone())),
+                    )
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -1053,7 +1334,41 @@ impl BrowserShell {
 
         if self.session.active_space < self.session.spaces.len() {
             let space = &self.session.spaces[self.session.active_space];
-            for tab in space.tabs.iter() {
+            // Echo/Orbit section model: Pinned first (its own
+            // header), then Today. Rows keep the flat list's
+            // click/close behaviour and stable `tab-<id>` ids.
+            let (pinned_ids, today_ids) = sidebar_sections(space);
+            let has_pinned = !pinned_ids.is_empty();
+            if has_pinned {
+                column = column.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child("Pinned"),
+                );
+            }
+            let mut seen_today_header = false;
+            let ordered_tabs: Vec<&tessera_browser::core::Tab> = pinned_ids
+                .iter()
+                .chain(today_ids.iter())
+                .filter_map(|id| space.tabs.iter().find(|tab| tab.id == *id))
+                .collect();
+            for tab in ordered_tabs {
+                if tab.pinned && has_pinned {
+                    // Pinned rows already follow their header.
+                } else if !seen_today_header {
+                    seen_today_header = true;
+                    column = column.child(
+                        div()
+                            .px_2()
+                            .pt_2()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child("Today"),
+                    );
+                }
                 let is_active = Some(tab.id) == space.active_tab().map(|active| active.id);
                 let tab_id = tab.id;
                 column = column.child(
@@ -1082,6 +1397,9 @@ impl BrowserShell {
                             }
                             cx.notify();
                         }))
+                        .when(tab.pinned, |this| {
+                            this.child(Icon::new(gpui_kit::assets::IconName::Pin))
+                        })
                         .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
                         .child(
                             div()
@@ -1108,6 +1426,101 @@ impl BrowserShell {
                                 .child(Icon::new(gpui_kit::assets::IconName::X)),
                         ),
                 );
+            }
+        }
+
+        // Sidebar download rows (Orbit `downloads_ui` pattern):
+        // live engine snapshot with pause/resume + cancel wired to
+        // the same engine actions the egui downloads page uses.
+        // Finished downloads leave this list (history lives on the
+        // egui downloads page) and earn a toast via
+        // `note_download_changes`.
+        if let Some(engine) = &self.engine {
+            let active = engine.active_downloads();
+            if !active.is_empty() {
+                column = column.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child("Downloads"),
+                );
+                for download in active {
+                    let tab_id = download.tab_id;
+                    let download_id = download.id;
+                    let paused = download.record.state == "interrupted";
+                    let label = download_label(&download.record.path, &download.record.url);
+                    let status = match download_percent(
+                        download.record.received_bytes,
+                        download.record.total_bytes,
+                    ) {
+                        Some(percent) => format!("{percent}%"),
+                        None => format!("{} bytes", download.record.received_bytes.max(0)),
+                    };
+                    let toggle_label = if paused { "Resume" } else { "Pause" };
+                    column = column.child(
+                        div()
+                            .id(format!("download-{tab_id}-{download_id}"))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(8.0))
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().child(label))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(status),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("download-toggle-{tab_id}-{download_id}"))
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_primary))
+                                    .text_size(px(11.0))
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        if let Some(engine) = &this.engine {
+                                            if paused {
+                                                engine.download_resume(tab_id, download_id);
+                                            } else {
+                                                engine.download_pause(tab_id, download_id);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(toggle_label),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("download-cancel-{tab_id}-{download_id}"))
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_primary))
+                                    .text_size(px(11.0))
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        if let Some(engine) = &this.engine {
+                                            engine.download_cancel(tab_id, download_id);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    );
+                }
             }
         }
 
@@ -1141,11 +1554,48 @@ impl BrowserShell {
         let theme = cx.theme();
         if self.omnibox_editing {
             if let Some(input) = &self.omnibox {
-                return div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(input))
-                    .into_any_element();
+                // Command-bar suggestions (Orbit `command_bar` +
+                // Echo history suggestions): ranked matches under
+                // the field while editing; a click navigates
+                // exactly like Enter on that text.
+                let query = input.read(cx).value().to_owned();
+                let mut column = v_flex().flex_1().min_w_0().gap_1();
+                column = column.child(Input::new(input));
+                for suggestion in self.current_suggestions(&query) {
+                    let insert = suggestion.insert.clone();
+                    column = column.child(
+                        div()
+                            .id(format!("suggestion-{}", suggestion.insert))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.enter_omnibox(&insert);
+                                this.leave_omnibox(window, cx);
+                                this.sync_engine_focus(false);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(suggestion.kind.to_owned()),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(suggestion.title))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(suggestion.insert),
+                            ),
+                    );
+                }
+                return column.into_any_element();
             }
         }
         let active = self.session.active_tab();
@@ -1185,6 +1635,7 @@ impl BrowserShell {
     fn detect_page_click(&mut self, window: &Window, cx: &Context<Self>) {
         if !self.focus.may_be_page_click()
             || self.omnibox_editing
+            || self.find_visible
             || !self.pending_prompts.is_empty()
             || self.engine.is_none()
         {
@@ -1307,6 +1758,124 @@ impl BrowserShell {
             .into_any_element()
     }
 
+    /// Find strip (Orbit `render_find_bar` pattern): a bar under
+    /// the toolbar — it pushes the measured content bounds down
+    /// like the prompt strip, since a true overlay over the
+    /// native CEF child is impossible. Typing searches live
+    /// (subscription `Change`), Enter finds next, Close stops.
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        if !self.find_visible {
+            return div().into_any_element();
+        }
+        let Some(input) = &self.find_input else {
+            return div().into_any_element();
+        };
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .bg(theme.muted)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_size(px(12.0)).child("Find"))
+            .child(div().w(px(220.0)).child(Input::new(input)))
+            .child(Self::toolbar_button(
+                "find-next",
+                IconName::ArrowDown,
+                "Find next",
+                false,
+                cx,
+                |this, _window, cx| {
+                    let text = this
+                        .find_input
+                        .as_ref()
+                        .map_or_else(String::new, |input| input.read(cx).value().to_string());
+                    this.run_find(&text, true, true);
+                    cx.notify();
+                },
+            ))
+            .child(Self::toolbar_button(
+                "find-prev",
+                IconName::ArrowUp,
+                "Find previous",
+                false,
+                cx,
+                |this, _window, cx| {
+                    let text = this
+                        .find_input
+                        .as_ref()
+                        .map_or_else(String::new, |input| input.read(cx).value().to_string());
+                    this.run_find(&text, false, true);
+                    cx.notify();
+                },
+            ))
+            .child(
+                div()
+                    .id("find-close")
+                    .flex_shrink_0()
+                    .size(px(24.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_find(window, cx);
+                    }))
+                    .child(Icon::new(gpui_kit::assets::IconName::X)),
+            )
+            .into_any_element()
+    }
+
+    /// Toast strips (Orbit `render_toast` pattern), stacked under
+    /// the toolbar; each dismisses manually (the spike has no
+    /// timer task — labelled shortcut, not hidden behaviour).
+    fn render_toasts(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let mut column = v_flex();
+        for (index, text) in self.toasts.iter().enumerate() {
+            column = column.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .bg(theme.muted)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .child(text.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(format!("toast-dismiss-{index}"))
+                            .flex_shrink_0()
+                            .size(px(20.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.dismiss_oldest_toast();
+                                cx.notify();
+                            }))
+                            .child(Icon::new(gpui_kit::assets::IconName::X)),
+                    ),
+            );
+        }
+        column.into_any_element()
+    }
+
     fn render_page_area(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         let measured = self.measured_bounds.clone();
@@ -1400,6 +1969,15 @@ impl Render for BrowserShell {
         cx: &mut Context<Self>,
     ) -> impl gpui_kit::IntoElement {
         self.window_scale_factor = window.scale_factor();
+        // Per-frame engine→session sync (Orbit `render_open` syncs
+        // page state during render; egui calls
+        // `sync_engine_to_session` every frame). The spike
+        // previously synced only on EngineWake, which left
+        // Back/Forward disabled after submits in driver sessions
+        // (§9.3 item 1) — wake delivery is best-effort, the frame
+        // sync is not.
+        self.sync_from_engine(window, cx);
+        self.note_download_changes();
         if let Some(bounds) = self.measured_bounds.get() {
             if self.content_bounds != Some(bounds) {
                 self.content_bounds = Some(bounds);
@@ -1410,8 +1988,19 @@ impl Render for BrowserShell {
 
         let (background, foreground, title_bar, title_bar_border) = {
             let theme = cx.theme();
+            // Per-Space tint backdrop (Orbit pattern): the window
+            // ground behind the glass carries the active Space's
+            // colour; chrome surfaces stay theme glass over it.
+            let dark = window.appearance() == gpui_kit::WindowAppearance::Dark;
+            let tinted = self
+                .session
+                .spaces
+                .get(self.session.active_space)
+                .map_or(theme.background, |space| {
+                    crate::theme::space_backdrop(space.color, dark)
+                });
             (
-                theme.background,
+                tinted,
                 theme.foreground,
                 theme.title_bar,
                 theme.title_bar_border,
@@ -1489,6 +2078,9 @@ impl Render for BrowserShell {
                 this.reload_active();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleFind, window, cx| {
+                this.toggle_find(window, cx);
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -1554,6 +2146,8 @@ impl Render for BrowserShell {
                     .child(self.render_omnibox(cx)),
             )
             .child(self.render_prompt_strip(cx).into_any_element())
+            .child(self.render_find_bar(cx).into_any_element())
+            .child(self.render_toasts(cx).into_any_element())
             .child(body)
     }
 }
@@ -1892,5 +2486,118 @@ mod tests {
         focus.dialog_opened();
         assert!(focus.dialog_dismissed(), "first prior owner wins");
         assert_eq!(focus.owner(), FocusOwner::Page);
+    }
+
+    #[test]
+    fn sidebar_sections_split_pinned_from_today_without_reordering() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let space = shell.session.active_space_mut().clone();
+        let (pinned_before, _today_before) = sidebar_sections(&space);
+        assert_eq!(
+            pinned_before.len(),
+            space.tabs.iter().filter(|t| t.pinned).count()
+        );
+
+        // Pinning moves exactly that tab into Pinned; every other
+        // tab stays in Today in stored order.
+        let target = space.tabs[1].id;
+        shell.session.toggle_pinned(target);
+        let space = shell.session.active_space().clone();
+        let (pinned, today) = sidebar_sections(&space);
+        assert_eq!(pinned, vec![target], "pinned section holds the pin");
+        assert!(!today.contains(&target), "pinned tab leaves the Today list");
+        let expected_today: Vec<u64> = space
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pinned)
+            .map(|tab| tab.id)
+            .collect();
+        assert_eq!(today, expected_today, "Today keeps stored order");
+    }
+
+    #[test]
+    fn space_backdrops_differ_per_space_and_mode() {
+        use tessera_browser::core::SpaceColor;
+        let amber_dark = crate::theme::space_backdrop(SpaceColor::Amber, true);
+        let teal_dark = crate::theme::space_backdrop(SpaceColor::Teal, true);
+        let violet_dark = crate::theme::space_backdrop(SpaceColor::Violet, true);
+        assert_ne!(amber_dark, teal_dark, "Amber and Teal tints differ");
+        assert_ne!(teal_dark, violet_dark, "Teal and Violet tints differ");
+        assert_ne!(
+            amber_dark,
+            crate::theme::space_backdrop(SpaceColor::Amber, false),
+            "light wash differs from dark wash"
+        );
+        assert_ne!(
+            crate::theme::space_dot(SpaceColor::Amber),
+            crate::theme::space_dot(SpaceColor::Teal),
+            "space dots differ"
+        );
+    }
+
+    #[test]
+    fn download_percent_and_label_edge_cases() {
+        assert_eq!(download_percent(50, 200), Some(25));
+        assert_eq!(download_percent(0, 200), Some(0));
+        assert_eq!(
+            download_percent(5, 0),
+            None,
+            "unknown total is indeterminate"
+        );
+        assert_eq!(download_percent(5, -1), None);
+        assert_eq!(download_percent(-1, 100), None);
+        assert_eq!(
+            download_label(r"C:\Users\Me\Downloads\report.pdf", ""),
+            "report.pdf"
+        );
+        assert_eq!(
+            download_label("", "https://example.com/files/a.zip?x=1"),
+            "a.zip?x=1",
+            "URL fallback keeps the final segment"
+        );
+        assert_eq!(download_label("", ""), "Download");
+    }
+
+    #[test]
+    fn toasts_cap_and_dismiss_oldest_first() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        for i in 0..(MAX_TOASTS as u32 + 2) {
+            shell.show_toast(format!("toast {i}"));
+        }
+        assert_eq!(shell.toasts.len(), MAX_TOASTS, "queue is capped");
+        assert_eq!(
+            shell.toasts.front().map(String::as_str),
+            Some("toast 2"),
+            "oldest drop off the front"
+        );
+        shell.dismiss_oldest_toast();
+        assert_eq!(shell.toasts.front().map(String::as_str), Some("toast 3"));
+    }
+
+    #[test]
+    fn omnibox_suggestions_match_open_tabs_but_not_on_private() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.suggestion_visits = vec![Visit {
+            url: "https://visit.example/rust-book".to_owned(),
+            title: "Rust Book".to_owned(),
+            visited_at_ms: 1,
+        }];
+        let out = shell.current_suggestions("rust-book");
+        assert_eq!(out.len(), 1, "visit match surfaces: {out:?}");
+        assert_eq!(out[0].kind, "history");
+
+        // Private active tab: no suggestions at all (F21 rule).
+        shell.new_private_tab();
+        assert!(
+            shell.current_suggestions("rust-book").is_empty(),
+            "private queries never touch stored history"
+        );
+        assert!(shell.current_suggestions("  ").is_empty());
+    }
+
+    #[test]
+    fn find_bar_starts_hidden() {
+        let shell = BrowserShell::new_for_test(Session::starter());
+        assert!(!shell.find_visible, "find bar is closed at startup");
     }
 }

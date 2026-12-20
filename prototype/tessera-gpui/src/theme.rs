@@ -21,6 +21,34 @@
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{rgba, App, Hsla};
+use tessera_browser::core::SpaceColor;
+
+/// Per-Space window tint (Orbit `render_backdrop` pattern, adapted):
+/// a muted wash of the active Space's colour behind the glass
+/// chrome. Colours live here with every other raw value; light
+/// mode gets pale washes so text contrast is preserved.
+pub fn space_backdrop(color: SpaceColor, dark: bool) -> Hsla {
+    let value = match (color, dark) {
+        (SpaceColor::Amber, true) => 0x2B2118FF,
+        (SpaceColor::Teal, true) => 0x12262BFF,
+        (SpaceColor::Violet, true) => 0x1E1C33FF,
+        (SpaceColor::Amber, false) => 0xF2E7CFFF,
+        (SpaceColor::Teal, false) => 0xD8EBEEFF,
+        (SpaceColor::Violet, false) => 0xE3DEF4FF,
+    };
+    rgba(value).into()
+}
+
+/// Space colour dot shown beside each Space row (mode-independent
+/// mid-tone, readable on either glass ground).
+pub fn space_dot(color: SpaceColor) -> Hsla {
+    let value = match color {
+        SpaceColor::Amber => 0xD9A441FF,
+        SpaceColor::Teal => 0x2FA8A0FF,
+        SpaceColor::Violet => 0x8B7FD9FF,
+    };
+    rgba(value).into()
+}
 
 /// One glass palette expressed as roles, mapped onto `ThemeColor`
 /// fields by [`edit_roles`].

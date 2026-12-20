@@ -204,6 +204,75 @@ stop: keep egui, and instead do a visual-refresh pass on egui
    parity on the §3 checklist; each step lands as its own commit
    (`GPUI: ...`) on the same branch discipline as the F16 work.
 
+## 10. Echo/Orbit import (2026-12-21): docs, reference snapshot, live ports
+
+Owner-directed import of the local Echo and Orbit snapshots
+(license ruling: each snapshot's top-level `LICENSE` is
+authoritative for that snapshot; conflicting older README/Cargo
+metadata is outdated — recorded in both import indexes).
+
+1. **Docs (commit `870f8d8`).** Echo `docs/` (72 files) +
+   `DOWNLOADS_INTEGRATION.md` copied verbatim to
+   `docs/research/echo/`; Orbit `docs/` (16 files incl.
+   benchmarks) to `docs/research/orbit/`, each with a provenance
+   `README.md`. Research reference only.
+2. **Orbit UI reference snapshot (commit `9b94e75`).** 11 UI files
+   / 12,242 lines from Orbit `app/src` (style, window chrome, text
+   input, command bar, browser shell, downloads/page UI) copied
+   verbatim to `prototype/tessera-gpui/reference/orbit-ui/`,
+   outside `src/` so nothing compiles from it. Orbit's engine seam
+   (macOS OSR / Windows WebView2) differs from Tessera's CEF 158
+   child-HWND seam; agent/extensions/meeting/sync subsystems were
+   not imported (no AI/agent/MCP product features by rule).
+3. **Live ports into `prototype/tessera-gpui/src/shell.rs`**
+   (adapted to Tessera `Session`/`Engine`, keeping the frozen
+   focus/bounds/shutdown contracts):
+   - **Sidebar Pinned/Today sections** (Echo/Orbit model): pinned
+     tabs render under a "Pinned" header with a pin icon, the rest
+     under "Today"; identity stays by stable tab id.
+   - **Per-Space tint backdrop** (Orbit `render_backdrop`):
+     window ground carries the active Space's colour
+     (`theme::space_backdrop`, light/dark washes) plus a colour
+     dot per Space row (`theme::space_dot`).
+   - **Toast strips** (Orbit `show_toast`/`render_toast`): capped
+     stack under the toolbar with manual dismiss; download ends
+     earn a toast via the active-snapshot diff
+     (`note_download_changes`).
+   - **Sidebar download rows** (Orbit `downloads_ui`): live
+     `Engine::active_downloads` snapshot with percent/status and
+     pause/resume/cancel wired to the engine download actions.
+   - **Find bar** (Orbit `render_find_bar`): Ctrl+F toggle +
+     engine Find/CloseFind shortcuts, live search on typing,
+     Enter = next, Close stops finding
+     (`Engine::find_active`/`stop_finding_active`).
+   - **Omnibox suggestions** (Orbit command-bar ranking via
+     Tessera's shared `omnibox_suggestions`): read-only
+     history/bookmark caches loaded on omnibox focus
+     (`ProfileStore::open_read_only` — never creates/mutates the
+     DB), then open-tab matches; private tabs get none (F21).
+   - **Per-frame engine→session sync** (Orbit `render_open` and
+     egui both sync per frame; the spike synced only on
+     EngineWake): `sync_from_engine` now also runs inside
+     `render`, addressing the §9.3 item-1 session-URL-sync gap
+     behind the Forward/Back enablement failure.
+
+Gate (2026-12-21): spike fmt/clippy clean, spike tests 24/24
+(18 + 6 new), egui suite 154/154 unchanged, both release builds
+green (spike release 12m10s). Live isolated-profile launch
+(release binary, fresh `LOCALAPPDATA`): window opens titled
+"Tessera" and stays responsive; screenshot shows the Space
+colour dots (amber/teal/violet), the Today section header over
+the starter tabs, and the Amber Space backdrop tinting the
+chrome (full-strength ground, stronger than Orbit's 0–30%
+strength dial — visual delta noted, not a gate item). WM_CLOSE
+exits cleanly with zero Tessera processes remaining and empty
+stderr. Not driven this run: web navigation/find/downloads
+(prior Task-4 session proved the CEF child load; these ports
+are unit-proven surfaces on the same seam).
+Verdict unchanged: **CONDITIONAL NO-GO** — these ports add
+surfaces, they do not close the §9.3 live gaps (CJK IME,
+page-click typing, live dialogs, DPI/150%, sandbox bundle).
+
 Verification per step: `cargo fmt --check`, `cargo clippy
 --offline --all-targets -- -D warnings`, `cargo test --offline`
 (keep the 150-test core/engine suite green throughout; UI tests via
