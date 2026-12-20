@@ -249,6 +249,52 @@ driven with the gpui-kit driver feature, screenshots via OS capture):
 | JS/permission/context/protocol prompts | NOT PERFORMED live | Queue + minimal strip UI + `answer_*` wiring implemented and unit-tested; no page dialog driven |
 | Clean shutdown, no orphans | PASS with concern | WM_CLOSE and driver quit both exit; zero tessera processes remain. Concern: with a live browser, engine shutdown used the 5s timeout fallback (`1 CEF browser(s) did not close in time; exiting without CEF shutdown`, exit 0) instead of completing `cef::shutdown()` — same racy path documented for egui |
 
+### Fix round 1 (2026-12-21, controller-verified)
+
+Code fixes landed and independently verified (spike tests 15/15, egui
+suite 153/153, fmt/clippy clean both crates):
+
+- Finding C: ContextMenu "Dismiss" now cancels (`approve=false` →
+  `answer_context_menu(.., None)`), never command `0`. Regression test
+  `context_menu_dismiss_button_cancels_instead_of_command_zero`.
+- Finding D: `NewPrivateTab` now creates a genuinely private tab
+  (`Session::new_private_tab` + `engine.set_tab_private` before
+  reconcile), exiting omnibox edit mode. Regression test
+  `new_private_tab_creates_private_active_tab`.
+- Finding B diagnosis + fix: GPUI destroys the platform window before
+  the root entity drops, so Drop-time shutdown destroyed a dead HWND
+  and `on_before_close` never fired (the 5s fallback). Shutdown now
+  runs from `on_window_should_close` / `on_app_quit` hooks while the
+  HWND is alive (`shutdown_engine`, idempotent via `Option::take`;
+  Drop remains last resort). Controller live re-check: WM_CLOSE exit
+  in ~1s, no fallback message, zero processes remaining — graceful
+  `cef::shutdown()` path now evidenced on the WM_CLOSE route. Driver
+  `quit` still leaves the window up until WM_CLOSE (observed: driver
+  quit + explicit WM_CLOSE needed; both end clean).
+
+Remaining live gaps after genuine driver attempts (controller waiver
+for Task 5 adjudication — these stay FAIL/PARTIAL inputs, not passes):
+
+- Forward: NOT PERFORMED live. Driver `alt-right` was accepted but
+  Back/Forward stayed disabled in a driver session because the
+  session URL never synced from the engine (Back disabled after
+  typing `https://example.com` + Enter in that session, unlike the
+  Task 4 screenshot session). Root cause not isolated headlessly;
+  session history logic itself is unit-tested.
+- Tab create/close/switch live: PARTIAL. Driver Ctrl+T/Ctrl+W
+  accepted and shell stayed responsive; sidebar activation remains
+  unit-tested only.
+- CJK IME: NOT PERFORMED. CJK TIPs are registered on this host but
+  the user preload is en-US only and no IME composition automation
+  was available; driver typing bypasses composition by design.
+- Page-click focus: NOT PERFORMED live (native child cannot be
+  clicked by the driver; foreground-check heuristic remains
+  disclosed spike-grade).
+- Live dialogs: NOT PERFORMED. Queue/strip/`answer_*` wiring is
+  implemented and unit-tested; no page dialog was driven.
+- `cef.rs` duplicate `panes.iter().find` removed (reviewer Minor,
+  folded into this round).
+
 Engine change beyond the spike crate: `cef.rs` reconcile now also
 records the active pane's bounds into its `SharedState` (previously
 only egui's `paint_active_content` wrote them, from the same map).

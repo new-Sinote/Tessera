@@ -843,15 +843,14 @@ impl CefEngine {
         if let Some(focused) = active_id {
             if let Some((_, bounds, _)) = panes.iter().find(|(id, _, _)| *id == focused) {
                 self.pane_bounds.insert(focused, *bounds);
-            }
-            // GPUI shells have no egui paint pass to supply the focused
-            // pane's bounds (`paint_active_content` writes them every
-            // egui frame from this same map), so record the active
-            // pane's rect into its SharedState here as well. For the
-            // egui shell this writes the identical value paint would
-            // write; the apply task at the end of reconcile moves the
-            // child exactly as the paint-driven path does.
-            if let Some((_, bounds, _)) = panes.iter().find(|(id, _, _)| *id == focused) {
+                // GPUI shells have no egui paint pass to supply the
+                // focused pane's bounds (`paint_active_content` writes
+                // them every egui frame from this same map), so record
+                // the active pane's rect into its SharedState here as
+                // well. For the egui shell this writes the identical
+                // value paint would write; the apply task at the end
+                // of reconcile moves the child exactly as the
+                // paint-driven path does.
                 if let Some(tab) = self.tabs.get(&focused) {
                     let mut state = lock_state(&tab.shared);
                     if state.bounds != Some(*bounds) {

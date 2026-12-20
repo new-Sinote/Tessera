@@ -197,6 +197,52 @@ enum PendingPrompt {
     Protocol(ProtocolConsentEvent),
 }
 
+/// Strip buttons for one prompt: a primary button and an optional
+/// dismiss button, each with its `answer_front_prompt` polarity.
+/// Pure so the mapping is unit-testable without a window (finding C).
+struct PromptButtons {
+    primary_label: &'static str,
+    primary_approve: bool,
+    dismiss_label: Option<&'static str>,
+}
+
+/// Button mapping per prompt kind. The context menu has no affirmative
+/// item choice in the spike, so its single "Dismiss" button must
+/// cancel (`approve = false` → `answer_context_menu(.., None)`),
+/// never send command 0.
+fn prompt_buttons(prompt: &PendingPrompt) -> PromptButtons {
+    match prompt {
+        PendingPrompt::Js(event) => PromptButtons {
+            primary_label: if matches!(event.kind, JsDialogKind::BeforeUnload { .. }) {
+                "Leave"
+            } else {
+                "OK"
+            },
+            primary_approve: true,
+            dismiss_label: Some(if matches!(event.kind, JsDialogKind::Alert) {
+                "Dismiss"
+            } else {
+                "Cancel"
+            }),
+        },
+        PendingPrompt::Permission(_) => PromptButtons {
+            primary_label: "Allow",
+            primary_approve: true,
+            dismiss_label: Some("Block"),
+        },
+        PendingPrompt::ContextMenu(_) => PromptButtons {
+            primary_label: "Dismiss",
+            primary_approve: false,
+            dismiss_label: None,
+        },
+        PendingPrompt::Protocol(_) => PromptButtons {
+            primary_label: "Open",
+            primary_approve: true,
+            dismiss_label: Some("Block"),
+        },
+    }
+}
+
 /// The GPUI shell: session state, sidebar visibility, omnibox entity,
 /// measured page-area bounds, prompts, focus transfer, and the CEF
 /// engine (constructed in `create_engine`; `None` when wiring failed).
@@ -212,6 +258,9 @@ pub struct BrowserShell {
     measured_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     window_scale_factor: f32,
     _omnibox_subscription: Option<Subscription>,
+    /// Keeps the `on_app_quit` observer registered (finding B): engine
+    /// shutdown runs there, before GPUI clears its windows.
+    _on_app_quit_subscription: Option<Subscription>,
     focus: FocusTransfer,
     /// Root focus handle: gives the shell a focused element in the
     /// `BrowserShell` key context even when no chrome widget is
@@ -291,6 +340,7 @@ impl BrowserShell {
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
             _omnibox_subscription: Some(subscription),
+            _on_app_quit_subscription: None,
             focus: FocusTransfer::new(),
             root_focus: Some(cx.focus_handle()),
             parent_hwnd: None,
@@ -323,6 +373,7 @@ impl BrowserShell {
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
             _omnibox_subscription: None,
+            _on_app_quit_subscription: None,
             focus: FocusTransfer::new(),
             root_focus: None,
             parent_hwnd: None,
@@ -376,6 +427,31 @@ impl BrowserShell {
         self.engine = Some(Engine::with_parent_hwnd(hwnd, &waker)?);
         self.parent_hwnd = Some(hwnd);
         self.reconcile_engine();
+
+        // Finding B (graceful shutdown): GPUI destroys the platform
+        // window before the root entity drops, so a Drop-time
+        // `engine.shutdown()` would `DestroyWindow` an already-dead
+        // HWND and CEF's `on_before_close` (which clears
+        // `open_browsers`) would never fire — the 5s fallback exit.
+        // Mirror the egui runtime instead: run engine shutdown from
+        // hooks that fire while the top-level window is still alive:
+        // `on_window_should_close` for a window close (WM_CLOSE) and
+        // `on_app_quit` for an app quit (GPUI runs quit observers
+        // before clearing windows; the observer body runs
+        // synchronously, the 200ms SHUTDOWN_TIMEOUT only bounds the
+        // returned future). `Drop` remains the last-resort path.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, {
+            let weak = weak.clone();
+            move |_window, app| {
+                let _ = weak.update(app, |shell, _cx| shell.shutdown_engine());
+                true
+            }
+        });
+        self._on_app_quit_subscription = Some(cx.on_app_quit(|shell, _cx| {
+            shell.shutdown_engine();
+            std::future::ready(())
+        }));
         Ok(())
     }
 
@@ -504,8 +580,12 @@ impl BrowserShell {
     ) {
         match shortcut {
             ShellShortcut::FocusOmnibox => self.focus_omnibox(window, cx),
-            ShellShortcut::NewTab | ShellShortcut::NewPrivateTab => {
+            ShellShortcut::NewTab => {
                 self.new_tab();
+                self.sync_omnibox_to_active_tab(window, cx);
+            }
+            ShellShortcut::NewPrivateTab => {
+                self.new_private_tab();
                 self.sync_omnibox_to_active_tab(window, cx);
             }
             ShellShortcut::CloseTab => {
@@ -657,6 +737,19 @@ impl BrowserShell {
 
     pub fn new_tab(&mut self) -> u64 {
         let id = self.session.new_tab();
+        self.omnibox_editing = false;
+        self.reconcile_engine();
+        id
+    }
+
+    /// Opens a genuinely private tab (finding D): session marks it
+    /// private and the engine is told before reconcile can create its
+    /// browser (mirrors the popup path's `set_tab_private` ordering).
+    pub fn new_private_tab(&mut self) -> u64 {
+        let id = self.session.new_private_tab();
+        if let Some(engine) = &mut self.engine {
+            engine.set_tab_private(id);
+        }
         self.omnibox_editing = false;
         self.reconcile_engine();
         id
@@ -1025,7 +1118,7 @@ impl BrowserShell {
         let Some(prompt) = self.pending_prompts.front() else {
             return div().into_any_element();
         };
-        let (text, approve_label, dismiss_label, show_dismiss) = match prompt {
+        let text = match prompt {
             PendingPrompt::Js(event) => {
                 let verb = match event.kind {
                     JsDialogKind::Alert => "Page says",
@@ -1033,20 +1126,7 @@ impl BrowserShell {
                     JsDialogKind::Prompt => "Page prompts (answers with its default text)",
                     JsDialogKind::BeforeUnload { .. } => "Page asks to leave",
                 };
-                (
-                    format!("{verb}: {} ({})", event.message, event.origin),
-                    if matches!(event.kind, JsDialogKind::BeforeUnload { .. }) {
-                        "Leave"
-                    } else {
-                        "OK"
-                    },
-                    if matches!(event.kind, JsDialogKind::Alert) {
-                        "Dismiss"
-                    } else {
-                        "Cancel"
-                    },
-                    true,
-                )
+                format!("{verb}: {} ({})", event.message, event.origin)
             }
             PendingPrompt::Permission(event) => {
                 let names = if event.media {
@@ -1054,12 +1134,7 @@ impl BrowserShell {
                 } else {
                     tessera_browser::engine::permission_names(event.permissions)
                 };
-                (
-                    format!("Allow {} on {}?", names.join(", "), event.origin),
-                    "Allow",
-                    "Block",
-                    true,
-                )
+                format!("Allow {} on {}?", names.join(", "), event.origin)
             }
             PendingPrompt::ContextMenu(event) => {
                 let target = if event.link_url.is_empty() {
@@ -1067,15 +1142,13 @@ impl BrowserShell {
                 } else {
                     event.link_url.clone()
                 };
-                (format!("Page menu: {target}"), "Dismiss", "Dismiss", false)
+                format!("Page menu: {target}")
             }
-            PendingPrompt::Protocol(event) => (
-                format!("Open {} with {}?", event.url, event.app_label),
-                "Open",
-                "Block",
-                true,
-            ),
+            PendingPrompt::Protocol(event) => {
+                format!("Open {} with {}?", event.url, event.app_label)
+            }
         };
+        let buttons = prompt_buttons(prompt);
         h_flex()
             .items_center()
             .gap_2()
@@ -1094,11 +1167,11 @@ impl BrowserShell {
             )
             .child(Self::prompt_button(
                 "prompt-approve",
-                approve_label,
+                buttons.primary_label,
                 cx,
-                true,
+                buttons.primary_approve,
             ))
-            .when(show_dismiss, |this| {
+            .when_some(buttons.dismiss_label, |this, dismiss_label| {
                 this.child(Self::prompt_button(
                     "prompt-dismiss",
                     dismiss_label,
@@ -1170,17 +1243,28 @@ impl BrowserShell {
     }
 }
 
-impl Drop for BrowserShell {
-    fn drop(&mut self) {
-        // Mark shutdown first so engine wake failures during teardown
-        // are not logged as errors (mirrors the egui Runtime drop).
-        // Engine shutdown destroys the GPUI parent HWND, which is what
-        // drives CEF's on_before_close per browser; it runs on this
-        // (GPUI main) thread exactly as it ran on the winit thread.
+impl BrowserShell {
+    /// Runs the CEF shutdown sequence (finding B). Idempotent via
+    /// `Option::take`: first caller (should-close hook, quit hook, or
+    /// Drop) does the work; later callers find no engine. Marks
+    /// shutdown first so engine wake failures during teardown are not
+    /// logged as errors (mirrors the egui Runtime drop). Engine
+    /// shutdown posts close tasks, destroys the top-level parent
+    /// HWND (which drives CEF's `on_before_close`), waits for
+    /// browsers to close, then calls `cef::shutdown()` — it must run
+    /// while the parent HWND is still alive, hence the hooks in
+    /// `create_engine`; Drop is only the fallback.
+    fn shutdown_engine(&mut self) {
         self.engine_shutting_down.store(true, Ordering::Release);
         if let Some(mut engine) = self.engine.take() {
             engine.shutdown();
         }
+    }
+}
+
+impl Drop for BrowserShell {
+    fn drop(&mut self) {
+        self.shutdown_engine();
     }
 }
 
@@ -1518,6 +1602,67 @@ mod tests {
         focus.omnibox_focused();
         focus.on_blur();
         assert_eq!(focus.owner(), FocusOwner::Chrome);
+    }
+
+    #[test]
+    fn context_menu_dismiss_button_cancels_instead_of_command_zero() {
+        // Regression (fix round 1, finding C): the context-menu strip's
+        // only button was labelled "Dismiss" but passed approve=true,
+        // which answer_front_prompt maps to Some(0) — an affirmative
+        // menu command. Dismiss must cancel (false → None).
+        let buttons = prompt_buttons(&PendingPrompt::ContextMenu(ContextMenuEvent {
+            request_id: 1,
+            tab_id: 2,
+            x: 0,
+            y: 0,
+            link_url: "https://example.com/".to_owned(),
+            unfiltered_link_url: String::new(),
+            source_url: String::new(),
+            page_url: "https://example.com/".to_owned(),
+            selection_text: String::new(),
+            is_editable: false,
+            can_undo: false,
+            can_redo: false,
+            can_cut: false,
+            can_copy: false,
+            can_paste: false,
+            can_delete: false,
+            can_select_all: false,
+        }));
+        assert_eq!(buttons.primary_label, "Dismiss");
+        assert!(
+            !buttons.primary_approve,
+            "menu Dismiss must answer false (cancel), never command 0"
+        );
+        assert_eq!(buttons.dismiss_label, None, "menu has a single button");
+
+        // Affirmative prompts keep approve=true on their primary button.
+        let js = prompt_buttons(&PendingPrompt::Js(JsDialogEvent {
+            request_id: 3,
+            tab_id: 2,
+            kind: JsDialogKind::Confirm,
+            message: "sure?".to_owned(),
+            default_text: String::new(),
+            origin: "https://example.com".to_owned(),
+        }));
+        assert!(js.primary_approve, "confirm OK stays affirmative");
+        assert_eq!(js.dismiss_label, Some("Cancel"));
+    }
+
+    #[test]
+    fn new_private_tab_creates_private_active_tab() {
+        // Regression (fix round 1, finding D): NewPrivateTab must
+        // never silently downgrade to a normal tab.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.omnibox_editing = true;
+        let id = shell.new_private_tab();
+        let active = shell
+            .session
+            .active_tab()
+            .expect("private tab becomes active");
+        assert_eq!(active.id, id);
+        assert!(active.private, "new private tab is marked private");
+        assert!(!shell.omnibox_editing, "new private tab exits edit mode");
     }
 
     #[test]
