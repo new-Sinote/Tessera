@@ -2,7 +2,12 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cef::{MediaAccessCallback, PermissionPromptCallback};
+use cef::rc::Rc;
+use cef::{
+    wrap_permission_handler, Browser, CefString, Frame, ImplMediaAccessCallback,
+    ImplPermissionHandler, ImplPermissionPromptCallback, MediaAccessCallback, PermissionHandler,
+    PermissionPromptCallback, PermissionRequestResult, WrapPermissionHandler,
+};
 
 use crate::engine::{PermissionPromptEvent, UiWaker};
 
@@ -147,4 +152,134 @@ pub(super) fn begin_permission_prompt(
         return false;
     }
     true
+}
+
+wrap_permission_handler! {
+    pub(super) struct CefPermissionHandler {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            let origin = requesting_origin
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            if permission_probe_enabled() {
+                eprintln!(
+                    "PERMISSION_PROBE media tab={} origin={} mask={requested_permissions}",
+                    self.tab_id, origin,
+                );
+            }
+            let Some(callback_ref) = callback else {
+                // No callback to complete: defer to CEF default handling
+                // (Alloy denies) instead of claiming we handled it.
+                return 0;
+            };
+            let fallback = callback_ref.clone();
+            let begun = begin_permission_prompt(
+                &self.shared,
+                &self.waker,
+                PermissionPromptEvent {
+                    request_id: 0,
+                    tab_id: self.tab_id,
+                    origin: origin.clone(),
+                    permissions: requested_permissions,
+                    media: true,
+                },
+                None,
+                PermissionCallback::Media(callback_ref.clone()),
+            );
+            if !begun {
+                // Deny by default: already-pending prompt, shutdown, or a
+                // dead shell loop. Never fall through to CEF default
+                // handling (return 0) — Alloy would deny too, but silently.
+                fallback.cancel();
+            }
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            let origin = requesting_origin
+                .map(CefString::to_string).unwrap_or_default();
+            if permission_probe_enabled() {
+                eprintln!(
+                    "PERMISSION_PROBE prompt tab={} prompt_id={prompt_id} origin={} mask={requested_permissions}",
+                    self.tab_id, origin,
+                );
+            }
+            let Some(callback_ref) = callback else {
+                return 0;
+            };
+            let fallback = callback_ref.clone();
+            let begun = begin_permission_prompt(
+                &self.shared,
+                &self.waker,
+                PermissionPromptEvent {
+                    request_id: 0,
+                    tab_id: self.tab_id,
+                    origin: origin.clone(),
+                    permissions: requested_permissions,
+                    media: false,
+                },
+                Some(prompt_id),
+                PermissionCallback::Prompt(callback_ref.clone()),
+            );
+            if !begun {
+                fallback.cont(PermissionRequestResult::DENY);
+            }
+            1
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            result: PermissionRequestResult,
+        ) {
+            if permission_probe_enabled() {
+                eprintln!(
+                    "PERMISSION_PROBE dismiss tab={} prompt_id={prompt_id} result={result:?}",
+                    self.tab_id
+                );
+            }
+            // CEF dismissed it itself (navigation/closure): drop the
+            // stored callback without cont and dismiss the shell prompt.
+            let request_id = {
+                let mut callbacks = lock_permission_callbacks();
+                // prompt_id scope is undocumented; match this handler's
+                // own tab as well so a same-id prompt in another tab can
+                // never be removed by mistake.
+                let found = callbacks
+                    .iter()
+                    .find(|(_, entry)| {
+                        entry.cef_prompt_id == Some(prompt_id) && entry.tab_id == self.tab_id
+                    })
+                    .map(|(id, _)| *id);
+                if let Some(id) = found {
+                    callbacks.remove(&id);
+                }
+                found
+            };
+            if let Some(request_id) = request_id {
+                refresh_tab_suspension(self.tab_id, &self.shared);
+                self.waker.permission_cancelled(request_id);
+            }
+        }
+    }
 }
