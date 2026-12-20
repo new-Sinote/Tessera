@@ -1339,6 +1339,15 @@ impl TesseraApp {
                         &mut self.settings.privacy.block_fingerprinting,
                         true,
                     );
+                    row_separator(ui, p);
+                    toggle_row(
+                        ui,
+                        p,
+                        "Send crash reports",
+                        "Off by default. When on, Tessera shows you the exact (redacted) report before anything is sent — URLs and credentials are removed first. Crash dumps always stay on this machine first.",
+                        &mut self.settings.privacy.crash_reporting,
+                        true,
+                    );
                 });
                 ui.add_space(16.0);
                 // S5: complete network-activity inventory. Every row

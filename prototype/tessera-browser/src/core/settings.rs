@@ -71,6 +71,9 @@ pub struct PrivacySettings {
     pub block_third_party_cookies: bool,
     pub https_first: bool,
     pub block_fingerprinting: bool,
+    /// S8: crash-report opt-in. Default off; enabling it permits
+    /// the (future) upload flow only after a per-report preview.
+    pub crash_reporting: bool,
 }
 
 impl Default for PrivacySettings {
@@ -80,6 +83,7 @@ impl Default for PrivacySettings {
             block_third_party_cookies: true,
             https_first: true,
             block_fingerprinting: true,
+            crash_reporting: false,
         }
     }
 }

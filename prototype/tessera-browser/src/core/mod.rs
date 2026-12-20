@@ -4,6 +4,7 @@
 //! and `storage` submodules are the I/O boundary: JSON settings and the
 //! SQLite profile store, both touched only on the main (UI) thread.
 
+pub mod crash;
 pub mod i18n;
 pub mod network;
 pub mod protocol;
