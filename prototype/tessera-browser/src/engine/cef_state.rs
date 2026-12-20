@@ -4,13 +4,10 @@
 //! the typed load-failure classification (F7) and the single modal
 //! owner (F10) are pure value types with no FFI or thread affinity.
 //!
-//! `CefState` is the engine-owned home created by `CefEngine::new`.
-//! The CEF callback registries now live here (F16 slice 1): the
-//! existing free functions in the owning `cef::*` modules delegate to
-//! the process-wide `CefState` from `process_state()`, so handler
-//! constructors and call sites are unchanged. Threading an
-//! `Arc<CefState>` through every handler constructor is a later
-//! slice; the lifecycle globals move here after that.
+//! `CefState` is the engine-owned home created by `CefEngine::new`:
+//! one `Arc<CefState>` is held by the engine and cloned into every
+//! CEF handler and task, so the registries live exactly as long as
+//! the engine. There is no process-wide provider.
 
 /// Typed load failure (F7): classified from CEF error codes so the
 /// shell can show a plain-language error page per failure mode.
@@ -164,7 +161,7 @@ impl ModalOwner {
 }
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
 use super::cef::context_menu::ContextMenuRegistry;
 use super::cef::contexts::ContextRegistry;
@@ -196,11 +193,9 @@ pub(crate) struct LifecycleCounters {
     pub(crate) shutting_down: AtomicBool,
 }
 
-/// Engine-owned state container (F16). Created by `CefEngine::new`
-/// and held for the engine's lifetime; the registry fields are also
-/// reachable process-wide via `process_state()` (F16 slice 1) so the
-/// existing free-function registry accessors delegate here without
-/// handler-constructor changes.
+/// Engine-owned state container (F16). Created once by
+/// `CefEngine::new` and held in an `Arc` for the engine's lifetime;
+/// handlers and tasks receive clones of that `Arc`.
 pub(crate) struct CefState {
     pub(crate) js_dialogs: JsDialogRegistry,
     pub(crate) permissions: PermissionRegistry,
@@ -230,19 +225,6 @@ impl Default for CefState {
             next_request_id: AtomicU64::new(1),
         }
     }
-}
-
-/// Process-wide `CefState` (F16 slice 1): the single instance every
-/// delegated registry accessor reaches. `CefEngine` holds an `Arc`
-/// clone of this same instance.
-static PROCESS_STATE: OnceLock<Arc<CefState>> = OnceLock::new();
-
-pub(crate) fn process_state() -> &'static CefState {
-    PROCESS_STATE.get_or_init(|| Arc::new(CefState::default()))
-}
-
-pub(crate) fn process_state_arc() -> Arc<CefState> {
-    Arc::clone(PROCESS_STATE.get_or_init(|| Arc::new(CefState::default())))
 }
 
 #[cfg(test)]

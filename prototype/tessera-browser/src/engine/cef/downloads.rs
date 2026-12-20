@@ -3,15 +3,15 @@ use std::sync::{Arc, Mutex};
 
 use cef::rc::Rc;
 use cef::{
-    post_task, wrap_download_handler, BeforeDownloadCallback, Browser, CefString, DownloadHandler,
+    wrap_download_handler, BeforeDownloadCallback, Browser, CefString, DownloadHandler,
     DownloadItem, DownloadItemCallback, ImplBeforeDownloadCallback, ImplDownloadHandler,
-    ImplDownloadItem, ThreadId, WrapDownloadHandler,
+    ImplDownloadItem, WrapDownloadHandler,
 };
 use url::Url;
 
 use super::{
     download_probe_enabled, lock_state, sanitize_download_name, url_scheme, userfree_to_string,
-    DownloadActionTask, SharedState, UiWaker,
+    SharedState, UiWaker,
 };
 
 /// R0 #3 download policy outcome for one download.
@@ -259,21 +259,26 @@ impl DownloadRegistry {
         self.lock_finals().retain(|key, _| key.0 != tab_id);
         self.lock_active().retain(|key, _| key.0 != tab_id);
     }
+
+    pub(crate) fn take_records(&self) -> Vec<crate::core::storage::DownloadRecord> {
+        std::mem::take(&mut *self.lock_records())
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<ActiveDownload> {
+        self.lock_active()
+            .iter()
+            .map(|(&(tab_id, id), (record, _))| ActiveDownload {
+                tab_id,
+                id,
+                record: record.clone(),
+            })
+            .collect()
+    }
 }
 
 pub(crate) type ReservedDownloadKey = (u64, u32);
 pub(crate) type ReservedDownloads =
     HashMap<ReservedDownloadKey, (std::path::PathBuf, std::time::SystemTime)>;
-
-pub(super) fn lock_download_records(
-) -> std::sync::MutexGuard<'static, Vec<crate::core::storage::DownloadRecord>> {
-    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().downloads.records)
-}
-
-/// Drain queued terminal download records (called on the main thread).
-pub fn take_download_records() -> Vec<crate::core::storage::DownloadRecord> {
-    std::mem::take(&mut *lock_download_records())
-}
 
 /// In-progress download snapshot for the downloads page (R3):
 /// owning tab, CEF download id, latest record + live callback.
@@ -285,34 +290,6 @@ pub struct ActiveDownload {
 
 pub(crate) type ActiveDownloads =
     HashMap<(u64, u32), (crate::core::storage::DownloadRecord, DownloadItemCallback)>;
-
-pub(super) fn lock_download_active() -> std::sync::MutexGuard<'static, ActiveDownloads> {
-    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().downloads.active)
-}
-
-/// Snapshot of in-progress downloads (called on the main thread).
-pub fn active_downloads() -> Vec<ActiveDownload> {
-    lock_download_active()
-        .iter()
-        .map(|(&(tab_id, id), (record, _))| ActiveDownload {
-            tab_id,
-            id,
-            record: record.clone(),
-        })
-        .collect()
-}
-
-/// Cancel/pause/resume an in-progress download (called on the main
-/// thread; the CEF callback itself runs on the UI thread via task).
-pub fn download_action(tab_id: u64, id: u32, action: DownloadAction) {
-    let mut task = DownloadActionTask::new(
-        tab_id,
-        id,
-        action as i32,
-        crate::engine::cef_state::process_state_arc(),
-    );
-    let _ = post_task(ThreadId::UI, Some(&mut task));
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum DownloadAction {

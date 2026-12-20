@@ -86,20 +86,3 @@ impl PopupRegistry {
         shared
     }
 }
-
-pub(super) fn lock_popup_shared_states(
-) -> std::sync::MutexGuard<'static, HashMap<u64, Arc<Mutex<SharedState>>>> {
-    crate::engine::cef_state::lock(
-        &crate::engine::cef_state::process_state()
-            .popups
-            .shared_states,
-    )
-}
-
-/// Take a registered popup state for shell adoption (reconcile), also
-/// dropping its pending-popup bookkeeping.
-pub(super) fn take_popup_shared(tab_id: u64) -> Option<Arc<Mutex<SharedState>>> {
-    crate::engine::cef_state::process_state()
-        .popups
-        .take_shared(tab_id)
-}

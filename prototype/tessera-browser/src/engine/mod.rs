@@ -612,19 +612,22 @@ impl Engine {
 
     /// Snapshot of in-progress downloads for the downloads page.
     pub fn active_downloads(&self) -> Vec<cef::ActiveDownload> {
-        cef::active_downloads()
+        self.inner.active_downloads()
     }
 
     pub fn download_cancel(&self, tab_id: u64, id: u32) {
-        cef::download_action(tab_id, id, cef::DownloadAction::Cancel);
+        self.inner
+            .download_action(tab_id, id, cef::DownloadAction::Cancel);
     }
 
     pub fn download_pause(&self, tab_id: u64, id: u32) {
-        cef::download_action(tab_id, id, cef::DownloadAction::Pause);
+        self.inner
+            .download_action(tab_id, id, cef::DownloadAction::Pause);
     }
 
     pub fn download_resume(&self, tab_id: u64, id: u32) {
-        cef::download_action(tab_id, id, cef::DownloadAction::Resume);
+        self.inner
+            .download_action(tab_id, id, cef::DownloadAction::Resume);
     }
 
     /// Mark a tab private before its browser is created (R1 #10).

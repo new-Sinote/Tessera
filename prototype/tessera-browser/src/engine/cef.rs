@@ -77,21 +77,18 @@ pub(super) use self::context_menu::userfree_to_string;
 use self::creation::{
     apply_needed, apply_tab_window, create_browser, focus_parent_window, post_apply_task,
 };
-pub use self::downloads::{
-    active_downloads, download_action, take_download_records, ActiveDownload, DownloadAction,
-};
 #[cfg(test)]
 use self::downloads::{
     download_extension_risky, download_policy, download_scheme_allowed, finalize_download_file,
     remove_zero_byte_reserved, reserve_download_temp, temp_download_name, unique_download_path,
     DownloadPolicy,
 };
+pub use self::downloads::{ActiveDownload, DownloadAction};
 use self::handlers::CefClient;
 #[cfg(test)]
 use self::init::devtools_gate;
 use self::init::ensure_initialized;
 pub use self::init::{devtools_enabled, preflight, set_sandbox_info};
-use self::popup::{lock_popup_shared_states, take_popup_shared};
 use self::request::url_scheme;
 #[cfg(test)]
 use self::request::{
@@ -434,16 +431,15 @@ pub struct CefEngine {
     window_title: String,
     last_focus_epoch: u64,
     shutting_down: bool,
-    /// Engine-owned state (F16): the process-wide `CefState` (see
-    /// cef_state docs); handlers reach it via `process_state()` this
-    /// slice, so the field is not read yet.
-    #[allow(dead_code)]
+    /// Engine-owned state (F16): created once in `new` and cloned
+    /// into every handler and task; see `cef_state` docs.
     state: Arc<super::cef_state::CefState>,
 }
 
 impl CefEngine {
     pub fn new(window: Rc<Window>, waker: UiWaker) -> Result<Self, String> {
-        ensure_initialized()?;
+        let state = Arc::new(super::cef_state::CefState::default());
+        ensure_initialized(&state)?;
         let handle = window
             .window_handle()
             .map_err(|error| format!("window handle unavailable: {error}"))?;
@@ -451,6 +447,14 @@ impl CefEngine {
             return Err("CEF requires a Win32 window".to_owned());
         };
         let parent_hwnd = win32.hwnd.get();
+        #[cfg(debug_assertions)]
+        {
+            static ENGINE_CREATED: AtomicBool = AtomicBool::new(false);
+            debug_assert!(
+                !ENGINE_CREATED.swap(true, Ordering::Relaxed),
+                "only one CefEngine may be constructed per process"
+            );
+        }
         Ok(Self {
             window,
             parent_hwnd,
@@ -465,7 +469,7 @@ impl CefEngine {
             window_title: "Tessera".to_owned(),
             last_focus_epoch: 0,
             shutting_down: false,
-            state: super::cef_state::process_state_arc(),
+            state,
         })
     }
 
@@ -637,7 +641,7 @@ impl CefEngine {
         // from the start, closing the session tab drops it normally.
         for id in valid_tabs {
             if !self.tabs.contains_key(id) {
-                if let Some(shared) = take_popup_shared(*id) {
+                if let Some(shared) = self.state.popups.take_shared(*id) {
                     if self.take_pending_private(*id) {
                         lock_state(&shared).private = true;
                     }
@@ -655,7 +659,7 @@ impl CefEngine {
         // tombstone a moment early; the page load that triggers self-close
         // takes longer than the immediate waker wakeup in practice.
         let candidates: Vec<(u64, Arc<Mutex<SharedState>>)> = {
-            let states = lock_popup_shared_states();
+            let states = self.state.popups.lock_shared_states();
             states
                 .iter()
                 .filter(|(id, _)| !valid_tabs.contains(id))
@@ -677,7 +681,7 @@ impl CefEngine {
             .map(|(id, _)| id)
             .collect();
         if !tombstoned.is_empty() {
-            let mut states = lock_popup_shared_states();
+            let mut states = self.state.popups.lock_shared_states();
             for id in tombstoned {
                 states.remove(&id);
             }
@@ -707,7 +711,7 @@ impl CefEngine {
                         // exists; `create_posted` is preset so the create path
                         // below stays out of the way). Fresh tabs get a new
                         // state seeded with the session URL as expected.
-                        let shared = take_popup_shared(tab_id).unwrap_or_else(|| {
+                        let shared = self.state.popups.take_shared(tab_id).unwrap_or_else(|| {
                             Arc::new(Mutex::new(SharedState {
                                 expected_url: Some(parsed.to_string()),
                                 last_session_url: Some(parsed.to_string()),
@@ -815,7 +819,10 @@ impl CefEngine {
                 continue;
             }
             if !self.tabs.contains_key(pane_id) {
-                let shared = take_popup_shared(*pane_id)
+                let shared = self
+                    .state
+                    .popups
+                    .take_shared(*pane_id)
                     .unwrap_or_else(|| Arc::new(Mutex::new(SharedState::default())));
                 if let Some(index) = self
                     .pending_expected_urls
@@ -905,7 +912,18 @@ impl CefEngine {
     }
 
     pub fn take_download_records(&mut self) -> Vec<crate::core::storage::DownloadRecord> {
-        take_download_records()
+        self.state.downloads.take_records()
+    }
+
+    pub fn active_downloads(&self) -> Vec<ActiveDownload> {
+        self.state.downloads.snapshot()
+    }
+
+    /// Cancel/pause/resume an in-progress download (called on the main
+    /// thread; the CEF callback itself runs on the UI thread via task).
+    pub fn download_action(&self, tab_id: u64, id: u32, action: DownloadAction) {
+        let mut task = DownloadActionTask::new(tab_id, id, action as i32, Arc::clone(&self.state));
+        let _ = post_task(ThreadId::UI, Some(&mut task));
     }
 
     pub fn sync_active_view(&mut self) -> Option<ActiveViewState> {

@@ -96,7 +96,7 @@ pub fn devtools_enabled() -> bool {
     })
 }
 
-pub(super) fn ensure_initialized() -> Result<(), String> {
+pub(super) fn ensure_initialized(state: &crate::engine::cef_state::CefState) -> Result<(), String> {
     let result = INIT.get_or_init(|| {
         pin_api_version();
         let cache_dir = cef_cache_dir();
@@ -106,9 +106,7 @@ pub(super) fn ensure_initialized() -> Result<(), String> {
         write_crash_reporter_config();
         // Parse/load the adblock engine once (serialized cache in the
         // CEF cache dir; EasyList parse is ~100ms, paid at startup).
-        let _ = crate::engine::cef_state::process_state()
-            .adblock
-            .ensure_loaded(&cache_dir);
+        let _ = state.adblock.ensure_loaded(&cache_dir);
 
         let settings = Settings {
             // Sandbox builds (bootstrap.exe + client DLL) run with the
