@@ -12,6 +12,7 @@ pub mod app;
 pub mod core;
 pub mod engine;
 pub mod gl_context;
+pub mod overlay_spike;
 pub mod platform;
 pub mod theme;
 pub mod ui;

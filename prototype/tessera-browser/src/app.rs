@@ -21,8 +21,9 @@ use std::sync::Arc;
 use egui_glow::EguiGlow;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::Key;
 use winit::window::{Window, WindowId};
 
 use crate::engine::repaint::{RepaintAction, RepaintScheduler};
@@ -187,6 +188,11 @@ struct Runtime {
     shutting_down: Arc<AtomicBool>,
     window: Rc<Window>,
     window_id: WindowId,
+    /// G1 spike popup (env-gated `TESSERA_OVERLAY_SPIKE=1`); declared
+    /// after `window` so it drops (joins its thread) before the parent
+    /// HWND is destroyed.
+    overlay_spike: Option<crate::overlay_spike::OverlayPopup>,
+    overlay_spike_shown: bool,
 }
 
 impl Runtime {
@@ -226,6 +232,8 @@ impl Runtime {
             shutting_down: waker.shutdown_flag(),
             window,
             window_id,
+            overlay_spike: None,
+            overlay_spike_shown: false,
         })
     }
 
@@ -307,6 +315,31 @@ impl Runtime {
         if let WindowEvent::Resized(size) = event {
             self.gl.resize(size);
         }
+        // G1 spike trigger: Ctrl+K shows the native popup over the live
+        // page (env-gated; product wiring waits for the ADR).
+        let spike_key = match &event {
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        logical_key: Key::Character(k),
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } => k.eq_ignore_ascii_case("k"),
+            _ => false,
+        };
+        if spike_key
+            && self
+                .egui
+                .egui_ctx
+                .input(|input| input.modifiers.ctrl || input.modifiers.mac_cmd)
+            && std::env::var_os("TESSERA_OVERLAY_SPIKE")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            self.show_overlay_spike();
+            return;
+        }
         let Self { app, egui, .. } = self;
         let page_clicked = app.engine_mut().handle_window_event(&event, egui);
         if page_clicked {
@@ -314,7 +347,47 @@ impl Runtime {
         }
     }
 
-    fn about_to_wait(&self, event_loop: &ActiveEventLoop) {
+    fn show_overlay_spike(&mut self) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if self.overlay_spike.is_some() {
+            return;
+        }
+        let Ok(handle) = self.window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        if let Some(popup) = crate::overlay_spike::OverlayPopup::show(win32.hwnd.get()) {
+            self.overlay_spike = Some(popup);
+            self.overlay_spike_shown = true;
+            eprintln!("tessera(overlay-spike): shown over live page");
+        }
+    }
+
+    fn poll_overlay_spike(&mut self) {
+        let Some(popup) = self.overlay_spike.as_mut() else {
+            return;
+        };
+        if let Some(result) = popup.poll_result() {
+            match &result {
+                Some(text) => eprintln!("tessera(overlay-spike): submitted={text:?}"),
+                None => eprintln!("tessera(overlay-spike): cancelled"),
+            }
+            self.overlay_spike = None;
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_overlay_spike();
+        if self.overlay_spike.is_some() {
+            // Wake periodically so the popup result is polled even when
+            // the shell is otherwise idle.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_millis(50),
+            ));
+            return;
+        }
         match self.signals.next_action() {
             RepaintAction::Idle => event_loop.set_control_flow(ControlFlow::Wait),
             RepaintAction::Immediate => {
@@ -331,6 +404,15 @@ impl Runtime {
         self.gl.make_current().map_err(io::Error::other)?;
         self.signals.begin_frame();
         self.app.spin_engine();
+        // G1 spike: env-gated, show once on the first frame after start.
+        if !self.overlay_spike_shown
+            && self.overlay_spike.is_none()
+            && std::env::var_os("TESSERA_OVERLAY_SPIKE")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            self.show_overlay_spike();
+        }
+        self.poll_overlay_spike();
 
         {
             let Self {
