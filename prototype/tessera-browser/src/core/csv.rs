@@ -60,31 +60,106 @@ pub fn render_records(records: &[CredentialRecord]) -> String {
 /// Parse CSV records back. Accepts an optional header row, LF or CRLF
 /// separators, and quoted fields with doubled quotes. Errors on
 /// unterminated quotes, wrong column counts, or empty origins.
+///
+/// F23 import formats (auto-detected from the header row):
+/// - Tessera native / Chrome / Edge: `name,url|origin,username,password`
+/// - Firefox: `url,username,password,httpRealm,formSubmitURL,...`
+///   (first four columns used; realm rows without a URL are skipped)
+/// - Bitwarden: `folder,type,name,notes,fields,reprompt,login_uri,
+///   login_username,login_password,...` (login rows only)
+/// - 1Password: `Title,Url,Username,Password,...` (rows without a URL skipped)
+///
+/// Non-login rows (notes, cards) in manager exports are skipped, not
+/// errors — they have no origin to seal a credential under.
 pub fn parse_records(text: &str) -> Result<Vec<CredentialRecord>, String> {
     let rows = parse_rows(text)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Column map (origin, username, password); None = skip row.
+    let has_header = is_any_header(&rows[0]);
+    let (first_data, cols) = if has_header {
+        (1, header_columns(&rows[0]))
+    } else {
+        // Headerless: native 4-column shape (name,origin,username,password).
+        (0, Some((1, 2, 3)))
+    };
+    let Some((origin_col, user_col, pass_col)) = cols else {
+        return Err(
+            "unrecognized CSV header: expected Tessera/Chrome (name,origin,username,password), \
+             Firefox (url,username,password), Bitwarden (…,login_uri,…), or \
+             1Password (Title,Url,Username,Password)"
+                .to_owned(),
+        );
+    };
+    let width = origin_col.max(user_col).max(pass_col) + 1;
     let mut records = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        if index == 0 && is_header(row) {
+    for (index, row) in rows.iter().enumerate().skip(first_data) {
+        if row.len() < width {
+            // Headerless rows short of the 4-column shape are
+            // skipped (manager exports vary); under a recognized
+            // header a short row means truncation — error loudly.
+            if has_header {
+                return Err(format!(
+                    "row {}: expected at least {width} columns, got {}",
+                    index + 1,
+                    row.len()
+                ));
+            }
             continue;
         }
-        if row.len() != 4 {
-            return Err(format!(
-                "row {}: expected 4 columns (name,origin,username,password), got {}",
-                index + 1,
-                row.len()
-            ));
-        }
-        let origin = row[1].trim().to_owned();
-        if origin.is_empty() {
-            return Err(format!("row {}: empty origin", index + 1));
+        let origin = row[origin_col].trim().to_owned();
+        if origin.is_empty() || !origin.contains("://") {
+            continue;
         }
         records.push(CredentialRecord {
             origin,
-            username: row[2].clone(),
-            password: row[3].clone(),
+            username: row[user_col].clone(),
+            password: row[pass_col].clone(),
         });
     }
     Ok(records)
+}
+
+/// Map a header row to (origin, username, password) column indexes
+/// for every supported import format. None = unrecognized header.
+fn header_columns(header: &[String]) -> Option<(usize, usize, usize)> {
+    let find = |name: &str| {
+        header
+            .iter()
+            .position(|cell| cell.trim().eq_ignore_ascii_case(name))
+    };
+    // Bitwarden first: it also contains uri/username/password-ish names.
+    if let (Some(uri), Some(user), Some(pass)) = (
+        find("login_uri"),
+        find("login_username"),
+        find("login_password"),
+    ) {
+        return Some((uri, user, pass));
+    }
+    // 1Password: Title,Url,Username,Password
+    if let (Some(url), Some(user), Some(pass)) = (find("url"), find("username"), find("password")) {
+        return Some((url, user, pass));
+    }
+    // Tessera native: name,origin,username,password
+    if let (Some(origin), Some(user), Some(pass)) =
+        (find("origin"), find("username"), find("password"))
+    {
+        return Some((origin, user, pass));
+    }
+    // Firefox: url,username,password,... (position-based first three)
+    if header.len() >= 3
+        && header[0].trim().eq_ignore_ascii_case("url")
+        && header[1].trim().eq_ignore_ascii_case("username")
+        && header[2].trim().eq_ignore_ascii_case("password")
+    {
+        return Some((0, 1, 2));
+    }
+    None
+}
+
+fn is_any_header(row: &[String]) -> bool {
+    header_columns(row).is_some() || is_header(row)
 }
 
 fn is_header(row: &[String]) -> bool {
@@ -197,9 +272,45 @@ mod tests {
     }
 
     #[test]
+    fn import_detects_bitwarden_and_1password_formats() {
+        // F23: Bitwarden export (folder,type,name,notes,fields,...,
+        // login_uri,login_username,login_password,...) — login rows
+        // only; notes/secure-note rows are skipped, not errors.
+        let bitwarden = "folder,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\r\n\
+,login,Example,bob's site,,0,https://example.com,alice,hunter2,\r\n\
+,,Secure note,secret text,,0,,,,\r\n";
+        assert_eq!(
+            parse_records(bitwarden).expect("bitwarden parses"),
+            vec![rec("https://example.com", "alice", "hunter2")]
+        );
+        // 1Password export (Title,Url,Username,Password,Notes,...):
+        // rows without a URL are skipped.
+        let onepassword = "Title,Url,Username,Password,Notes,Tags\r\n\
+Example,https://example.com,alice,hunter2,,\r\n\
+No URL item,,alice,hunter2,,\r\n";
+        assert_eq!(
+            parse_records(onepassword).expect("1password parses"),
+            vec![rec("https://example.com", "alice", "hunter2")]
+        );
+        // Chrome/Edge/Firefox shape (name,url,username,password) and
+        // the native Tessera shape keep working.
+        let chrome = "name,url,username,password\r\nExample,https://example.com,alice,hunter2\r\n";
+        assert_eq!(
+            parse_records(chrome).expect("chrome parses"),
+            vec![rec("https://example.com", "alice", "hunter2")]
+        );
+    }
+
+    #[test]
     fn parse_rejects_unterminated_quote_and_bad_columns() {
         assert!(parse_records("\"unterminated").is_err());
-        assert!(parse_records("only,three,cols\r\n").is_err());
+        // F23: headerless short rows are skipped (manager exports
+        // vary row widths); a recognized header with a short data
+        // row is still an error so truncation is never silent.
+        assert_eq!(
+            parse_records("only,three,cols\r\n").expect("skipped"),
+            Vec::new()
+        );
         assert!(parse_records("name,origin,username,password\r\nonly,two\r\n").is_err());
     }
 }

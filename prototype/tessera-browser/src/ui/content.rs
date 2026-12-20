@@ -1598,7 +1598,7 @@ impl TesseraApp {
                     ui.add_space(8.0);
                     paragraph(
                         ui,
-                        "CSV import/export uses columns name,origin,username,password. Export decrypts to your clipboard — anyone with clipboard access can read it; import re-seals every row.",
+                        "CSV import/export uses columns name,origin,username,password. Export decrypts to your clipboard — anyone with clipboard access can read it; import re-seals every row. F23: there is no extension runtime, so Bitwarden/1Password browser extensions cannot run in Tessera — import their CSV exports instead (Chrome, Edge, Firefox, Bitwarden and 1Password formats are detected automatically).",
                         theme::font(12.0),
                         p.text_secondary,
                         ui.available_width(),

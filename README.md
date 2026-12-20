@@ -243,6 +243,9 @@ No telemetry, analytics or accounts exist in the shell. Nothing leaves the devic
 **Will it support Chrome extensions?**
 Not yet. A bounded, permission-reviewed runtime would need a feasibility spike against CEF's extension surface first (current pinned headers expose none) — see the implementation list.
 
+**What about Bitwarden or 1Password?**
+Third-party password-manager extensions cannot run in Tessera because there is no extension runtime. Use Tessera's built-in vault instead (DPAPI-sealed, Windows Hello-gated; Settings → Privacy → Saved sign-ins) and import your existing vault's CSV export — Chrome, Edge, Firefox, Bitwarden and 1Password CSV formats are detected automatically, and non-login items (notes, cards) are skipped. Clear the plaintext CSV from your clipboard/downloads afterwards.
+
 **Who made the fonts and icons?**
 Geist by The Geist Project Authors / Vercel under SIL OFL 1.1 (`assets/fonts/OFL.txt`, `LICENSE.txt`). Icons are Lucide via `egui-lucide` under ISC (Feather-derived icons MIT).
 
