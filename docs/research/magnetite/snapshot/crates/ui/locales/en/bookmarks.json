@@ -1,0 +1,36 @@
+{
+  "space": {
+    "label": "Manage bookmarks in",
+    "hint_help": "Every space has bookmarks of its own. The sidebar's bookmarks view lists them under the name of the space.",
+    "pick_label": "Space whose bookmarks show"
+  },
+  "none": "No bookmarks",
+  "count_one": "{count} bookmark",
+  "count_other": "{count} bookmarks",
+  "pinned": {
+    "label": "Add pinned tabs to bookmarks",
+    "hint_one": "{count} pinned tab in {space}. Copy keeps it pinned, Move closes it.",
+    "hint_other": "{count} pinned tabs in {space}. Copy keeps them pinned, Move closes them.",
+    "hint_help": "A moved tab is a bookmark then, and stays in the archive. Folders of pinned tabs become folders of bookmarks; smart folders are left out. A tab that is a bookmark already is not added again.",
+    "none": "{space} has no pinned tabs.",
+    "move": "Move…",
+    "move_confirm": "Click again to move",
+    "added_one": "{count} bookmark added",
+    "added_other": "{count} bookmarks added",
+    "none_added": "Every pinned tab is a bookmark already",
+    "closed_one": "{count} pinned tab closed",
+    "closed_other": "{count} pinned tabs closed",
+    "copied": "{added}.",
+    "moved": "{added}; {closed}."
+  },
+  "delete": {
+    "label": "Delete bookmarks",
+    "hint_one": "The {count} bookmark in {space}, folders included. This cannot be undone.",
+    "hint_other": "All {count} bookmarks in {space}, folders included. This cannot be undone.",
+    "none": "{space} has no bookmarks.",
+    "confirm": "Click again to delete",
+    "button": "Delete…",
+    "done_one": "{count} bookmark deleted.",
+    "done_other": "{count} bookmarks deleted."
+  }
+}

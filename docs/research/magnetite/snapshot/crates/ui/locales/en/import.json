@@ -1,0 +1,47 @@
+{
+  "browsers": {
+    "label": "Import from another browser",
+    "hint": "Adds a space for each space, workspace or profile of that browser, with its tabs, tab groups and bookmarks. Nothing leaves this computer.",
+    "hint_help": "A profile becomes a space only if it has neither spaces nor workspaces. Your sidebar stays as it is. Passwords, cookies and extensions are not copied.",
+    "none_found": "No other browser found on this computer.",
+    "importing": "Importing {browser}…",
+    "added": "{browser}: added {spaces} with {tabs}.",
+    "added_bookmarks": "{browser}: added {spaces} with {tabs} and {bookmarks}.",
+    "spaces_one": "{count} space",
+    "spaces_other": "{count} spaces",
+    "tabs_one": "{count} tab",
+    "tabs_other": "{count} tabs",
+    "bookmarks_one": "{count} bookmark",
+    "bookmarks_other": "{count} bookmarks",
+    "failed": "{browser}: {error}"
+  },
+  "blocked": {
+    "text": "<b>macOS keeps {browser}'s data from other apps.</b> To bring it along, open System Settings → Privacy & Security → Files & Folders and switch on {browser} under Magnetite.",
+    "reason": "macOS keeps its data from other apps (System Settings → Privacy & Security → Files & Folders).",
+    "open_settings": "Open System Settings",
+    "waiting": "Magnetite reads {browser} again when you come back to this window."
+  },
+  "file": {
+    "label": "Import a bookmarks file",
+    "hint": "An HTML file from another browser, or a JSON or CSV file from Magnetite. Its bookmarks go to {space}.",
+    "hint_help": "Other browsers write the file with “Export Bookmarks” (Safari: File → Export → Bookmarks…). Addresses that {space} has already are skipped.",
+    "importing": "Importing…",
+    "choose": "Choose file…",
+    "added_one": "Added {count} bookmark to {space}.",
+    "added_other": "Added {count} bookmarks to {space}.",
+    "none_added": "Every bookmark of that file is in {space} already."
+  },
+  "export": {
+    "label": "Export bookmarks",
+    "hint": "All your bookmarks, or those of the spaces you choose, as one file.",
+    "hint_help": "HTML is what every browser imports; JSON and CSV are for your own use. Tabs and favorites are not bookmarks and are not in the file.",
+    "all_spaces": "All spaces",
+    "spaces_label": "Spaces to export",
+    "format": "Format",
+    "html": "HTML, for another browser",
+    "csv": "CSV, for a spreadsheet",
+    "button": "Export…",
+    "done_one": "{count} bookmark written to {file}, where your downloads go.",
+    "done_other": "{count} bookmarks written to {file}, where your downloads go."
+  }
+}

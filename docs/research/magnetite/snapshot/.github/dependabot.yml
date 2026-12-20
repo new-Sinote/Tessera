@@ -1,0 +1,39 @@
+# Weekly dependency updates, one grouped pull request per ecosystem.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # CEF brings a new Chromium (and its security fixes): its own pull
+      # request, tested on its own (docs/adr/0001-cef-bindings.md).
+      cef:
+        patterns: ["cef", "cef-dll-sys"]
+      cargo:
+        patterns: ["*"]
+    ignore:
+      # windows and webview2-com move together, by hand: our WebView2 code
+      # passes webview2-com's COM types, so both must be built on the same
+      # `windows` version (crates/engine/Cargo.toml). Bumped alone, either
+      # one breaks the Windows build.
+      - dependency-name: windows
+        versions: [">= 0.63"]
+      - dependency-name: webview2-com
+        versions: [">= 0.40"]
+
+  - package-ecosystem: npm
+    directory: /crates/ui/web
+    schedule:
+      interval: weekly
+    groups:
+      npm:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

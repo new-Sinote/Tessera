@@ -1,0 +1,47 @@
+{
+  "browsers": {
+    "label": "Aus einem anderen Browser importieren",
+    "hint": "Legt für jeden Space, jeden Workspace oder jedes Profil dieses Browsers einen Space mit dessen Tabs, Tabgruppen und Lesezeichen an. Nichts verlässt diesen Computer.",
+    "hint_help": "Ein Profil wird nur dann zu einem Space, wenn es weder Spaces noch Workspaces hat. Deine Seitenleiste bleibt unverändert. Passwörter, Cookies und Erweiterungen werden nicht übernommen.",
+    "none_found": "Auf diesem Computer wurde kein anderer Browser gefunden.",
+    "importing": "{browser} wird importiert …",
+    "added": "{browser}: {spaces} mit {tabs} hinzugefügt.",
+    "added_bookmarks": "{browser}: {spaces} mit {tabs} und {bookmarks} hinzugefügt.",
+    "spaces_one": "{count} Space",
+    "spaces_other": "{count} Spaces",
+    "tabs_one": "{count} Tab",
+    "tabs_other": "{count} Tabs",
+    "bookmarks_one": "{count} Lesezeichen",
+    "bookmarks_other": "{count} Lesezeichen",
+    "failed": "{browser}: {error}"
+  },
+  "blocked": {
+    "text": "<b>macOS schützt die Daten von {browser} vor anderen Apps.</b> Um sie mitzunehmen, öffne Systemeinstellungen → Datenschutz & Sicherheit → Dateien & Ordner und schalte {browser} unter Magnetite ein.",
+    "reason": "macOS schützt seine Daten vor anderen Apps (Systemeinstellungen → Datenschutz & Sicherheit → Dateien & Ordner).",
+    "open_settings": "Systemeinstellungen öffnen",
+    "waiting": "Magnetite liest {browser} erneut, sobald du zu diesem Fenster zurückkehrst."
+  },
+  "file": {
+    "label": "Lesezeichendatei importieren",
+    "hint": "Eine HTML-Datei aus einem anderen Browser oder eine JSON- oder CSV-Datei aus Magnetite. Ihre Lesezeichen kommen in {space}.",
+    "hint_help": "Andere Browser erstellen die Datei mit „Lesezeichen exportieren“ (Safari: Ablage → Exportieren → Lesezeichen …). Adressen, die es in {space} schon gibt, werden übersprungen.",
+    "importing": "Wird importiert …",
+    "choose": "Datei auswählen …",
+    "added_one": "{count} Lesezeichen zu {space} hinzugefügt.",
+    "added_other": "{count} Lesezeichen zu {space} hinzugefügt.",
+    "none_added": "Alle Lesezeichen dieser Datei sind schon in {space}."
+  },
+  "export": {
+    "label": "Lesezeichen exportieren",
+    "hint": "Alle deine Lesezeichen oder die der gewählten Spaces als eine Datei.",
+    "hint_help": "HTML kann jeder Browser importieren, JSON und CSV sind für den eigenen Gebrauch. Tabs und Favoriten sind keine Lesezeichen und daher nicht enthalten.",
+    "all_spaces": "Alle Spaces",
+    "spaces_label": "Zu exportierende Spaces",
+    "format": "Format",
+    "html": "HTML, für einen anderen Browser",
+    "csv": "CSV, für eine Tabellenkalkulation",
+    "button": "Exportieren …",
+    "done_one": "{count} Lesezeichen in {file} im Download-Ordner gespeichert.",
+    "done_other": "{count} Lesezeichen in {file} im Download-Ordner gespeichert."
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "devices": {
+    "cameras": {
+      "title": "Kameras",
+      "hint": "Eine Website, die nicht nach einer bestimmten Kamera fragt, bekommt die erste verbundene aus dieser Liste. Zieh eine Kamera, um die Reihenfolge zu ändern.",
+      "none": "Keine Kamera verbunden."
+    },
+    "microphones": {
+      "title": "Mikrofone",
+      "hint": "Eine Website, die nicht nach einem bestimmten Mikrofon fragt, bekommt das erste verbundene aus dieser Liste.",
+      "hint_help": "Der Systemstandard ist das Mikrofon, das dein System gewählt hat: Eines darunter wird nur genutzt, wenn das System es wählt oder eine Website danach fragt.",
+      "none": "Kein Mikrofon verbunden."
+    },
+    "system_default": "Systemstandard",
+    "not_connected": "Nicht verbunden",
+    "remove_title": "Von der Liste nehmen",
+    "sort": "{name} sortieren: {position} von {total}. Mit den Pfeiltasten nach oben und unten verschieben."
+  },
+  "kind": {
+    "camera": "Kamera",
+    "microphone": "Mikrofon",
+    "location": "Standort",
+    "notifications": "Mitteilungen",
+    "popups": "Pop-ups und Weiterleitungen",
+    "clipboard": "Zwischenablage"
+  },
+  "profile": {
+    "label": "Profil",
+    "hint": "Jedes Profil merkt sich eigene Entscheidungen."
+  },
+  "unread": {
+    "label": "Die Berechtigungen konnten nicht gelesen werden",
+    "hint": "Die Angaben unten sind möglicherweise nicht aktuell."
+  },
+  "unchanged": {
+    "label": "{permission} für {site} konnte nicht geändert werden",
+    "hint": "Es wurde nichts geändert."
+  },
+  "empty": {
+    "label": "Keine Website hat eine eigene Einstellung",
+    "hint": "Websites, die die Kamera, das Mikrofon, deinen Standort oder Mitteilungen nutzen möchten, fragen zuerst nach. Deine Antworten erscheinen hier, wo du sie ändern oder zurücknehmen kannst."
+  },
+  "for_site": "{permission} für {site}",
+  "allow": "Erlauben",
+  "block": "Blockieren",
+  "reset": {
+    "popups": "Wieder blockiert, wie bei jeder Website",
+    "ask": "Die Website fragt erneut",
+    "label": "{permission} für {site} zurücksetzen"
+  }
+}

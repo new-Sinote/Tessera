@@ -1,0 +1,36 @@
+{
+  "space": {
+    "label": "Lesezeichen verwalten in",
+    "hint_help": "Jeder Space hat eigene Lesezeichen. Die Lesezeichenansicht der Seitenleiste zeigt sie unter dem Namen des Spaces.",
+    "pick_label": "Space, dessen Lesezeichen angezeigt werden"
+  },
+  "none": "Keine Lesezeichen",
+  "count_one": "{count} Lesezeichen",
+  "count_other": "{count} Lesezeichen",
+  "pinned": {
+    "label": "Angeheftete Tabs als Lesezeichen sichern",
+    "hint_one": "{count} angehefteter Tab in {space}. „Kopieren“ lässt ihn angeheftet, „Verschieben“ schließt ihn.",
+    "hint_other": "{count} angeheftete Tabs in {space}. „Kopieren“ lässt sie angeheftet, „Verschieben“ schließt sie.",
+    "hint_help": "Ein verschobener Tab ist danach ein Lesezeichen und bleibt im Archiv. Ordner angehefteter Tabs werden zu Lesezeichenordnern, smarte Ordner werden ausgelassen. Ein Tab, der schon ein Lesezeichen ist, wird nicht noch einmal hinzugefügt.",
+    "none": "{space} hat keine angehefteten Tabs.",
+    "move": "Verschieben …",
+    "move_confirm": "Zum Verschieben erneut klicken",
+    "added_one": "{count} Lesezeichen hinzugefügt",
+    "added_other": "{count} Lesezeichen hinzugefügt",
+    "none_added": "Alle angehefteten Tabs sind schon Lesezeichen",
+    "closed_one": "{count} angehefteter Tab geschlossen",
+    "closed_other": "{count} angeheftete Tabs geschlossen",
+    "copied": "{added}.",
+    "moved": "{added}; {closed}."
+  },
+  "delete": {
+    "label": "Lesezeichen löschen",
+    "hint_one": "Das {count} Lesezeichen in {space} samt Ordnern. Das lässt sich nicht widerrufen.",
+    "hint_other": "Alle {count} Lesezeichen in {space} samt Ordnern. Das lässt sich nicht widerrufen.",
+    "none": "{space} hat keine Lesezeichen.",
+    "confirm": "Zum Löschen erneut klicken",
+    "button": "Löschen …",
+    "done_one": "{count} Lesezeichen gelöscht.",
+    "done_other": "{count} Lesezeichen gelöscht."
+  }
+}

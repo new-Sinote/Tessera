@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Magnetite
+GenericName=Web Browser
+GenericName[de]=Webbrowser
+Comment=Browse the web with sidebar tabs and spaces
+Comment[de]=Im Web surfen mit Tabs und Spaces in der Seitenleiste
+Exec=magnetite %U
+Icon=magnetite
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=magnetite

@@ -1,0 +1,30 @@
+{
+  "profile": {
+    "label": "Profil",
+    "hint": "Jedes Profil hat eigene Erweiterungen mit eigenen Daten. Alles darunter bezieht sich auf das hier gewählte Profil."
+  },
+  "list": {
+    "label": "Deine Erweiterungen",
+    "label_of": "Erweiterungen von „{profile}“",
+    "hint": "Mit dem Schalter erscheint eine Erweiterung in der Seitenleiste über deinen Tabs. „Anpinnen“ auf der Erweiterungsseite von Chromium funktioniert ebenfalls.",
+    "hint_of": "Mit dem Schalter erscheint eine Erweiterung in den Spaces von „{profile}“ in der Seitenleiste über deinen Tabs. „Anpinnen“ auf der Erweiterungsseite von Chromium funktioniert ebenfalls.",
+    "empty": "Noch keine Erweiterungen installiert.",
+    "empty_of": "Noch keine Erweiterungen in „{profile}“ installiert.",
+    "in_sidebar": "{extension} in der Seitenleiste"
+  },
+  "elsewhere": {
+    "label": "In deinen anderen Profilen",
+    "hint": "Nicht in „{profile}“ installiert. „Hinzufügen“ öffnet die Seite der Erweiterung im Chrome Web Store.",
+    "hint_help": "Erweiterungen werden für jedes Profil einzeln installiert. Die Seite öffnet sich in einem Tab des Profils „{profile}“, wo du die Installation bestätigst.",
+    "in": "In {profiles}",
+    "add": "Zu „{profile}“ hinzufügen",
+    "not_from_store": "Nicht aus dem Store"
+  },
+  "manage": {
+    "label": "Installieren und verwalten",
+    "hint_of": "Installieren, Entfernen, Deaktivieren und Websitezugriff findest du auf den Seiten von Chromium. Sie öffnen sich in einem Tab des Profils „{profile}“.",
+    "hint_shared": "Entfernen, Deaktivieren und Websitezugriff findest du auf der Erweiterungsseite von Chromium. Alle deine Spaces nutzen das Hauptprofil und teilen sich diese Erweiterungen.",
+    "hint": "Erweiterungen entfernen, deaktivieren und ihren Websitezugriff festlegen kannst du auf der Erweiterungsseite von Chromium.",
+    "button": "Erweiterungen verwalten"
+  }
+}
