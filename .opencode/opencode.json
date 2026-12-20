@@ -71,6 +71,14 @@
       "cloudflare-docs": {
         "type": "remote",
         "url": "https://docs.mcp.cloudflare.com/mcp"
+      },
+      "figwright": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@figwright/mcp@0.8.1"
+        ]
       }
     }
   },
@@ -81,6 +89,7 @@
     { "action": "mcp.use", "resource": "memory", "effect": "allow" },
     { "action": "mcp.use", "resource": "sequential-thinking", "effect": "allow" },
     { "action": "mcp.use", "resource": "cloudflare-docs", "effect": "allow" },
+    { "action": "mcp.use", "resource": "figwright", "effect": "allow" },
     { "action": "plugin.use", "resource": "*", "effect": "allow" }
   ]
 }

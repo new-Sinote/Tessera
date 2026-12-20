@@ -1,5 +1,19 @@
 {
   "skills": {
+    "figma-build": {
+      "commit": "390ad8885ea87d2bd0c54e622363cc27f1deb902",
+      "computedHash": "7695c6006c8f42a4b2731941ecd3985def9cae4be491cabaf1828a4ae0c04a40",
+      "skillPath": "skills/figma-build/SKILL.md",
+      "source": "awdr74100/figwright",
+      "sourceType": "github"
+    },
+    "figma-codegen": {
+      "commit": "390ad8885ea87d2bd0c54e622363cc27f1deb902",
+      "computedHash": "6461a8fa316b43adebf8afc8c32ef36a9479c0d0c27ecef42b1e94d993bf6fec",
+      "skillPath": "skills/figma-codegen/SKILL.md",
+      "source": "awdr74100/figwright",
+      "sourceType": "github"
+    },
     "find-skills": {
       "commit": "97dc068369c333513f644050f39315cb745d73d4",
       "computedHash": "eef1286b68248a1e06278bc21833a44f61d0bc9bea17a3191cc2a254b15313c7",
