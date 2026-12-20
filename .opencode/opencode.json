@@ -43,12 +43,44 @@
           "mcp"
         ],
         "disabled": true
+      },
+      "context7": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@upstash/context7-mcp@latest"
+        ]
+      },
+      "memory": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@modelcontextprotocol/server-memory"
+        ]
+      },
+      "sequential-thinking": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@modelcontextprotocol/server-sequential-thinking"
+        ]
+      },
+      "cloudflare-docs": {
+        "type": "remote",
+        "url": "https://docs.mcp.cloudflare.com/mcp"
       }
     }
   },
   "policies": [
     { "action": "mcp.use", "resource": "*", "effect": "deny" },
     { "action": "mcp.use", "resource": "beautiful-rust", "effect": "allow" },
-    { "action": "plugin.use", "resource": "*", "effect": "deny" }
+    { "action": "mcp.use", "resource": "context7", "effect": "allow" },
+    { "action": "mcp.use", "resource": "memory", "effect": "allow" },
+    { "action": "mcp.use", "resource": "sequential-thinking", "effect": "allow" },
+    { "action": "mcp.use", "resource": "cloudflare-docs", "effect": "allow" },
+    { "action": "plugin.use", "resource": "*", "effect": "allow" }
   ]
 }
