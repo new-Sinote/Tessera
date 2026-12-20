@@ -25,6 +25,33 @@ Before acting on a request, scan the available skills list (`<available_skills>`
 
 Never auto-load hidden skills; use them only when the user asks for them (for example `grill-me`, `ultracave`, `megacave`, or `ponytail-task-to-pr`). To request a skill explicitly, `@`-mention it and pick it from the popup (or use the Skills picker).
 
+### Mandatory skill routing (owner rule, 2026-12-20)
+
+Before writing code, editing files, debugging, researching, reviewing, or giving implementation advice: scan skill names and descriptions in `<available_skills>`, load **every clearly matching non-hidden skill first**, then act. Do not proceed on memory alone when a matching skill exists. Re-scan at the start of each new workstream and whenever the task changes domain. If a loaded skill conflicts with this file or a Tessera-specific skill, follow the more specific/project skill and note the conflict.
+
+Routing table (minimum set; add any other clearly matching skill):
+
+- Any Rust code, Cargo, crates, `.rs`, borrow/lifetime, clippy/rustfmt: `rust-best-practices` + `ponytail`
+- Rust review/audit: `rust-review` (with `rust-best-practices`)
+- Rust tests/property/fuzz coverage: `rust-testing` + `tdd-workflow` (or `test-driven-development`)
+- New feature/bugfix/refactor: `test-driven-development` (write/run failing test first where behavior changes)
+- Bug, failing test, build failure, unexpected behavior: `systematic-debugging` before proposing fixes
+- Before claiming done/committing/pushing: `verification-before-completion`
+- Parallel independent subtasks: `dispatching-parallel-agents`; executing a multi-task plan with per-task agents: `subagent-driven-development`
+- egui/eframe GUI code, layout, screenshots, kittest: `egui`; reviewing egui code: `egui-review`; egui tests/snapshots: `egui-kittest`; egui perf/lag: `egui-profiler`
+- Any Tessera UI screen/dialog/menu/settings/theme/copy change: `tessera-ui-design-system` + `egui-ui-design`
+- Accessibility, keyboard focus, contrast, zoom, screen readers: `accessibility` + `frontend-a11y` (egui mechanics from `egui-ui-design` underneath)
+- CEF handler/lifecycle/popup/download/dialog changes in `prototype/tessera-browser`: `tessera-cef-integration`
+- SQLite/profile persistence/history/sessions/bookmarks/downloads/permissions in Tessera: `tessera-browser-storage` + `rusqlite-guide`
+- `unsafe`, FFI, raw pointers, Win32/CEF bindings: `unsafe-checker` (every `unsafe` block needs `// SAFETY:`)
+- Ownership/borrow/lifetime errors: `m01-ownership`; error-handling design: `m06-error-handling`; threads/async/channels/locks/races: `m07-concurrency`; performance work: `m10-performance`; dependency/crate choice: `m11-ecosystem`
+- Security-sensitive code, credentials, auth, input handling, downloads, protocol launches: `security-review` (+ `agent-security-hardening` when agents/untrusted content cross a trust boundary)
+- Web/HTTP/API work in Rust: `domain-web`; CLI tools: `domain-cli`; embedded/`no_std`: `domain-embedded`; ML/inference: `domain-ml`; IoT/MQTT/devices: `domain-iot`; fintech/money/ledger: `domain-fintech`; cloud-native/K8s/gRPC: `domain-cloud-native`
+- Research/current facts: use the available research/search skills and tools for the domain (for example `deep-research`, `research-ops`, `docs-lookup`/`documentation-lookup` for library docs) and cite sources; never fabricate benchmarks/APIs.
+- Codebase exploration before new work: prefer the `explore`/`code-explorer` subagent for broad searches; specialist reviewers (`code-reviewer`, `rust-reviewer`, `security-reviewer`, etc.) after writing code.
+
+This routing rule is permanent: apply it at the start of every coding and research task without waiting for the user to name a skill.
+
 ## Verification gate
 
 After any code change, run from the crate or workspace root:

@@ -1497,7 +1497,18 @@ fn download_policy(url: &str, name: &str) -> DownloadPolicy {
 /// instead of being followed. CEF then writes into the reserved file.
 /// The name itself (already sanitized) cannot escape `dir`; the symlink
 /// case is a local-filesystem precondition only.
+#[cfg(test)]
 fn unique_download_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    reserve_unique_path(dir, name).0
+}
+
+/// Atomically reserve `name` in `dir` and return (path, creation time).
+/// The creation time is read from the file we just created, so the
+/// identity check in finalize/remove is real (never UNIX_EPOCH).
+fn reserve_unique_path(
+    dir: &std::path::Path,
+    name: &str,
+) -> (std::path::PathBuf, std::time::SystemTime) {
     let try_reserve = |candidate: &std::path::Path| {
         std::fs::OpenOptions::new()
             .write(true)
@@ -1505,9 +1516,15 @@ fn unique_download_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf
             .open(candidate)
             .is_ok()
     };
+    let created_of = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.created())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    };
     let candidate = dir.join(name);
     if try_reserve(&candidate) {
-        return candidate;
+        let created = created_of(&candidate);
+        return (candidate, created);
     }
     let (stem, ext) = match name.rfind('.') {
         Some(index) if index > 0 => (&name[..index], &name[index..]),
@@ -1517,7 +1534,51 @@ fn unique_download_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf
     loop {
         let numbered = dir.join(format!("{stem} ({suffix}){ext}"));
         if try_reserve(&numbered) {
-            return numbered;
+            let created = created_of(&numbered);
+            return (numbered, created);
+        }
+        suffix += 1;
+    }
+}
+
+/// F11: reserve the final path AND its `.crdownload` temp atomically.
+/// Returns (final_path, final_name, temp_path, temp_created). The
+/// temp file is created by us (real creation time for the identity
+/// check); the final placeholder is NOT created — rename fills it.
+/// Numbering derives from the final name so temps stay unique too:
+/// `probe (1).txt` / `probe (1).txt.crdownload`.
+fn reserve_download_temp(
+    dir: &std::path::Path,
+    name: &str,
+) -> (
+    std::path::PathBuf,
+    String,
+    std::path::PathBuf,
+    std::time::SystemTime,
+) {
+    // Number on the FINAL name first, then derive the temp name
+    // from it, so stripping ".crdownload" always yields the final
+    // name (`probe (1).txt.crdownload` -> `probe (1).txt`).
+    let (stem, ext) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    };
+    let mut suffix = 0_u64;
+    loop {
+        let final_name = if suffix == 0 {
+            name.to_owned()
+        } else {
+            format!("{stem} ({suffix}){ext}")
+        };
+        let temp_name = temp_download_name(&final_name);
+        let (temp_path, created) = reserve_unique_path(dir, &temp_name);
+        let reserved_name = temp_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if reserved_name == temp_name {
+            let final_path = dir.join(&final_name);
+            return (final_path, final_name, temp_path, created);
         }
         suffix += 1;
     }
@@ -1845,22 +1906,18 @@ wrap_download_handler! {
                 // honest outcome for an unwritable destination.
                 return 0;
             }
-            let path = unique_download_path(&dir, &name);
-            // F11: CEF writes to the temp (.crdownload) name we hand
-            // it; the final name is renamed into place on completion
-            // (see on_download_updated). Redirects cannot change the
-            // destination: it is fixed here, in the user's folder.
-            let temp_name = temp_download_name(&name);
-            let temp_path = dir.join(&temp_name);
+            // F11: reserve final+temp atomically. CEF writes to the
+            // temp (.crdownload) file we just created; on completion
+            // it is renamed to the final name. Redirects cannot
+            // change the destination: fixed here, in the user's folder.
+            let (path, final_name, temp_path, created) = reserve_download_temp(&dir, &name);
+            let _ = &final_name;
             if let Some(item) = download_item {
                 let id = item.id();
                 if id != 0 && item.is_valid() != 0 {
-                    let created = std::fs::metadata(&temp_path)
-                        .and_then(|meta| meta.created())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                     lock_download_reserved()
                         .insert((self.tab_id, id), (temp_path.clone(), created));
-                    lock_download_finals().insert((self.tab_id, id), (path.clone(), name.clone()));
+                    lock_download_finals().insert((self.tab_id, id), (path.clone(), final_name));
                 }
             }
             if download_probe_enabled() {
@@ -1899,27 +1956,26 @@ wrap_download_handler! {
                     item.total_bytes(),
                 );
             }
-            // Note: a first `interrupted` is treated as terminal here.
-            // F11: a canceled/interrupted download's 0-byte partial is
-            // deleted; a partial with data stays (never silently
-            // destroyed) and the record says interrupted.
+            // F11 terminal handling:
+            // - complete: identity-checked rename temp -> final
+            //   (symmetric cleanup of reserved+finals, incl. SaveAs
+            //   entries that have no reserved temp).
+            // - canceled: delete a 0-byte partial; keep data partials.
+            // - interrupted: keep reserved+finals+active so Resume
+            //   can continue; queue NO terminal DB record yet.
             let mut record_path: Option<String> = None;
             if complete {
-                // Rename the verified temp file into its final name
-                // (identity-checked; a replaced path is never moved).
-                if let Some((reserved_path, created)) =
-                    lock_download_reserved().remove(&(self.tab_id, item.id()))
+                let reserved = lock_download_reserved().remove(&(self.tab_id, item.id()));
+                if let Some((final_path, _final_name)) =
+                    lock_download_finals().remove(&(self.tab_id, item.id()))
                 {
-                    if let Some((final_path, final_name)) =
-                        lock_download_finals().remove(&(self.tab_id, item.id()))
-                    {
+                    if let Some((reserved_path, created)) = reserved {
                         finalize_download_file(&reserved_path, &final_path, created);
-                        record_path = Some(final_path.to_string_lossy().into_owned());
-                        let _ = final_name;
                     }
+                    record_path = Some(final_path.to_string_lossy().into_owned());
                 }
             }
-            if canceled || interrupted {
+            if canceled {
                 if let Some((reserved_path, created)) =
                     lock_download_reserved().remove(&(self.tab_id, item.id()))
                 {
@@ -1927,7 +1983,26 @@ wrap_download_handler! {
                 }
                 lock_download_finals().remove(&(self.tab_id, item.id()));
             }
-            if complete || canceled || interrupted {
+            if interrupted {
+                // Zero-byte interrupted partials are useless; a
+                // data-bearing partial stays resumable.
+                let zero = lock_download_reserved()
+                    .get(&(self.tab_id, item.id()))
+                    .is_some_and(|(path, created)| {
+                        std::fs::metadata(path)
+                            .map(|m| m.created().ok() == Some(*created) && m.len() == 0)
+                            .unwrap_or(false)
+                    });
+                if zero {
+                    if let Some((reserved_path, created)) =
+                        lock_download_reserved().remove(&(self.tab_id, item.id()))
+                    {
+                        remove_zero_byte_reserved(&reserved_path, created);
+                    }
+                    lock_download_finals().remove(&(self.tab_id, item.id()));
+                }
+            }
+            if complete || canceled {
                 if is_private {
                     lock_download_active().remove(&(self.tab_id, item.id()));
                     self.waker.engine_wake();
@@ -1936,14 +2011,9 @@ wrap_download_handler! {
                 lock_download_active().remove(&(self.tab_id, item.id()));
                 // Queue a terminal record for the shell to persist on
                 // the main thread (CEF threads never touch the DB).
-                let state = if complete {
-                    "complete"
-                } else if canceled {
-                    "canceled"
-                } else {
-                    "interrupted"
-                };
+                let state = if complete { "complete" } else { "canceled" };
                 lock_download_records().push(crate::core::storage::DownloadRecord {
+                    id: 0,
                     url: userfree_to_string(&item.url()),
                     path: record_path.unwrap_or_else(|| userfree_to_string(&item.full_path())),
                     received_bytes: item.received_bytes(),
@@ -1955,8 +2025,11 @@ wrap_download_handler! {
             } else if let Some(callback) = callback.filter(|_| !is_private) {
                 // Track in-progress downloads (latest callback wins) so
                 // the downloads page can show progress and offer
-                // pause/resume/cancel.
-                let state = if item.is_paused() != 0 {
+                // pause/resume/cancel. Interrupted (resumable) rows
+                // land here too: state "interrupted" with Resume.
+                let state = if interrupted {
+                    "interrupted"
+                } else if item.is_paused() != 0 {
                     "paused"
                 } else {
                     "in_progress"
@@ -1965,6 +2038,7 @@ wrap_download_handler! {
                     (self.tab_id, item.id()),
                     (
                         crate::core::storage::DownloadRecord {
+                            id: 0,
                             url: userfree_to_string(&item.url()),
                             path: userfree_to_string(&item.full_path()),
                             received_bytes: item.received_bytes(),
@@ -5924,10 +5998,10 @@ mod tests {
         basetime_ymd, before_browse_probe_line, cert_error_message, cert_host_denied,
         classify_load_error, devtools_gate, download_extension_risky, download_policy,
         download_scheme_allowed, finalize_download_file, host_of_url, open_urlfrom_tab_action,
-        remember_cert_denied, remove_zero_byte_reserved, sanitize_download_name,
-        should_create_browser, should_navigate_to_session, temp_download_name,
-        unique_download_path, url_scheme, DownloadPolicy, LoadFailure, ModalKind, ModalOwner,
-        OpenUrlAction, FINGERPRINT_REDUCTION_SCRIPT,
+        remember_cert_denied, remove_zero_byte_reserved, reserve_download_temp,
+        sanitize_download_name, should_create_browser, should_navigate_to_session,
+        temp_download_name, unique_download_path, url_scheme, DownloadPolicy, LoadFailure,
+        ModalKind, ModalOwner, OpenUrlAction, FINGERPRINT_REDUCTION_SCRIPT,
     };
 
     const A: &str = "https://www.youtube.com/";
@@ -6241,6 +6315,40 @@ mod tests {
         assert_eq!(sanitize_download_name("NUL.txt"), "_NUL.txt");
         assert_eq!(sanitize_download_name("COM1.dat"), "_COM1.dat");
         assert_eq!(sanitize_download_name("console.txt"), "console.txt");
+
+        // F11 regression: reserve_download_temp creates the temp file
+        // itself, so its creation time is real (never UNIX_EPOCH) and
+        // finalize succeeds; a same-name second reserve numbers both
+        // final and temp consistently.
+        let rdir = std::env::temp_dir().join(format!("tessera-f11-reserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rdir);
+        std::fs::create_dir_all(&rdir).expect("reserve dir");
+        let (fin, fin_name, temp, created) = reserve_download_temp(&rdir, "probe.txt");
+        assert_eq!(fin_name, "probe.txt");
+        assert_eq!(fin, rdir.join("probe.txt"));
+        assert_eq!(temp, rdir.join("probe.txt.crdownload"));
+        assert!(temp.exists(), "temp reservation creates the file");
+        assert!(!fin.exists(), "final is not created up front");
+        assert_ne!(created, std::time::SystemTime::UNIX_EPOCH);
+        std::fs::write(&temp, b"payload").expect("write reserved temp");
+        finalize_download_file(&temp, &fin, created);
+        assert!(fin.exists() && !temp.exists(), "reserved temp finalizes");
+        assert_eq!(std::fs::read(&fin).expect("read final"), b"payload");
+        // After finalize the temp name is free again, so the next
+        // reservation reuses the plain pair (no collision: the first
+        // temp was renamed away, and `fin` is the completed file).
+        let (_fin2, fin2_name, temp2, created2) = reserve_download_temp(&rdir, "probe.txt");
+        assert_eq!(fin2_name, "probe.txt");
+        assert!(temp2.exists() && temp2 == temp);
+        assert_ne!(created2, std::time::SystemTime::UNIX_EPOCH);
+        // While that temp is still in flight, a third reservation
+        // must number final+temp consistently.
+        let (fin3, fin3_name, temp3, _created3) = reserve_download_temp(&rdir, "probe.txt");
+        assert_eq!(fin3_name, "probe (1).txt");
+        assert_eq!(fin3, rdir.join("probe (1).txt"));
+        assert!(temp3.exists() && temp3 != temp2);
+        let _ = std::fs::remove_dir_all(&rdir);
+
         // Bidi override cannot disguise the extension.
         assert_eq!(
             sanitize_download_name("report\u{202e}txt.exe"),

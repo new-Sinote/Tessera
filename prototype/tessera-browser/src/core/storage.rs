@@ -79,6 +79,8 @@ pub struct ArchivedTab {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRecord {
+    /// Row id once persisted (0 for in-flight/queued records).
+    pub id: i64,
     pub url: String,
     pub path: String,
     pub received_bytes: i64,
@@ -835,20 +837,35 @@ impl ProfileStore {
 
     pub fn list_downloads(&self, limit: i64) -> Result<Vec<DownloadRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT url, path, received_bytes, total_bytes, state, updated_at_ms
+            "SELECT id, url, path, received_bytes, total_bytes, state, updated_at_ms
              FROM downloads ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |row| {
             Ok(DownloadRecord {
-                url: row.get(0)?,
-                path: row.get(1)?,
-                received_bytes: row.get(2)?,
-                total_bytes: row.get(3)?,
-                state: row.get(4)?,
-                updated_at_ms: row.get(5)?,
+                id: row.get(0)?,
+                url: row.get(1)?,
+                path: row.get(2)?,
+                received_bytes: row.get(3)?,
+                total_bytes: row.get(4)?,
+                state: row.get(5)?,
+                updated_at_ms: row.get(6)?,
             })
         })?;
         collect(rows)
+    }
+
+    /// F11: delete one finished-download row. Returns true if removed.
+    pub fn delete_download(&mut self, id: i64) -> Result<bool> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(removed > 0)
+    }
+
+    /// F11: clear all finished-download rows. Returns rows deleted.
+    pub fn clear_downloads(&mut self) -> Result<u64> {
+        let removed = self.conn.execute("DELETE FROM downloads", [])?;
+        Ok(removed as u64)
     }
 
     /// One stored permission row (F15 dashboard/export).
@@ -1306,6 +1323,7 @@ mod tests {
 
     fn sample_record() -> DownloadRecord {
         DownloadRecord {
+            id: 0,
             url: "https://example.com/file.zip".to_owned(),
             path: "C:\\Users\\x\\Downloads\\file.zip".to_owned(),
             received_bytes: 10,
@@ -1848,8 +1866,17 @@ mod tests {
         assert!(id > 0);
         let list = store.list_downloads(10)?;
         assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
         assert_eq!(list[0].state, "complete");
         assert_eq!(list[0].total_bytes, 10);
+        // F11: row delete + clear.
+        assert!(store.delete_download(id)?);
+        assert!(!store.delete_download(id)?);
+        assert!(store.list_downloads(10)?.is_empty());
+        store.record_download(&sample_record())?;
+        store.record_download(&sample_record())?;
+        assert_eq!(store.clear_downloads()?, 2);
+        assert!(store.list_downloads(10)?.is_empty());
         Ok(())
     }
 

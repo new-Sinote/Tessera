@@ -2765,6 +2765,8 @@ impl TesseraApp {
         }
         let col_w = Self::library_column(ui, ui.available_width());
         let mut action: Option<(u64, u32, &'static str)> = None;
+        let mut remove_row: Option<i64> = None;
+        let mut clear_all = false;
         ScrollArea::vertical()
             .id_salt("tessera_downloads_scroll")
             .auto_shrink([false, false])
@@ -2786,19 +2788,29 @@ impl TesseraApp {
                             ui.add_space(16.0);
                             for item in &active {
                                 let record = &item.record;
-                                let name = std::path::Path::new(&record.path)
+                                let raw_name = std::path::Path::new(&record.path)
                                     .file_name()
                                     .map(|name| name.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| record.path.clone());
+                                // F11: in-progress rows show the final
+                                // name, not the .crdownload temp name.
+                                let name = raw_name
+                                    .strip_suffix(".crdownload")
+                                    .unwrap_or(&raw_name)
+                                    .to_owned();
                                 let state_label = if record.state == "in_progress" {
                                     "downloading"
                                 } else {
                                     record.state.as_str()
                                 };
                                 let progress = if record.total_bytes > 0 {
+                                    let pct = (record.received_bytes.max(0) * 100)
+                                        .checked_div(record.total_bytes.max(1))
+                                        .unwrap_or(0)
+                                        .min(100);
                                     format!(
-                                        "{} · {} / {} bytes",
-                                        state_label, record.received_bytes, record.total_bytes
+                                        "{} · {}% · {} / {} bytes",
+                                        state_label, pct, record.received_bytes, record.total_bytes
                                     )
                                 } else {
                                     format!("{} · {} bytes", state_label, record.received_bytes)
@@ -2814,7 +2826,7 @@ impl TesseraApp {
                                         .color(p.text_secondary),
                                 );
                                 ui.horizontal(|ui| {
-                                    if record.state == "paused" {
+                                    if record.state == "paused" || record.state == "interrupted" {
                                         if ui.button("Resume").clicked() {
                                             action = Some((item.tab_id, item.id, "resume"));
                                         }
@@ -2827,11 +2839,23 @@ impl TesseraApp {
                                 });
                                 ui.add_space(10.0);
                             }
+                            if !downloads.is_empty() {
+                                ui.horizontal(|ui| {
+                                    if ui.button("Clear finished downloads").clicked() {
+                                        clear_all = true;
+                                    }
+                                });
+                                ui.add_space(10.0);
+                            }
                             for download in &downloads {
-                                let name = std::path::Path::new(&download.path)
+                                let raw_name = std::path::Path::new(&download.path)
                                     .file_name()
                                     .map(|name| name.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| download.path.clone());
+                                let name = raw_name
+                                    .strip_suffix(".crdownload")
+                                    .unwrap_or(&raw_name)
+                                    .to_owned();
                                 ui.label(
                                     egui::RichText::new(name)
                                         .font(theme::semibold(14.0))
@@ -2839,19 +2863,30 @@ impl TesseraApp {
                                 );
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{} · {}",
-                                        download.state, download.path
+                                        "{} · {} bytes · {} · {}",
+                                        download.state,
+                                        download.received_bytes,
+                                        format_unix_ms(download.updated_at_ms),
+                                        download.path
                                     ))
                                     .font(theme::font(12.0))
                                     .color(p.text_secondary),
                                 );
-                                if !download.path.is_empty() && ui.button("Open folder").clicked() {
-                                    let arg = format!("/select,{}", download.path);
-                                    // S1: full system path, never PATH-resolved.
-                                    let explorer =
-                                        crate::platform::dll_hardening::system_explorer_path();
-                                    let _ = std::process::Command::new(explorer).arg(arg).spawn();
-                                }
+                                ui.horizontal(|ui| {
+                                    if !download.path.is_empty()
+                                        && ui.button("Open folder").clicked()
+                                    {
+                                        let arg = format!("/select,{}", download.path);
+                                        // S1: full system path, never PATH-resolved.
+                                        let explorer =
+                                            crate::platform::dll_hardening::system_explorer_path();
+                                        let _ =
+                                            std::process::Command::new(explorer).arg(arg).spawn();
+                                    }
+                                    if ui.button("Remove").clicked() {
+                                        remove_row = Some(download.id);
+                                    }
+                                });
                                 ui.add_space(10.0);
                             }
                         },
@@ -2863,6 +2898,15 @@ impl TesseraApp {
                 "cancel" => self.engine.download_cancel(tab_id, id),
                 "pause" => self.engine.download_pause(tab_id, id),
                 _ => self.engine.download_resume(tab_id, id),
+            }
+        }
+        // F11: finished-row removal (record only; files on disk stay).
+        if let Some(store) = &mut self.profile {
+            if let Some(id) = remove_row {
+                let _ = store.delete_download(id);
+            }
+            if clear_all {
+                let _ = store.clear_downloads();
             }
         }
     }
