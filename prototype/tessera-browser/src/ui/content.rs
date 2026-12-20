@@ -1343,8 +1343,8 @@ impl TesseraApp {
                     toggle_row(
                         ui,
                         p,
-                        "Send crash reports",
-                        "Off by default. When on, Tessera shows you the exact (redacted) report before anything is sent — URLs and credentials are removed first. Crash dumps always stay on this machine first.",
+                        "Keep crash dumps locally",
+                        "Owner decision S8: crash reports are local-only. There is no upload server and nothing is sent; dumps stay on this machine.",
                         &mut self.settings.privacy.crash_reporting,
                         true,
                     );

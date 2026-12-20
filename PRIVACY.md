@@ -15,7 +15,8 @@ Network activity.
 | Address-bar search | `verified` | DuckDuckGo template; only on submit; sends your query text. |
 | Weekly version-only update check | `not implemented` | Designed (backlog D3), not wired. Sends nothing today. |
 | Filter-list refreshes | `not implemented` | Bundled EasyList snapshot is local (`assets/easylist.txt`, parsed at startup, cached in the CEF cache dir). No refresh fetch exists yet. |
-| Crash reports | `partial` | `crash_reporter.cfg` is written with no ServerURL: dumps stay local under `%LOCALAPPDATA%\Tessera\User Data`. Nothing uploads today. Opt-in upload with payload preview is S8 (planned). |
+| Safe Browsing | `verified` (none) | Owner decision G5: **none**. Tessera sends no URL-reputation lookups and ships no Safe Browsing list. |
+| Crash reports | `verified` (local-only) | Owner decision S8: **local-only, no upload server**. `crash_reporter.cfg` has no ServerURL; dumps stay under `%LOCALAPPDATA%\Tessera\User Data`. Nothing uploads. |
 | Telemetry / analytics | `verified` (none) | Tessera ships no telemetry. No analytics SDK, no version ping, no identifier. |
 
 Method (S5): every `https://` literal in `src/` was audited 2026-12-20.
@@ -43,8 +44,8 @@ The only network-shaped constants are the DuckDuckGo search template
 
 ## Known gaps (honest list)
 
-- `partial` — Crashpad dumps are local-only today; the S8 opt-in
-  upload + redaction preview is not built.
+- `verified` — Crashpad dumps are local-only by owner decision S8;
+  there is intentionally no upload server or upload preview flow.
 - `partial` — Fingerprint reduction lowers entropy; it does not make
   you anonymous (S7 keeps reduction without randomisation).
 - `not implemented` — Update check and filter-list refresh (above).

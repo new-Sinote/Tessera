@@ -12,6 +12,12 @@
 //! DuckDuckGo search template (user-initiated navigation, not a
 //! background fetch) and test fixtures. CEF page traffic is the
 //! user's own browsing and is listed as its own row.
+//!
+//! Owner decisions recorded 2026-12-20:
+//! - G5 Safe Browsing: `none` — no Google Safe Browsing lookups and
+//!   no local/remote reputation list is shipped.
+//! - S8 crash reports: local-only — no upload server exists and
+//!   none will be contacted; dumps stay on this machine.
 
 /// Whether an endpoint class sends traffic today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,11 +87,20 @@ pub const NETWORK_ENDPOINTS: &[NetworkEndpoint] = &[
         state: EndpointState::NotImplemented,
     },
     NetworkEndpoint {
+        id: "safe_browsing",
+        title: "Safe Browsing",
+        target: "None — owner decision G5: no Safe Browsing service",
+        cadence: "Never",
+        payload: "Nothing; no URL reputation lookups are sent",
+        disableable: false,
+        state: EndpointState::LocalOnly,
+    },
+    NetworkEndpoint {
         id: "crash_reports",
         title: "Crash reports",
-        target: "Nowhere — dumps stay on this machine (no ServerURL)",
+        target: "Nowhere — owner decision S8: local-only, no upload server",
         cadence: "On renderer/browser crash (local dump only)",
-        payload: "Nothing leaves the machine today",
+        payload: "Nothing leaves the machine; no upload server exists",
         disableable: true,
         state: EndpointState::LocalOnly,
     },
@@ -133,6 +148,12 @@ mod tests {
             endpoint("crash_reports").map(|e| e.state),
             Some(EndpointState::LocalOnly)
         );
+        // G5 owner decision: Safe Browsing is none/local-only.
+        assert_eq!(
+            endpoint("safe_browsing").map(|e| e.state),
+            Some(EndpointState::LocalOnly)
+        );
+        assert!(!endpoint("safe_browsing").is_some_and(|e| e.disableable));
         assert!(endpoint("web_pages").is_some());
         assert!(endpoint("search").is_some());
         assert!(endpoint("update_check").is_some_and(|e| e.disableable));

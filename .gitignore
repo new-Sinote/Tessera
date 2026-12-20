@@ -1,6 +1,10 @@
 # Project-local downloaded binaries and dependencies (restore per RUST_AGENT_RESOURCES.md)
 .opencode/bin/
 .opencode/mcp/fast-anything/node_modules/
+# Preserved on agent/ecc-and-research-preserve; keep the overnight
+# working tree free of these local-only paths.
+.ecc-preserve-local/
+preserved/
 
 # Rust build artifacts (rebuild with `cargo build --release`; see docs/prototype/DEVELOPMENT_REPORT.md)
 target/

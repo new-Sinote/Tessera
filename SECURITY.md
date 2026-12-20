@@ -40,8 +40,11 @@ Non-toggleable core invariants (never exposed as settings):
 - Certificate validation: hard-block on errors (no Proceed path shipped).
 - Update signature verification (once R4 lands): unsigned artifacts are
   refused; SHA-256 + size verified before install.
-- No telemetry by default; crash reporting (when built) is opt-in with
-  per-report payload preview, no URLs/credentials by default.
+- No telemetry. Safe Browsing is **none** by owner decision G5: no
+  URL-reputation lookups are sent and no Safe Browsing list is shipped.
+- Crash reports are **local-only** by owner decision S8: Crashpad
+  dumps stay on this machine, there is no upload server, and nothing
+  is uploaded. Redaction helpers exist for local inspection only.
 
 Known limitations are documented in README → Known limits and in the
 credential-vault threat model (`docs/knowledge-base/17_*.md`). In

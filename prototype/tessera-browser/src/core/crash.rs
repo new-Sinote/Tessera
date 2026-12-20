@@ -1,12 +1,11 @@
 //! Crash-report payload policy (S8).
 //!
-//! Crash reporting is opt-in and off by default. Local dumps always
-//! stay on this machine first. Before anything could leave, the
-//! user sees the exact payload (preview) with URLs and credentials
-//! redacted — this module is the pure policy half: what a payload
-//! contains, what is redacted, and whether upload is allowed.
-//! No upload transport is wired today (there is no report server),
-//! so `can_upload` is structurally false until one exists.
+//! Owner decision (2026-12-20): crash reports are **local-only**.
+//! There is no upload server, no upload transport, and nothing in
+//! this module may send a payload anywhere. Crashpad dumps stay on
+//! this machine. The redaction/preview helpers remain as a local
+//! inspection policy if a future owner decision changes S8, but
+//! `can_upload` is permanently false under the current decision.
 
 /// One field of a crash-report payload preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,9 +118,9 @@ fn redact_assignments(text: &str) -> String {
     out
 }
 
-/// Build the redacted preview the user approves before any upload.
-/// `raw_fields` are the unfiltered (key, value) pairs; the returned
-/// preview redacts every value. Pure; tested.
+/// Build a redacted local-inspection preview. `raw_fields` are the
+/// unfiltered (key, value) pairs; the returned preview redacts
+/// every value. Pure; tested. This preview is never uploaded.
 pub fn build_preview(raw_fields: &[(String, String)]) -> Vec<PayloadField> {
     raw_fields
         .iter()
@@ -136,14 +135,13 @@ pub fn build_preview(raw_fields: &[(String, String)]) -> Vec<PayloadField> {
         .collect()
 }
 
-/// May this payload leave the machine right now? (S8 gates, all
-/// required): crash reporting opted in, user approved this exact
-/// preview, and a report server exists. The server check makes
-/// this structurally false today — there is nowhere to send to,
-/// and local dumps are the whole story until one is built.
-pub fn can_upload(opted_in: bool, user_approved: bool) -> bool {
-    const REPORT_SERVER: Option<&str> = None;
-    opted_in && user_approved && REPORT_SERVER.is_some()
+/// May this payload leave the machine? Under the S8 owner decision
+/// (local-only, no upload server), the answer is always no,
+/// regardless of opt-in or approval flags. The parameters remain
+/// so existing callers/tests keep compiling while the boundary is
+/// impossible to cross accidentally.
+pub fn can_upload(_opted_in: bool, _user_approved: bool) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -176,7 +174,7 @@ mod tests {
         assert!(!can_upload(true, false));
         assert!(
             !can_upload(true, true),
-            "no server wired: structurally no upload"
+            "S8 local-only decision: upload is always false"
         );
     }
 }
