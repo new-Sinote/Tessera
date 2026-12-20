@@ -51,7 +51,7 @@ use super::cef_state::ModalOwner;
 use super::focus::FocusState;
 use super::geometry::ViewportGeometry;
 use super::ActiveViewState;
-use super::{same_url, ProtocolConsentEvent, ShellShortcut, UiWaker};
+use super::{same_url, ProtocolConsentEvent, UiWaker};
 
 mod context_menu;
 mod dialogs;
@@ -62,6 +62,8 @@ mod permission;
 mod popup;
 mod request;
 
+#[cfg(test)]
+use self::network::FINGERPRINT_REDUCTION_SCRIPT;
 pub use self::network::{
     adblock_blocked_count, adblock_enabled, block_fingerprinting_enabled,
     block_third_party_cookies_enabled, https_first_enabled, set_adblock_enabled,
@@ -69,7 +71,7 @@ pub use self::network::{
 };
 use self::network::{
     adblock_engine, adblock_request_type, load_adblock_engine, CefThirdPartyCookieFilter,
-    ADBLOCK_BLOCKED_COUNT, ADBLOCK_ENGINE, FINGERPRINT_REDUCTION_SCRIPT,
+    ADBLOCK_BLOCKED_COUNT, ADBLOCK_ENGINE,
 };
 
 pub(super) use self::context_menu::userfree_to_string;
@@ -92,7 +94,10 @@ use self::downloads::{
     lock_download_active, lock_download_finals, remove_zero_byte_reserved,
     take_download_reserved_for_tab, CefDownloadHandler,
 };
-use self::handlers::{CefAudioHandler, CefDialogHandler, CefFindHandler, CefPrintHandler};
+use self::handlers::{
+    CefAudioHandler, CefDialogHandler, CefDisplayHandler, CefFindHandler, CefFocusHandler,
+    CefKeyboardHandler, CefLoadHandler, CefPrintHandler,
+};
 use self::permission::{
     lock_permission_callbacks, refresh_tab_suspension, take_permissions_for_tab,
     CefPermissionHandler, PermissionCallback,
@@ -107,7 +112,7 @@ use self::request::{
     cert_host_denied, host_of_url, open_urlfrom_tab_action, remember_cert_denied,
     BrowseProbeFields, OpenUrlAction,
 };
-use self::request::{request_probe_enabled, tab_url_matches, url_scheme, CefRequestHandler};
+use self::request::{request_probe_enabled, url_scheme, CefRequestHandler};
 
 const CEF_DISPLAY_VERSION: &str = "158.1.1";
 
@@ -1028,299 +1033,6 @@ wrap_resource_request_handler! {
                 return ReturnValue::CANCEL;
             }
             ReturnValue::CONTINUE
-        }
-    }
-}
-
-wrap_display_handler! {
-    struct CefDisplayHandler {
-        shared: Arc<Mutex<SharedState>>,
-        waker: UiWaker,
-    }
-
-    impl DisplayHandler {
-        fn on_address_change(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            url: Option<&CefString>,
-        ) {
-            let Some(frame) = frame else {
-                return;
-            };
-            if frame.is_main() == 0 {
-                return;
-            }
-            let Some(url) = url else {
-                return;
-            };
-            let text = url.to_string();
-            let mut state = lock_state(&self.shared);
-            // Ignore the initial blank document if a real navigation is
-            // already expected.
-            if text == "about:blank"
-                && state
-                    .expected_url
-                    .as_deref()
-                    .is_some_and(|expected| expected != "about:blank")
-            {
-                return;
-            }
-            if state.current_url.as_deref() != Some(text.as_str()) {
-                state.current_url = Some(text);
-                drop(state);
-                self.waker.engine_wake();
-            }
-        }
-
-        fn on_media_access_change(
-            &self,
-            _browser: Option<&mut Browser>,
-            has_video_access: ::std::os::raw::c_int,
-            has_audio_access: ::std::os::raw::c_int,
-        ) {
-            // F15 in-use chips: mirror CEF's capture state into
-            // SharedState and wake the shell (toolbar indicators).
-            let video = has_video_access != 0;
-            let audio = has_audio_access != 0;
-            let mut state = lock_state(&self.shared);
-            if state.media_video != video || state.media_audio != audio {
-                state.media_video = video;
-                state.media_audio = audio;
-                drop(state);
-                self.waker.engine_wake();
-            }
-        }
-
-        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            let title = title
-                .map(CefString::to_string)
-                .filter(|title| !title.trim().is_empty());
-            let mut state = lock_state(&self.shared);
-            if state.title != title {
-                state.title = title;
-                drop(state);
-                self.waker.engine_wake();
-            }
-        }
-    }
-}
-
-wrap_load_handler! {
-    struct CefLoadHandler {
-        tab_id: u64,
-        shared: Arc<Mutex<SharedState>>,
-        waker: UiWaker,
-    }
-
-    impl LoadHandler {
-        fn on_load_start(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            _transition_type: TransitionType,
-        ) {
-            let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
-            if !is_main {
-                return;
-            }
-            // A main-frame navigation dismisses pending permission
-            // prompts. General prompts get CEF's own dismiss callback,
-            // but media prompts have none — without this cleanup their
-            // registry entry, shell prompt, and child suspension would
-            // orphan on the dead document.
-            for (request_id, entry) in take_permissions_for_tab(self.tab_id) {
-                if let PermissionCallback::Media(callback) = entry.callback {
-                    callback.cancel();
-                }
-                self.waker.permission_cancelled(request_id);
-            }
-            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
-                self.waker.context_menu_cancelled(request_id);
-            }
-            refresh_tab_suspension(self.tab_id, &self.shared);
-        }
-        fn on_load_end(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            _http_status_code: i32,
-        ) {
-            // R6 fingerprinting reduction (best-effort, main frame):
-            // narrow the most abused signals pages read without consent.
-            // Canvas/WebGL *content* is left alone (breaking it breaks
-            // legitimate graphics); we reduce identifying surface.
-            if block_fingerprinting_enabled()
-                && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
-            {
-                if let Some(frame) = &frame {
-                    frame.execute_java_script(
-                        Some(&CefString::from(FINGERPRINT_REDUCTION_SCRIPT)),
-                        None,
-                        0,
-                    );
-                }
-            }
-            let reset = {
-                let mut state = lock_state(&self.shared);
-                let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
-                if state.reset_scroll_on_load && is_main {
-                    state.reset_scroll_on_load = false;
-                    true
-                } else {
-                    false
-                }
-            };
-            if reset {
-                if let Some(frame) = frame {
-                    // CEF/Chromium preserves the scroll offset across a
-                    // reload; reset it once the new document has loaded so a
-                    // reload returns the page to the top.
-                    frame.execute_java_script(
-                        Some(&CefString::from(
-                            "window.scrollTo(0, 0);\
-                             document.documentElement.scrollTop = 0;\
-                             document.body.scrollTop = 0;",
-                        )),
-                        None,
-                        0,
-                    );
-                }
-            }
-        }
-
-        fn on_loading_state_change(
-            &self,
-            _browser: Option<&mut Browser>,
-            is_loading: i32,
-            _can_go_back: i32,
-            _can_go_forward: i32,
-        ) {
-            let mut state = lock_state(&self.shared);
-            let loading = is_loading != 0;
-            if loading && state.error.is_some() {
-                state.error = None;
-                state.failure = None;
-                state.error_suspended = false;
-                drop(state);
-                self.waker.engine_wake();
-            }
-        }
-
-        fn on_load_error(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            error_code: Errorcode,
-            error_text: Option<&CefString>,
-            failed_url: Option<&CefString>,
-        ) {
-            if frame.is_some_and(|frame| frame.is_main() == 0) {
-                return;
-            }
-            let code = cef::sys::cef_errorcode_t::from(error_code);
-            if code == cef::sys::cef_errorcode_t::ERR_ABORTED {
-                return;
-            }
-            let message = error_text
-                .map(CefString::to_string)
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or_else(|| format!("Load failed ({})", code as i32));
-            let failed_url_text = failed_url.map(CefString::to_string);
-            let mut state = lock_state(&self.shared);
-            // Same guard as set_tab_error: never stamp a load error onto a
-            // shell-closed tab or a different navigation's page.
-            let applies = !state.closed
-                && failed_url_text
-                    .as_deref()
-                    .filter(|url| !url.is_empty())
-                    .map(|url| tab_url_matches(&state, url))
-                    .unwrap_or(true);
-            if applies && state.error.as_deref() != Some(message.as_str()) {
-                state.failure = Some(classify_load_error(
-                    code as i32,
-                    failed_url_text.clone().unwrap_or_default(),
-                    message.clone(),
-                ));
-                state.error_suspended = true;
-                state.error = Some(message);
-                drop(state);
-                self.waker.engine_wake();
-            }
-        }
-    }
-}
-
-wrap_keyboard_handler! {
-    struct CefKeyboardHandler {
-        shared: Arc<Mutex<SharedState>>,
-        waker: UiWaker,
-    }
-
-    impl KeyboardHandler {
-        fn on_pre_key_event(
-            &self,
-            _browser: Option<&mut Browser>,
-            event: Option<&KeyEvent>,
-            _os_event: Option<&mut cef::sys::MSG>,
-            is_keyboard_shortcut: Option<&mut i32>,
-        ) -> i32 {
-            let Some(event) = event else {
-                return 0;
-            };
-            // CEF's RAWKEYDOWN corresponds to a Windows WM_KEYDOWN; handling
-            // it here forwards shell shortcuts before the page consumes them.
-            if event.type_ != KeyEventType::RAWKEYDOWN {
-                return 0;
-            }
-            let ctrl = event.modifiers & 4 != 0; // EVENTFLAG_CONTROL_DOWN
-            let alt = event.modifiers & 8 != 0; // EVENTFLAG_ALT_DOWN
-            let shift = event.modifiers & 2 != 0; // EVENTFLAG_SHIFT_DOWN
-            let key = event.windows_key_code as u32;
-            // Esc closes the find bar (only while it is open on this
-            // tab); otherwise Esc belongs to the page.
-            const VK_ESCAPE: u32 = 0x1B;
-            if key == VK_ESCAPE
-                && !ctrl
-                && !alt
-                && !shift
-                && lock_state(&self.shared).find_bar_open
-            {
-                self.waker.shortcut(ShellShortcut::CloseFind);
-                if let Some(flag) = is_keyboard_shortcut {
-                    *flag = 1;
-                }
-                return 1;
-            }
-            let Some(shortcut) = ShellShortcut::from_virtual_key(ctrl, alt, shift, key) else {
-                return 0;
-            };
-            self.waker.shortcut(shortcut);
-            if let Some(flag) = is_keyboard_shortcut {
-                *flag = 1;
-            }
-            1
-        }
-    }
-}
-
-wrap_focus_handler! {
-    struct CefFocusHandler {
-        shared: Arc<Mutex<SharedState>>,
-        waker: UiWaker,
-    }
-
-    impl FocusHandler {
-        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
-            let mut state = lock_state(&self.shared);
-            state.page_focus = true;
-            if state.programmatic_focus {
-                state.programmatic_focus = false;
-            } else {
-                state.focus_epoch = state.focus_epoch.wrapping_add(1);
-            }
-            drop(state);
-            self.waker.engine_wake();
         }
     }
 }
