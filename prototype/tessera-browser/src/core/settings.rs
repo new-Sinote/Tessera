@@ -100,6 +100,89 @@ impl Default for Settings {
     }
 }
 
+/// Feature class (F2, ADR-0003). Core invariants are never toggles;
+/// optional features have a real off state; security-sensitive opt-ins
+/// are off by default and need explicit confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureClass {
+    CoreInvariant,
+    Optional,
+    SecuritySensitiveOptIn,
+}
+
+/// The static registry: (settings id, display name, class). Every
+/// user-facing toggle must appear here (unit-tested); F4 builds
+/// presets/search on this table.
+pub const FEATURES: &[(&str, &str, FeatureClass)] = &[
+    (
+        "sandbox",
+        "Sandbox (bundled layout)",
+        FeatureClass::CoreInvariant,
+    ),
+    (
+        "cert_validation",
+        "Certificate validation",
+        FeatureClass::CoreInvariant,
+    ),
+    (
+        "update_signatures",
+        "Update signature checks",
+        FeatureClass::CoreInvariant,
+    ),
+    (
+        "protect_activity",
+        "Protect active tabs (always on)",
+        FeatureClass::CoreInvariant,
+    ),
+    (
+        "block_ads_trackers",
+        "Block ads and trackers",
+        FeatureClass::Optional,
+    ),
+    (
+        "block_third_party_cookies",
+        "Block third-party cookies",
+        FeatureClass::Optional,
+    ),
+    ("https_first", "HTTPS-first mode", FeatureClass::Optional),
+    (
+        "block_fingerprinting",
+        "Block fingerprinting",
+        FeatureClass::Optional,
+    ),
+    ("memory_saver", "Memory saver mode", FeatureClass::Optional),
+    (
+        "never_sleep_pinned",
+        "Never sleep pinned tabs",
+        FeatureClass::Optional,
+    ),
+    ("reduce_motion", "Reduce motion", FeatureClass::Optional),
+    ("density", "Interface density", FeatureClass::Optional),
+    (
+        "devtools",
+        "DevTools / remote debugging (TESSERA_DEVTOOLS=1)",
+        FeatureClass::SecuritySensitiveOptIn,
+    ),
+    (
+        "per_site_js_css",
+        "Per-site JavaScript/CSS (Boosts)",
+        FeatureClass::SecuritySensitiveOptIn,
+    ),
+    (
+        "credential_capture",
+        "Credential capture/export",
+        FeatureClass::SecuritySensitiveOptIn,
+    ),
+];
+
+/// Class of a registered feature id, or None if unregistered.
+pub fn feature_class_of(id: &str) -> Option<FeatureClass> {
+    FEATURES
+        .iter()
+        .find(|(fid, _, _)| *fid == id)
+        .map(|(_, _, class)| *class)
+}
+
 impl Settings {
     /// Clamp and repair loaded values so invariants hold after deserialization.
     pub fn sanitize(&mut self) {
@@ -262,6 +345,53 @@ mod tests {
             let _ = fs::remove_dir_all(parent);
         }
         Ok(())
+    }
+
+    #[test]
+    fn feature_registry_classifies_every_toggle() {
+        // F2: every shipped toggle resolves to a class; invariants are
+        // never Optional; security-sensitive defaults stay opt-in.
+        for id in [
+            "block_ads_trackers",
+            "block_third_party_cookies",
+            "https_first",
+            "block_fingerprinting",
+            "memory_saver",
+            "never_sleep_pinned",
+            "reduce_motion",
+            "density",
+        ] {
+            assert_eq!(
+                feature_class_of(id),
+                Some(FeatureClass::Optional),
+                "{id} must be Optional"
+            );
+        }
+        for id in [
+            "sandbox",
+            "cert_validation",
+            "update_signatures",
+            "protect_activity",
+        ] {
+            assert_eq!(
+                feature_class_of(id),
+                Some(FeatureClass::CoreInvariant),
+                "{id} must be a core invariant"
+            );
+        }
+        for id in ["devtools", "per_site_js_css", "credential_capture"] {
+            assert_eq!(
+                feature_class_of(id),
+                Some(FeatureClass::SecuritySensitiveOptIn),
+                "{id} must be security-sensitive opt-in"
+            );
+        }
+        assert_eq!(feature_class_of("nope"), None);
+        // Registry ids are unique.
+        let mut seen = std::collections::HashSet::new();
+        for (id, _, _) in FEATURES {
+            assert!(seen.insert(*id), "duplicate feature id {id}");
+        }
     }
 
     #[test]
