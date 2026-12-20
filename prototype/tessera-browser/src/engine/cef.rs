@@ -49,7 +49,10 @@ use super::cef_state::{ModalKind, ModalOwner};
 use super::focus::FocusState;
 use super::geometry::ViewportGeometry;
 use super::ActiveViewState;
-use super::{same_url, JsDialogEvent, JsDialogKind, PermissionPromptEvent, ShellShortcut, UiWaker};
+use super::{
+    same_url, JsDialogEvent, JsDialogKind, PermissionPromptEvent, ProtocolConsentEvent,
+    ShellShortcut, UiWaker,
+};
 
 mod request;
 
@@ -1299,6 +1302,7 @@ fn third_party_cookie_decision(
 
 wrap_resource_request_handler! {
     struct CefResourceRequestHandler {
+        tab_id: u64,
         is_navigation: bool,
         request_initiator: String,
         waker: UiWaker,
@@ -1327,15 +1331,20 @@ wrap_resource_request_handler! {
             if crate::core::protocol::scheme_offerable(&scheme) {
                 let command = crate::core::protocol::target_command(&scheme);
                 let app = crate::core::protocol::target_label(&scheme, command.as_deref());
-                // Route to the shell prompt via a toast-shaped wake:
-                // the shell owns consent UI. Until that lands, the
-                // handoff is denied (safe default) and probe-logged.
                 if request_probe_enabled() {
                     eprintln!(
                         "REQUEST_PROBE protocol_execution_denied scheme={scheme} app={app} url={url}"
                     );
                 }
-                self.waker.engine_wake();
+                // S6: hand the exact URL + target app to the shell
+                // consent prompt. Execution stays denied here; only
+                // an explicit user approval relaunches (shell side).
+                self.waker.protocol_consent(ProtocolConsentEvent {
+                    tab_id: self.tab_id,
+                    url,
+                    scheme,
+                    app_label: app,
+                });
             } else if request_probe_enabled() {
                 eprintln!("REQUEST_PROBE protocol_execution_blocked scheme={scheme} url={url}");
             }
@@ -2355,13 +2364,13 @@ wrap_request_handler! {
             request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            // R3+R6: intercept when adblock OR third-party-cookie
-            // blocking is on; both fully off returns None (CEF
-            // defaults untouched).
-            if !adblock_enabled() && !block_third_party_cookies_enabled() {
-                return None;
-            }
+            // S6: always install — on_protocol_execution must be
+            // reachable even with adblock/cookies off (deny-first is
+            // the only thing standing between a page and a silent OS
+            // launch). The other callbacks no-op when their feature
+            // is off (adblock check / cookie filter both guard).
             Some(CefResourceRequestHandler::new(
+                self.tab_id,
                 is_navigation != 0,
                 request_initiator
                     .map(CefString::to_string)
@@ -2465,7 +2474,7 @@ wrap_request_handler! {
                         transition,
                         resource_type,
                         method,
-                        url,
+                        url: url.clone(),
                     })
                 );
                 if !allowed {
@@ -2474,6 +2483,21 @@ wrap_request_handler! {
                         self.tab_id
                     );
                 }
+            }
+            // S6: an offerable external scheme (mailto:/tel:/webcal:)
+            // still cancels the navigation, but first offers the
+            // user the consent prompt — page clicks often only ever
+            // reach this callback, never on_protocol_execution.
+            if !allowed && crate::core::protocol::scheme_offerable(&scheme) {
+                let command = crate::core::protocol::target_command(&scheme);
+                let app =
+                    crate::core::protocol::target_label(&scheme, command.as_deref());
+                self.waker.protocol_consent(ProtocolConsentEvent {
+                    tab_id: self.tab_id,
+                    url: url.clone(),
+                    scheme: scheme.clone(),
+                    app_label: app,
+                });
             }
             if allowed { 0 } else { 1 }
         }

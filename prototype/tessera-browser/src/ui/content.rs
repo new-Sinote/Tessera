@@ -1751,6 +1751,28 @@ impl TesseraApp {
                             }
                         });
                     }
+                    ui.add_space(12.0);
+                    // S6: detection-only default-browser status.
+                    // Tessera never registers itself silently; the
+                    // choice lives in Windows Settings.
+                    paragraph(
+                        ui,
+                        if crate::core::protocol::is_default_browser() {
+                            "Default browser: Tessera is your default browser for web links."
+                        } else {
+                            "Default browser: Tessera is not your default browser. To change this, open Windows Settings → Apps → Default apps and pick Tessera — Tessera never registers itself silently."
+                        },
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    paragraph(
+                        ui,
+                        "External links (mailto:, tel:, webcal:) always ask first and show the exact link plus the app that would open it.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
                 });
                 ui.add_space(16.0);
                 // F15: permissions source of truth — SQLite is

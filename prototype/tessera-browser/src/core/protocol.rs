@@ -85,6 +85,62 @@ pub fn target_label(scheme: &str, command: Option<&str>) -> String {
     }
 }
 
+/// Pure gate for an approved relaunch (S6): the URL must target an
+/// offerable scheme with a non-empty target and contain no control
+/// characters (which could smuggle a second directive past the
+/// shell dialog). The shell shows the exact stored URL and approves
+/// it verbatim — nothing is reconstructed here.
+pub fn launch_target_ok(url: &str) -> bool {
+    !url.is_empty()
+        && url.len() <= 4096
+        && !url.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        && scheme_offerable(&scheme_of(url))
+        && url
+            .split_once(':')
+            .is_some_and(|(_, rest)| !rest.is_empty())
+}
+
+/// Launch the OS handler for a user-approved URL (S6). Windows:
+/// `ShellExecuteW("open", url)` after [`launch_target_ok`]; true
+/// only when the shell reports success (return value > 32). Other
+/// platforms: false (fail closed — no handler is ever guessed).
+pub fn launch_approved(url: &str) -> bool {
+    if !launch_target_ok(url) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        windows_launch_approved(url)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn windows_launch_approved(url: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
+    let wide_url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both buffers are NUL-terminated and outlive the call;
+    // hwnd/parameters/directory are null per the ShellExecuteW
+    // contract (no parameters — the URL is the file argument).
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide_op.as_ptr(),
+            wide_url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOW,
+        )
+    };
+    // HINSTANCE > 32 means success (legacy shell contract).
+    result as isize > 32
+}
+
 /// Is Tessera the default http/https browser? Detection only (S6):
 /// reads the UserChoice ProgID. Never writes registration — the
 /// OS-supported "make default" flow is user-initiated in Settings.
@@ -165,6 +221,22 @@ fn windows_is_default_browser() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_target_validation_gates_relaunch() {
+        // S6: only offerable schemes with a real target may relaunch;
+        // control characters and empty targets are refused.
+        assert!(launch_target_ok("mailto:someone@example.com"));
+        assert!(launch_target_ok("tel:+15551234567"));
+        assert!(launch_target_ok("webcal://calendar.example/feed.ics"));
+        assert!(!launch_target_ok("https://example.com"));
+        assert!(!launch_target_ok("slack://open"));
+        assert!(!launch_target_ok("javascript:alert(1)"));
+        assert!(!launch_target_ok("mailto:"));
+        assert!(!launch_target_ok(""));
+        assert!(!launch_target_ok("mailto:a@b\nInjected: x"));
+        assert!(!launch_target_ok("tel:+123\0"));
+    }
 
     #[test]
     fn offerable_schemes_and_target_labels() {

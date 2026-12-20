@@ -54,6 +54,7 @@ pub enum UserEvent {
     PermissionCancelled(u64),
     ContextMenu(crate::engine::ContextMenuEvent),
     ContextMenuCancelled(u64),
+    ProtocolConsent(crate::engine::ProtocolConsentEvent),
 }
 
 pub fn run_app(sandbox_info: *mut u8) -> Result<(), Box<dyn Error>> {
@@ -155,6 +156,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ContextMenuCancelled(request_id) => {
                 runtime.on_context_menu_cancelled(request_id)
             }
+            UserEvent::ProtocolConsent(event) => runtime.on_protocol_consent(event),
         }
     }
 
@@ -330,6 +332,11 @@ impl Runtime {
 
     fn on_context_menu_cancelled(&mut self, request_id: u64) {
         self.app.handle_context_menu_cancelled(request_id);
+        self.window.request_redraw();
+    }
+
+    fn on_protocol_consent(&mut self, event: crate::engine::ProtocolConsentEvent) {
+        self.app.handle_protocol_consent(&self.egui.egui_ctx, event);
         self.window.request_redraw();
     }
 

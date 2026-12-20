@@ -15,7 +15,7 @@ use crate::core::{
 };
 use crate::engine::{
     media_permission_names, permission_names, ContextMenuEvent, Engine, JsDialogEvent,
-    JsDialogKind, PermissionPromptEvent,
+    JsDialogKind, PermissionPromptEvent, ProtocolConsentEvent,
 };
 use crate::platform::{self, PlatformInfo};
 use crate::theme::{self, Metrics, Palette};
@@ -216,6 +216,18 @@ pub struct PermissionPromptRequest {
     pub(super) focus_given: bool,
 }
 
+/// A pending external-protocol consent prompt (S6). The exact URL
+/// was already denied by CEF; approval relaunches it verbatim via
+/// `core::protocol::launch_approved` — nothing is reconstructed.
+#[derive(Debug, Clone)]
+pub struct ProtocolConsentRequest {
+    pub(super) tab_id: u64,
+    pub(super) url: String,
+    pub(super) scheme: String,
+    pub(super) app_label: String,
+    pub(super) focus_given: bool,
+}
+
 /// A pending custom context menu presented by the shell at the page
 /// click point. The engine holds the CEF callback; answering removes
 /// the entry and continues it (or cancels on outside-click/Esc).
@@ -309,6 +321,9 @@ pub struct TesseraApp {
     pub(super) js_dialogs: VecDeque<JsDialogRequest>,
     pub(super) permission_prompts: VecDeque<PermissionPromptRequest>,
     pub(super) context_menus: VecDeque<ContextMenuRequest>,
+    /// S6 pending external-protocol consent prompts (shell-owned;
+    /// dropped when their tab closes).
+    pub(super) protocol_prompts: VecDeque<ProtocolConsentRequest>,
     /// In-memory permission decisions for this session only (M1 scope;
     /// persistence arrives with the M2 store). Keyed by
     /// (origin, media, mask): media and general-prompt masks are
@@ -586,6 +601,7 @@ impl TesseraApp {
             js_dialogs: VecDeque::new(),
             permission_prompts: VecDeque::new(),
             context_menus: VecDeque::new(),
+            protocol_prompts: VecDeque::new(),
             permission_decisions: HashMap::new(),
             vault_lock: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::core::vault::VaultLock::default(),
@@ -1474,6 +1490,61 @@ impl TesseraApp {
         }
     }
 
+    /// Queue an external-protocol consent prompt from the engine
+    /// (S6). The URL was already denied by CEF; this only asks.
+    /// Duplicate pending URLs are coalesced.
+    pub(crate) fn handle_protocol_consent(&mut self, ctx: &Context, event: ProtocolConsentEvent) {
+        if self.protocol_prompts.iter().any(|req| req.url == event.url) {
+            return;
+        }
+        let is_active = self
+            .session
+            .active_tab()
+            .is_some_and(|tab| tab.id == event.tab_id);
+        self.protocol_prompts.push_back(ProtocolConsentRequest {
+            tab_id: event.tab_id,
+            url: event.url,
+            scheme: event.scheme,
+            app_label: event.app_label,
+            focus_given: is_active,
+        });
+        if is_active {
+            self.engine.focus_shell();
+            ctx.memory_mut(|memory| memory.surrender_focus(omnibox_id()));
+        }
+        ctx.request_repaint();
+    }
+
+    /// Answer the pending protocol prompt for `url`: approval
+    /// relaunches the stored URL verbatim (re-validated); denial or
+    /// dismissal just drops it. Restores page focus when we took it.
+    fn answer_protocol_prompt(&mut self, ctx: &Context, url: &str, approved: bool) {
+        let Some(index) = self.protocol_prompts.iter().position(|req| req.url == url) else {
+            return;
+        };
+        let Some(req) = self.protocol_prompts.remove(index) else {
+            return;
+        };
+        if req.focus_given {
+            self.engine.restore_page_focus();
+        }
+        if approved {
+            if crate::core::protocol::launch_approved(&req.url) {
+                self.show_toast(
+                    ctx,
+                    format!("Opened {} with {}.", req.scheme, req.app_label),
+                    ToastKind::Info,
+                );
+            } else {
+                self.show_toast(
+                    ctx,
+                    "Could not open that with another app.",
+                    ToastKind::Warning,
+                );
+            }
+        }
+    }
+
     fn answer_context_menu_by_id(&mut self, request_id: u64, command: Option<i32>) {
         let Some(index) = self
             .context_menus
@@ -1982,6 +2053,100 @@ impl TesseraApp {
     /// operation; exact-origin match only (`autofill_allowed`);
     /// private tabs never touch the vault. Fire-and-forget JS fill
     /// through the existing eval channel (no renderer IPC needed).
+    /// S6 consent prompt: exact URL + target app, Block primary.
+    /// Shown for the active tab's oldest pending request; prompts
+    /// for closed tabs are dropped.
+    fn paint_protocol_prompt(&mut self, ctx: &Context) {
+        let valid_tabs: Vec<u64> = self
+            .session
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+            .collect();
+        self.protocol_prompts
+            .retain(|req| valid_tabs.contains(&req.tab_id));
+        let active_id = self.session.active_tab().map(|tab| tab.id);
+        let Some(mut req) = self
+            .protocol_prompts
+            .iter()
+            .find(|req| Some(req.tab_id) == active_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !req.focus_given {
+            self.engine.focus_shell();
+            req.focus_given = true;
+        }
+        let palette = self.palette.clone();
+        let mut answer: Option<bool> = None;
+        egui::Window::new("Open another app?")
+            .id(egui::Id::unique(("tessera_protocol", req.url.clone())))
+            .title_bar(true)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.elevated)
+                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                widgets::paragraph(
+                    ui,
+                    "This page wants to open the following link in another app:",
+                    theme::font(13.0),
+                    palette.text_primary,
+                    360.0,
+                );
+                ui.add_space(8.0);
+                let shown = widgets::ellipsize(ui.painter(), &req.url, theme::font(12.0), 360.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(360.0, 18.0), Sense::hover());
+                ui.painter().text(
+                    rect.min,
+                    egui::Align2::LEFT_TOP,
+                    shown,
+                    theme::font(12.0),
+                    palette.text_secondary,
+                );
+                ui.add_space(4.0);
+                widgets::paragraph(
+                    ui,
+                    &format!("{} ({})", req.app_label, req.scheme),
+                    theme::font(12.0),
+                    palette.text_secondary,
+                    360.0,
+                );
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::button(ui, &palette, "Block", None, widgets::ButtonKind::Primary)
+                        .clicked()
+                    {
+                        answer = Some(false);
+                    }
+                    ui.add_space(10.0);
+                    if widgets::button(ui, &palette, "Open", None, widgets::ButtonKind::Secondary)
+                        .clicked()
+                    {
+                        answer = Some(true);
+                    }
+                });
+            });
+        if let Some(approved) = answer {
+            self.answer_protocol_prompt(ctx, &req.url, approved);
+        } else if let Some(entry) = self
+            .protocol_prompts
+            .iter_mut()
+            .find(|entry| entry.url == req.url)
+        {
+            entry.focus_given = req.focus_given;
+        }
+    }
+
     fn fill_saved_credential(&mut self, ctx: &Context, page_url: &str) {
         if self.session.active_tab().is_some_and(|tab| tab.private) {
             self.show_toast(
@@ -3047,6 +3212,7 @@ impl TesseraApp {
         self.paint_toast(&ctx);
         self.paint_js_dialog(&ctx);
         self.paint_permission_prompt(&ctx);
+        self.paint_protocol_prompt(&ctx);
         self.paint_context_menu(&ctx, content_rect);
 
         // Reconcile once more so UI commands from this frame (tab switches,

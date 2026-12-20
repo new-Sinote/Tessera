@@ -210,6 +210,14 @@ impl UiWaker {
     pub fn context_menu_cancelled(&self, request_id: u64) {
         self.send(UserEvent::ContextMenuCancelled(request_id));
     }
+
+    /// Hand an external-protocol consent request to the shell (S6).
+    /// Called from CEF's UI thread after the OS execution was already
+    /// denied; only the user's explicit approval relaunches. Returns
+    /// false when the event loop is already gone.
+    pub fn protocol_consent(&self, event: ProtocolConsentEvent) -> bool {
+        self.send(UserEvent::ProtocolConsent(event))
+    }
 }
 
 /// Snapshot of the page context a custom context menu was requested for.
@@ -301,6 +309,19 @@ pub fn media_permission_names(mask: u32) -> Vec<&'static str> {
         .filter(|(bit, _)| mask & bit != 0)
         .map(|(_, name)| name)
         .collect()
+}
+
+/// An external-protocol handoff request handed from CEF's UI thread
+/// to the shell (S6). Carries the exact page-requested URL plus the
+/// human label of the OS app that would run, resolved at request
+/// time. There is no CEF continuation: execution was denied first,
+/// and approval relaunches the stored URL verbatim from the shell.
+#[derive(Debug, Clone)]
+pub struct ProtocolConsentEvent {
+    pub tab_id: u64,
+    pub url: String,
+    pub scheme: String,
+    pub app_label: String,
 }
 
 /// A permission prompt request handed from CEF's UI thread to the shell.
