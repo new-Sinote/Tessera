@@ -37,6 +37,8 @@ pub enum Icon {
     Lock,
     Unlock,
     AlertTriangle,
+    Mic,
+    Video,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +156,8 @@ pub fn lucide(icon: Icon) -> Lucide {
         Icon::Lock => Lucide::Lock,
         Icon::Unlock => Lucide::LockOpen,
         Icon::AlertTriangle => Lucide::TriangleAlert,
+        Icon::Mic => Lucide::Mic,
+        Icon::Video => Lucide::Video,
     }
 }
 

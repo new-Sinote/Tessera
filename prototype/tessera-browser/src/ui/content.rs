@@ -1558,7 +1558,7 @@ impl TesseraApp {
                             ui.available_width(),
                         );
                     } else {
-                        let mut revoke: Option<String> = None;
+                        let mut revoke: Option<(String, i64)> = None;
                         for row in &rows {
                             let kinds = if row.kind == 1 {
                                 crate::engine::media_permission_names(
@@ -1588,20 +1588,23 @@ impl TesseraApp {
                             ui.horizontal(|ui| {
                                 paragraph(ui, &label, theme::font(12.0), p.text_primary, 430.0);
                                 if button(ui, p, "Revoke", None, ButtonKind::Secondary).clicked() {
-                                    revoke = Some(row.host.clone());
+                                    revoke = Some((row.host.clone(), row.kind));
                                 }
                             });
                             ui.add_space(4.0);
                         }
-                        if let Some(host) = revoke {
+                        if let Some((host, kind)) = revoke {
                             if let Some(store) = &mut self.profile {
-                                let _ = store.delete_permissions_for_host(&host);
+                                let _ = store.delete_permissions_for_host_kind(&host, kind);
                             }
-                            // Instant: drop every cached decision whose
-                            // origin/space matches the revoked host key.
+                            // Instant, kind-scoped: drop cached decisions
+                            // for this host+kind only (media flag maps
+                            // kind 1, general prompts kind 0).
                             self.permission_decisions
-                                .retain(|(origin, space_key, _, _), _| {
-                                    crate::core::permission_db_host(space_key, origin) != host
+                                .retain(|(origin, space_key, media, _), _| {
+                                    !(*media == (kind == 1)
+                                        && crate::core::permission_db_host(space_key, origin)
+                                            == host)
                                 });
                             self.show_toast(
                                 ui.ctx(),

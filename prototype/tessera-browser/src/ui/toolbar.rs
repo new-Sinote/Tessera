@@ -67,6 +67,20 @@ impl TesseraApp {
         let _trust_resp = widgets::icon_button(ui, &p, trust_rect, trust.0, trust.2, true, false);
         x += btn + 4.0;
 
+        // F15 in-use chips: microphone/camera currently capturing on
+        // the active tab (CEF on_media_access_change). Icon-only
+        // indicators with hover text; no click action.
+        if self.active_media_audio {
+            let chip = Rect::from_center_size(Pos2::new(x + btn / 2.0, by), Vec2::splat(btn));
+            let _ = widgets::icon_button(ui, &p, chip, Icon::Mic, "Microphone in use", false, true);
+            x += btn + 2.0;
+        }
+        if self.active_media_video {
+            let chip = Rect::from_center_size(Pos2::new(x + btn / 2.0, by), Vec2::splat(btn));
+            let _ = widgets::icon_button(ui, &p, chip, Icon::Video, "Camera in use", false, true);
+            x += btn + 2.0;
+        }
+
         // Omnibox: one quiet surface with a leading trust icon slot.
         let field_h = if compact { 30.0 } else { 34.0 };
         let field = Rect::from_min_size(

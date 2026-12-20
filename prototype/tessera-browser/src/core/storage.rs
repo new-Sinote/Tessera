@@ -1145,6 +1145,16 @@ impl ProfileStore {
         Ok(removed as u64)
     }
 
+    /// F15: delete one kind's decision for a host (dashboard revoke
+    /// is per-row/kind, not host-wide). Returns rows deleted.
+    pub fn delete_permissions_for_host_kind(&mut self, host: &str, kind: i64) -> Result<u64> {
+        let removed = self.conn.execute(
+            "DELETE FROM permissions WHERE host = ?1 AND kind = ?2",
+            params![host, kind],
+        )?;
+        Ok(removed as u64)
+    }
+
     /// Delete every visit whose URL starts with `prefix` (per-site
     /// clear). FTS rows are removed with their visit rows.
     pub fn delete_visits_with_prefix(&mut self, prefix: &str) -> Result<u64> {
@@ -1910,6 +1920,18 @@ mod tests {
         assert!(json.contains("\"granted_mask\": 5"));
 
         // Instant revoke: deleting the row makes the next prompt ask.
+        // Kind-scoped revoke leaves the other kind intact.
+        store.record_permission("perm.example", 1, 0b1, true, 12)?;
+        assert_eq!(
+            store.delete_permissions_for_host_kind("perm.example", 0)?,
+            1
+        );
+        assert_eq!(store.permission_decision("perm.example", 0, 0b1)?, None);
+        assert_eq!(
+            store.permission_decision("perm.example", 1, 0b1)?,
+            Some(true),
+            "media-kind row survives general-kind revoke"
+        );
         assert_eq!(store.delete_permissions_for_host("perm.example")?, 1);
         assert_eq!(store.permission_decision("perm.example", 0, 0b1)?, None);
         Ok(())

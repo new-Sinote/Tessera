@@ -78,6 +78,9 @@ fn split_rects(tree: &crate::core::SplitTree, rect: egui::Rect) -> Vec<(u64, egu
     }
 }
 
+/// F15 temporary-grant lifetime: "Allow for 1 hour".
+const TEMP_GRANT_MS: i64 = 3_600_000;
+
 /// Current Unix time in milliseconds for profile-store timestamps.
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -277,9 +280,14 @@ pub struct TesseraApp {
     /// (origin, media, mask): media and general-prompt masks are
     /// different bit spaces and must never share a remembered decision.
     /// Empty-origin requests are never remembered or memory-answered.
-    /// (origin, space_key, media, mask) -> allowed (R4d scoping; the
-    /// legacy Space's key is its name, DB hosts stay plain there).
-    pub(super) permission_decisions: HashMap<(String, String, bool, u32), bool>,
+    /// (origin, space_key, media, mask) -> (allowed, expires_at_ms)
+    /// (R4d scoping; the legacy Space's key is its name, DB hosts stay
+    /// plain there). F15: expires_at_ms is 0 for session/permanent
+    /// answers cached this run, or the temporary-grant expiry.
+    pub(super) permission_decisions: HashMap<(String, String, bool, u32), (bool, i64)>,
+    /// F15: media in use on the active tab (CEF media-access chips).
+    pub(super) active_media_audio: bool,
+    pub(super) active_media_video: bool,
     /// S2 vault auto-lock state (default locked; watcher thread and
     /// idle policy lock it). Held for the app lifetime.
     pub(super) vault_lock: std::sync::Arc<std::sync::Mutex<crate::core::vault::VaultLock>>,
@@ -375,6 +383,8 @@ impl TesseraApp {
                             }
                             // F12 upkeep: passive WAL checkpoint + optimize.
                             let _ = store.checkpoint_and_optimize();
+                            // F15: drop expired temporary grants at startup.
+                            let _ = store.purge_expired_permissions(now_ms());
                             // R4c crash marker: the previous run sets
                             // clean_exit=1 only from Runtime::drop. A stored
                             // "0" therefore means the last run died without
@@ -501,6 +511,8 @@ impl TesseraApp {
             focus_find: false,
             active_zoom_applied: None,
             active_failure: None,
+            active_media_audio: false,
+            active_media_video: false,
             settings_path_display,
             storage_notice,
             palette,
@@ -710,6 +722,8 @@ impl TesseraApp {
         // F7: remember the typed failure so content_ui can show the
         // error page (and hide the dead child) for this tab.
         self.active_failure = state.failure.clone();
+        self.active_media_audio = state.media_audio;
+        self.active_media_video = state.media_video;
         // Keep the session tab's audible flag in step (discard exemption).
         if let Some(active) = self.session.active_tab_mut() {
             active.audible = state.audible;
@@ -1261,29 +1275,35 @@ impl TesseraApp {
             event.permissions,
         );
         if !private && !event.origin.is_empty() {
-            if let Some(allowed) = self.permission_decisions.get(&key).copied() {
-                self.engine.answer_permission_prompt(
-                    event.request_id,
-                    event.tab_id,
-                    allowed,
-                    event.permissions,
-                );
-                return;
+            // F15: cached answers carry an expiry (0 = session/permanent
+            // for this run); expired cache entries fall through to DB.
+            let now = now_ms();
+            if let Some((allowed, expires)) = self.permission_decisions.get(&key).copied() {
+                if expires == 0 || expires > now {
+                    self.engine.answer_permission_prompt(
+                        event.request_id,
+                        event.tab_id,
+                        allowed,
+                        event.permissions,
+                    );
+                    return;
+                }
+                self.permission_decisions.remove(&key);
             }
             // Persisted decision from a previous run (uniform bits only;
-            // mixed/undecided falls through to a prompt).
+            // mixed/undecided/expired falls through to a prompt).
             let kind = if event.media { 1 } else { 0 };
             let stored = self
                 .profile
                 .as_ref()
                 .and_then(|store| {
                     store
-                        .permission_decision(&db_host, kind, event.permissions)
+                        .permission_decision_at(&db_host, kind, event.permissions, now)
                         .ok()
                 })
                 .flatten();
             if let Some(allowed) = stored {
-                self.permission_decisions.insert(key, allowed);
+                self.permission_decisions.insert(key, (allowed, 0));
                 self.engine.answer_permission_prompt(
                     event.request_id,
                     event.tab_id,
@@ -1389,6 +1409,22 @@ impl TesseraApp {
     }
 
     fn answer_permission_by_id(&mut self, request_id: u64, allowed: bool, store_decision: bool) {
+        // F15 timed grants route through answer_permission_timed.
+        self.answer_permission_inner(request_id, allowed, store_decision, None);
+    }
+
+    /// F15: answer with an optional temporary-grant expiry (unix ms).
+    pub(crate) fn answer_permission_timed(&mut self, request_id: u64, expires_at_ms: i64) {
+        self.answer_permission_inner(request_id, true, true, Some(expires_at_ms));
+    }
+
+    fn answer_permission_inner(
+        &mut self,
+        request_id: u64,
+        allowed: bool,
+        store_decision: bool,
+        expires_at_ms: Option<i64>,
+    ) {
         let Some(index) = self
             .permission_prompts
             .iter()
@@ -1409,7 +1445,7 @@ impl TesseraApp {
                     req.media,
                     req.permissions,
                 ),
-                true,
+                (true, 0),
             );
         }
         if store_decision && !req.origin.is_empty() && !req.private {
@@ -1420,14 +1456,24 @@ impl TesseraApp {
                     req.media,
                     req.permissions,
                 ),
-                allowed,
+                (allowed, expires_at_ms.unwrap_or(0)),
             );
             let kind = if req.media { 1 } else { 0 };
             let db_host = crate::core::permission_db_host(&req.space_key, &req.origin);
             if let Some(store) = &mut self.profile {
-                if let Err(err) =
-                    store.record_permission(&db_host, kind, req.permissions, allowed, now_ms())
-                {
+                let now = now_ms();
+                let result = match expires_at_ms {
+                    Some(expires) if allowed => store.record_temporary_permission(
+                        &db_host,
+                        kind,
+                        req.permissions,
+                        allowed,
+                        now,
+                        expires,
+                    ),
+                    _ => store.record_permission(&db_host, kind, req.permissions, allowed, now),
+                };
+                if let Err(err) = result {
                     eprintln!("tessera: permission persist failed: {err}");
                 }
             }
@@ -1735,7 +1781,8 @@ impl TesseraApp {
             req.focus_given = true;
         }
         let palette = self.palette.clone();
-        let mut answer: Option<(bool, bool)> = None;
+        // (allowed, store_decision, timed)
+        let mut answer: Option<(bool, bool, bool)> = None;
         egui::Window::new("Permission request")
             .id(egui::Id::unique(("tessera_permission", req.request_id)))
             .title_bar(true)
@@ -1789,13 +1836,11 @@ impl TesseraApp {
                     if widgets::button(ui, &palette, "Block", None, widgets::ButtonKind::Primary)
                         .clicked()
                     {
-                        answer = Some((false, true));
+                        answer = Some((false, true, false));
                     }
                     ui.add_space(10.0);
-                    // F15: temporary grant — allowed for this session
-                    // only, never persisted (store_decision = false
-                    // path below uses the in-memory cache only when
-                    // allowed; see answer_permission_by_id note).
+                    // F15: "Allow once" caches for this session only;
+                    // "Allow for 1 hour" persists a temporary grant.
                     if widgets::button(
                         ui,
                         &palette,
@@ -1805,18 +1850,36 @@ impl TesseraApp {
                     )
                     .clicked()
                     {
-                        answer = Some((true, false));
+                        answer = Some((true, false, false));
+                    }
+                    ui.add_space(10.0);
+                    if widgets::button(
+                        ui,
+                        &palette,
+                        "Allow for 1 hour",
+                        None,
+                        widgets::ButtonKind::Secondary,
+                    )
+                    .clicked()
+                    {
+                        answer = Some((true, true, true));
                     }
                     ui.add_space(10.0);
                     if widgets::button(ui, &palette, "Allow", None, widgets::ButtonKind::Secondary)
                         .clicked()
                     {
-                        answer = Some((true, true));
+                        answer = Some((true, true, false));
                     }
                 });
             });
         match answer {
-            Some((allowed, store)) => {
+            Some((_, _, true)) => {
+                self.answer_permission_timed(
+                    req.request_id,
+                    now_ms().saturating_add(TEMP_GRANT_MS),
+                );
+            }
+            Some((allowed, store, false)) => {
                 self.answer_permission_by_id(req.request_id, allowed, store);
             }
             None => {

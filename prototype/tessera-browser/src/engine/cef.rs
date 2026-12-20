@@ -256,6 +256,9 @@ struct SharedState {
     discarded: bool,
     /// Last engine-reported audibility (for the discard exemption).
     audible: bool,
+    /// F15: media capture in use (DisplayHandler::on_media_access_change).
+    media_audio: bool,
+    media_video: bool,
     /// Last-known DevTools state for this tab's browser (R5), refreshed
     /// on CEF's UI thread from `has_dev_tools` by the show/close/query
     /// DevTools tasks; the winit thread only reads this cached value.
@@ -298,6 +301,8 @@ impl Default for SharedState {
             space_key: None,
             discarded: false,
             audible: false,
+            media_audio: false,
+            media_video: false,
             dev_tools_open: false,
             js_eval_results: std::collections::HashMap::new(),
         }
@@ -3374,6 +3379,25 @@ wrap_display_handler! {
             }
         }
 
+        fn on_media_access_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            has_video_access: ::std::os::raw::c_int,
+            has_audio_access: ::std::os::raw::c_int,
+        ) {
+            // F15 in-use chips: mirror CEF's capture state into
+            // SharedState and wake the shell (toolbar indicators).
+            let video = has_video_access != 0;
+            let audio = has_audio_access != 0;
+            let mut state = lock_state(&self.shared);
+            if state.media_video != video || state.media_audio != audio {
+                state.media_video = video;
+                state.media_audio = audio;
+                drop(state);
+                self.waker.engine_wake();
+            }
+        }
+
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = title
                 .map(CefString::to_string)
@@ -5417,6 +5441,8 @@ impl CefEngine {
             find_count: state.find_count,
             zoom_applied: state.applied_zoom_level,
             audible: state.audible,
+            media_audio: state.media_audio,
+            media_video: state.media_video,
             failure: state.failure.clone(),
         })
     }
