@@ -5922,10 +5922,11 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 mod tests {
     use super::{
         basetime_ymd, before_browse_probe_line, cert_error_message, cert_host_denied,
-        classify_load_error, devtools_gate, download_policy, finalize_download_file, host_of_url,
-        open_urlfrom_tab_action, remember_cert_denied, remove_zero_byte_reserved,
-        sanitize_download_name, should_create_browser, should_navigate_to_session,
-        temp_download_name, unique_download_path, url_scheme, LoadFailure, ModalKind, ModalOwner,
+        classify_load_error, devtools_gate, download_extension_risky, download_policy,
+        download_scheme_allowed, finalize_download_file, host_of_url, open_urlfrom_tab_action,
+        remember_cert_denied, remove_zero_byte_reserved, sanitize_download_name,
+        should_create_browser, should_navigate_to_session, temp_download_name,
+        unique_download_path, url_scheme, DownloadPolicy, LoadFailure, ModalKind, ModalOwner,
         OpenUrlAction, FINGERPRINT_REDUCTION_SCRIPT,
     };
 
@@ -6312,6 +6313,260 @@ mod tests {
         );
         assert_eq!(unique_download_path(&dir, "README"), dir.join("README"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // F17 deterministic loop/property tests for the download-name
+    // sanitizer and policy (no cargo-fuzz on this toolchain).
+    // Characterization findings pinned here, not hidden:
+    //  - a 120-char name whose stem is a Windows reserved name gains
+    //    the "_" prefix AFTER truncation, so it is 121 chars and
+    //    re-sanitizing truncates it back to 120 (idempotence break
+    //    for exactly that shape only);
+    //  - unique_download_path loops forever on a missing/unwritable
+    //    dir, so these loops only ever call it inside a real temp dir.
+
+    struct LoopRng(u64);
+
+    impl LoopRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next() % n as u64) as usize
+            }
+        }
+    }
+
+    fn mutate_name(rng: &mut LoopRng, seeds: &[&str]) -> String {
+        let mut s: String = seeds[rng.below(seeds.len())].to_owned();
+        let fragments: &[&str] = &[
+            "/", "\\", ":", "?", "*", "<", ">", "|", "\"", ".", " ", "\t", "CON", "exe", "txt",
+            "\u{202e}", "\u{0}", "é", "漢",
+        ];
+        for _ in 0..rng.below(4) {
+            if s.is_empty() {
+                s.push_str(fragments[rng.below(fragments.len())]);
+                continue;
+            }
+            let boundaries: Vec<usize> =
+                s.char_indices().map(|(i, _)| i).chain([s.len()]).collect();
+            let at = boundaries[rng.below(boundaries.len())];
+            match rng.below(3) {
+                0 => s.insert_str(at, fragments[rng.below(fragments.len())]),
+                1 => {
+                    if s.len() > 1 {
+                        let end = boundaries[rng.below(boundaries.len())].max(at);
+                        if end > at {
+                            s.replace_range(at..end, fragments[rng.below(fragments.len())]);
+                        }
+                    }
+                }
+                _ => {
+                    let dup: String = s[at..].chars().take(3).collect();
+                    s.insert_str(at, &dup);
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn sanitize_download_name_loop_invariants() {
+        const SEEDS: &[&str] = &[
+            "",
+            ".",
+            "...",
+            "/",
+            "\\",
+            "trailing/",
+            "../../evil.txt",
+            "C:\\Users\\x\\file.txt",
+            "rep:ort?.txt",
+            "CON",
+            "con.txt",
+            "COM1.dat",
+            "COM10.txt",
+            "console.txt",
+            "report\u{202e}txt.exe",
+            "setup.exe.",
+            ".exe",
+            "archive.tar.gz",
+            "README",
+        ];
+        let long_a = "a".repeat(121);
+        let seeds_with_long: Vec<&str> = SEEDS.iter().copied().chain([long_a.as_str()]).collect();
+        const RESERVED: [&str; 22] = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        let mut rng = LoopRng(0xA076_1D64_78BD_642F);
+        for case in 0..4_000 {
+            let input = mutate_name(&mut rng, &seeds_with_long);
+            let out = sanitize_download_name(&input);
+            assert!(!out.is_empty(), "case {case}: never empty ({input:?})");
+            assert!(
+                !out.chars().any(|c| {
+                    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                        || (c as u32) < 32
+                        || ('\u{202a}'..='\u{202e}').contains(&c)
+                        || ('\u{2066}'..='\u{2069}').contains(&c)
+                        || c == '\u{200e}'
+                        || c == '\u{200f}'
+                }),
+                "case {case}: forbidden char survived in {out:?} from {input:?}"
+            );
+            assert_eq!(
+                out.trim(),
+                out,
+                "case {case}: no edge whitespace in {out:?}"
+            );
+            assert!(
+                !out.starts_with('.') && !out.ends_with('.'),
+                "case {case}: no edge dots in {out:?}"
+            );
+            // Length: <=120 chars, except the pinned 121-char shape
+            // (120-char reserved stem + "_" prefix added afterwards).
+            let stem_end = out.find('.').unwrap_or(out.len());
+            let stem = &out[..stem_end];
+            let reserved_after_prefix = stem
+                .strip_prefix('_')
+                .is_some_and(|s| RESERVED.iter().any(|r| s.eq_ignore_ascii_case(r)));
+            assert!(
+                out.chars().count() <= 120 || (out.chars().count() == 121 && reserved_after_prefix),
+                "case {case}: length {} for {out:?} from {input:?}",
+                out.chars().count()
+            );
+            // Idempotence except for the 121-char reserved shape.
+            if out.chars().count() <= 120 {
+                assert_eq!(
+                    sanitize_download_name(&out),
+                    out,
+                    "case {case}: idempotent for {out:?}"
+                );
+            }
+        }
+        // Exhaustive reserved-name x extension cross-product.
+        for name in RESERVED {
+            for suffix in ["", ".txt", ".", " "] {
+                let input = format!("{name}{suffix}");
+                let out = sanitize_download_name(&input);
+                assert!(
+                    out.starts_with('_'),
+                    "reserved {input:?} -> {out:?} must be prefixed"
+                );
+                assert!(
+                    !out.chars()
+                        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')),
+                    "reserved {input:?} -> {out:?} clean"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn download_policy_loop_invariants() {
+        const URLS: &[&str] = &[
+            "",
+            "https://example.com/x",
+            "HTTPS://x",
+            "http://x",
+            "http:foo",
+            "://x",
+            "javascript:alert(1)",
+            "data:text/plain,hi",
+            "blob:https://x/1",
+            "file:///C:/x",
+            "mailto:a@b.c",
+        ];
+        const NAMES: &[&str] = &[
+            "a.txt",
+            "setup.exe",
+            "a.exe.txt",
+            "a.txt.exe",
+            ".exe",
+            "a.",
+            "archive.tar.gz",
+            "script.sh",
+            "invoice.pdf",
+        ];
+        let mut rng = LoopRng(0xE703_7ED1_A0B4_28DB);
+        for case in 0..2_000 {
+            let url = URLS[rng.below(URLS.len())];
+            let raw_name = NAMES[rng.below(NAMES.len())];
+            let name = sanitize_download_name(raw_name);
+            let policy = download_policy(url, &name);
+            let scheme_ok = download_scheme_allowed(url);
+            if !scheme_ok {
+                assert_eq!(
+                    policy,
+                    DownloadPolicy::Block,
+                    "case {case}: disallowed scheme blocks ({url:?})"
+                );
+            } else if download_extension_risky(&name) {
+                assert_eq!(
+                    policy,
+                    DownloadPolicy::SaveAs,
+                    "case {case}: risky ext needs Save-As ({url:?} {name:?})"
+                );
+            } else {
+                assert_eq!(
+                    policy,
+                    DownloadPolicy::AutoSave,
+                    "case {case}: benign auto-saves ({url:?} {name:?})"
+                );
+            }
+            // Temp naming is a pure suffix append.
+            let temp = temp_download_name(&name);
+            assert!(temp.ends_with(".crdownload"), "case {case}: temp suffix");
+            assert_eq!(
+                temp.strip_suffix(".crdownload"),
+                Some(name.as_str()),
+                "case {case}: temp round-trip"
+            );
+        }
+    }
+
+    #[test]
+    fn unique_download_path_loop_invariants() {
+        let base = std::env::temp_dir().join(format!("tessera-f17-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("loop temp dir");
+        let mut rng = LoopRng(0x8EBC_6AF0_9C88_C6A3);
+        const NAMES: &[&str] = &["a.txt", "archive.tar.gz", "README", "x", "b.bin"];
+        for case in 0..60 {
+            let dir = base.join(format!("case{case}"));
+            std::fs::create_dir_all(&dir).expect("case dir");
+            let name = NAMES[rng.below(NAMES.len())];
+            let first = unique_download_path(&dir, name);
+            assert_eq!(
+                first.parent(),
+                Some(dir.as_path()),
+                "case {case}: contained"
+            );
+            assert_eq!(
+                first.file_name().and_then(|n| n.to_str()),
+                Some(name),
+                "case {case}: first reservation is the plain name"
+            );
+            assert!(first.exists(), "case {case}: reservation creates the file");
+            let second = unique_download_path(&dir, name);
+            assert_eq!(
+                second.parent(),
+                Some(dir.as_path()),
+                "case {case}: contained (2)"
+            );
+            assert_ne!(second, first, "case {case}: collision numbers upward");
+            assert!(second.exists(), "case {case}: second reservation exists");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

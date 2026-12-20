@@ -2114,6 +2114,234 @@ mod tests {
         assert!(omnibox_suggestions("zzz", &visits, &bookmarks, 6).is_empty());
     }
 
+    // F17 deterministic loop/property tests (no cargo-fuzz available
+    // on this stable/offline Windows toolchain). The three loops
+    // below pin total-function invariants for the omnibox parser and
+    // percent codec over seeded mutated inputs.
+
+    struct LoopRng(u64);
+
+    impl LoopRng {
+        fn next(&mut self) -> u64 {
+            // xorshift64* — tiny, deterministic, dependency-free.
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next() % n as u64) as usize
+            }
+        }
+    }
+
+    fn mutate_loop_input(rng: &mut LoopRng, seeds: &[&str]) -> String {
+        let mut s: String = seeds[rng.below(seeds.len())].to_owned();
+        let fragments = [
+            "://",
+            "%",
+            "%2",
+            "%zz",
+            " ",
+            "\t",
+            "a",
+            ".",
+            "-",
+            ":",
+            "/",
+            "?",
+            "#",
+            "☃",
+            "ü",
+            "\u{0}",
+            "\u{7f}",
+            "tessera://",
+            "https://",
+            "localhost",
+            "x".repeat(0).leak(),
+        ];
+        let fragments: Vec<&str> = fragments
+            .iter()
+            .copied()
+            .filter(|f| !f.is_empty())
+            .collect();
+        for _ in 0..rng.below(5) {
+            if s.is_empty() {
+                s.push_str(fragments[rng.below(fragments.len())]);
+                continue;
+            }
+            let boundaries: Vec<usize> =
+                s.char_indices().map(|(i, _)| i).chain([s.len()]).collect();
+            let at = boundaries[rng.below(boundaries.len())];
+            match rng.below(3) {
+                0 => s.insert_str(at, fragments[rng.below(fragments.len())]),
+                1 => {
+                    if s.len() > 1 {
+                        let end = boundaries[rng.below(boundaries.len())].max(at);
+                        if end > at {
+                            s.replace_range(at..end, fragments[rng.below(fragments.len())]);
+                        }
+                    }
+                }
+                _ => {
+                    let dup = s[at..].chars().take(4).collect::<String>();
+                    s.insert_str(at, &dup);
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn omnibox_loop_invariants_never_panic() {
+        const SEEDS: &[&str] = &[
+            "",
+            "   ",
+            "tessera://",
+            "tessera://settings///",
+            "TESSERA://SETTINGS",
+            "view-source:",
+            "view-source:https://example.com/blog",
+            "VIEW-SOURCE:HTTP://EXAMPLE.COM/A B",
+            "https://",
+            "https://example.com/a b",
+            "https://%",
+            "https://[::1",
+            "localhost",
+            "LOCALHOST:99999/",
+            "localhost:abc",
+            "localhost.evil.com",
+            "example.com:80:90",
+            "256.256.256.256",
+            "1.5",
+            "a.bc",
+            "a.c",
+            "-bad.com",
+            "hello",
+            "a&b=c#d",
+            "Straße",
+            "100%",
+            "%2",
+        ];
+        const TEMPLATES: &[&str] = &[
+            "%s",
+            "https://duckduckgo.com/?q=%s",
+            "https://x.test/?q=",
+            "",
+            "%s%s",
+            "no-placeholder",
+        ];
+        let mut rng = LoopRng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..4_000 {
+            let input = mutate_loop_input(&mut rng, SEEDS);
+            let template = TEMPLATES[rng.below(TEMPLATES.len())];
+            let trimmed = input.trim();
+            let result = parse_omnibox(&input, template);
+            assert_eq!(
+                result.is_none(),
+                trimmed.is_empty(),
+                "case {case}: None iff blank for input={input:?} template={template:?}"
+            );
+            let Some(target) = result else { continue };
+            match &target {
+                NavigationTarget::Internal(_) => {
+                    assert!(
+                        trimmed.to_ascii_lowercase().starts_with("tessera://"),
+                        "Internal only for tessera://: {input:?}"
+                    );
+                }
+                NavigationTarget::Search { query, planned_url } => {
+                    assert_eq!(query, trimmed, "case {case}: search query is trimmed input");
+                    if template.contains("%s") {
+                        assert_eq!(
+                            planned_url,
+                            &template.replace("%s", &percent_encode(query)),
+                            "case {case}: planned url"
+                        );
+                    } else {
+                        assert_eq!(
+                            planned_url,
+                            &format!("{template}{}", percent_encode(query)),
+                            "case {case}: planned url (append)"
+                        );
+                    }
+                }
+                NavigationTarget::Web { url } => {
+                    assert!(!url.is_empty(), "case {case}: web url non-empty");
+                    assert!(
+                        !shell_url_for_target(&target).is_empty(),
+                        "case {case}: shell url non-empty"
+                    );
+                }
+            }
+            // parse_tessera_url is total too (never panics).
+            let _ = parse_tessera_url(&input);
+        }
+    }
+
+    #[test]
+    fn percent_codec_loop_roundtrip() {
+        const SEEDS: &[&str] = &[
+            "",
+            "plain",
+            "a&b=c#d",
+            "Straße",
+            "100% sure",
+            "e\u{301}clair",
+            "a b  c",
+            "%2F%3F",
+            "\u{0}nul",
+        ];
+        let snow = "☃".repeat(200);
+        let mut rng = LoopRng(0xC2B2_AE3D_27D4_EB4F);
+        for case in 0..2_000 {
+            let mut input = mutate_loop_input(&mut rng, SEEDS);
+            if case % 97 == 0 {
+                input.push_str(&snow);
+            }
+            let encoded = percent_encode(&input);
+            // Encoded form: only unreserved + %HH (uppercase hex).
+            let bytes = encoded.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'%' {
+                    assert!(
+                        i + 2 < bytes.len(),
+                        "case {case}: dangling % in {encoded:?}"
+                    );
+                    assert!(
+                        bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit(),
+                        "case {case}: bad hex in {encoded:?}"
+                    );
+                    assert!(
+                        bytes[i + 1].is_ascii_digit() || (b'A'..=b'F').contains(&bytes[i + 1]),
+                        "case {case}: hex must be uppercase in {encoded:?}"
+                    );
+                    i += 3;
+                } else {
+                    assert!(
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'),
+                        "case {case}: raw byte {b:#04x} leaked into encoded {encoded:?}"
+                    );
+                    i += 1;
+                }
+            }
+            assert_eq!(
+                percent_decode(&encoded),
+                input,
+                "case {case}: roundtrip for input={input:?}"
+            );
+            // Decode is total: never panics on arbitrary % garbage.
+            let _ = percent_decode(&input);
+        }
+    }
+
     #[test]
     fn shell_target_maps_web_and_search_to_real_urls() {
         let target = parse_omnibox("example.com", TEMPLATE).expect("target");
