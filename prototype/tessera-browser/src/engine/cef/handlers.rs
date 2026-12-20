@@ -1,25 +1,37 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cef::rc::Rc;
 use cef::{
-    wrap_audio_handler, wrap_dialog_handler, wrap_display_handler, wrap_find_handler,
-    wrap_focus_handler, wrap_keyboard_handler, wrap_load_handler, wrap_print_handler, AudioHandler,
-    AudioParameters, Browser, CefString, CefStringList, DialogHandler, DisplayHandler, Errorcode,
-    FileDialogCallback, FileDialogMode, FindHandler, FocusHandler, Frame, ImplAudioHandler,
-    ImplDialogHandler, ImplDisplayHandler, ImplFindHandler, ImplFocusHandler, ImplFrame,
-    ImplKeyboardHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplPrintHandler, KeyEvent,
-    KeyEventType, KeyboardHandler, LoadHandler, PrintHandler, Rect, TransitionType,
-    WrapAudioHandler, WrapDialogHandler, WrapDisplayHandler, WrapFindHandler, WrapFocusHandler,
-    WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
+    wrap_audio_handler, wrap_client, wrap_context_menu_handler, wrap_dialog_handler,
+    wrap_display_handler, wrap_drag_handler, wrap_find_handler, wrap_focus_handler,
+    wrap_keyboard_handler, wrap_load_handler, wrap_print_handler, AudioHandler, AudioParameters,
+    Browser, CefString, CefStringList, Client, ContextMenuHandler, ContextMenuParams,
+    DialogHandler, DisplayHandler, DownloadHandler, DragData, DragHandler, DragOperationsMask,
+    Errorcode, EventFlags, FileDialogCallback, FileDialogMode, FindHandler, FocusHandler, Frame,
+    ImplAudioHandler, ImplClient, ImplContextMenuHandler, ImplContextMenuParams, ImplDialogHandler,
+    ImplDisplayHandler, ImplDragData, ImplDragHandler, ImplFindHandler, ImplFocusHandler,
+    ImplFrame, ImplKeyboardHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel,
+    ImplPrintHandler, ImplRunContextMenuCallback, JsdialogHandler, KeyEvent, KeyEventType,
+    KeyboardHandler, LifeSpanHandler, LoadHandler, MenuModel, PermissionHandler, PrintHandler,
+    Rect, RequestHandler, RunContextMenuCallback, TransitionType, WrapAudioHandler, WrapClient,
+    WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapDragHandler,
+    WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
 };
 
-use crate::engine::ShellShortcut;
+use crate::engine::{ContextMenuEvent, ShellShortcut};
 
-use super::context_menu::take_context_menus_for_tab;
-use super::dialogs::dialog_probe_enabled;
+use super::context_menu::{
+    begin_context_menu, consume_suppressed_context_menu, context_probe_enabled,
+    note_suppressed_context_menu, take_context_menus_for_tab, userfree_to_string,
+};
+use super::dialogs::{dialog_probe_enabled, CefJsDialogHandler};
+use super::downloads::CefDownloadHandler;
+use super::lifespan::CefLifeSpanHandler;
 use super::network::{block_fingerprinting_enabled, FINGERPRINT_REDUCTION_SCRIPT};
-use super::permission::{refresh_tab_suspension, take_permissions_for_tab, PermissionCallback};
-use super::request::tab_url_matches;
+use super::permission::{
+    refresh_tab_suspension, take_permissions_for_tab, CefPermissionHandler, PermissionCallback,
+};
+use super::request::{tab_url_matches, CefRequestHandler};
 use super::{classify_load_error, lock_state, SharedState, UiWaker};
 
 // File chooser policy (probed): CEF's default implementation shows the
@@ -421,6 +433,312 @@ wrap_focus_handler! {
             }
             drop(state);
             self.waker.engine_wake();
+        }
+    }
+}
+
+wrap_client! {
+    pub(super) struct CefClient {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+        initial_url: String,
+        parent_hwnd: isize,
+        popup: bool,
+    }
+
+    impl Client {
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(CefDisplayHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn audio_handler(&self) -> Option<AudioHandler> {
+            Some(CefAudioHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(CefLifeSpanHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+                self.initial_url.clone(),
+                self.parent_hwnd,
+                self.popup,
+            ))
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(CefLoadHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(CefKeyboardHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(CefFocusHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(CefJsDialogHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn dialog_handler(&self) -> Option<DialogHandler> {
+            Some(CefDialogHandler::new(self.tab_id))
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(CefRequestHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(CefPermissionHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(CefDownloadHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn drag_handler(&self) -> Option<DragHandler> {
+            Some(CefDragHandler::new(self.tab_id))
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(CefContextMenuHandler::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(CefFindHandler::new(
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+            ))
+        }
+
+        fn print_handler(&self) -> Option<PrintHandler> {
+            // Defaults only (handler is Linux-scoped; Windows Alloy
+            // bypasses it — see CefPrintHandler).
+            Some(CefPrintHandler::new())
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    pub(super) struct CefContextMenuHandler {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+    }
+
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            // The default model is left untouched and unused: the shell
+            // builds its menu from the params snapshot in run_context_menu.
+            if context_probe_enabled() {
+                if let Some(params) = params {
+                    eprintln!(
+                        "CONTEXT_PROBE before tab={} x={} y={} type_flags={:?} link={} src={} page={} selection={:?} editable={} media={:?} model_count={}",
+                        self.tab_id,
+                        params.xcoord(),
+                        params.ycoord(),
+                        params.type_flags(),
+                        userfree_to_string(&params.link_url()),
+                        userfree_to_string(&params.source_url()),
+                        userfree_to_string(&params.page_url()),
+                        userfree_to_string(&params.selection_text()),
+                        params.is_editable(),
+                        params.media_type(),
+                        model.map(|model| model.count() as i32).unwrap_or(-1),
+                    );
+                }
+            }
+        }
+
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let Some(params) = params else {
+                return 0;
+            };
+            let edit_bits = cef::sys::cef_context_menu_edit_state_flags_t::from(
+                params.edit_state_flags(),
+            )
+            .0;
+            let event = ContextMenuEvent {
+                request_id: 0,
+                tab_id: self.tab_id,
+                x: params.xcoord(),
+                y: params.ycoord(),
+                link_url: userfree_to_string(&params.link_url()),
+                unfiltered_link_url: userfree_to_string(&params.unfiltered_link_url()),
+                source_url: userfree_to_string(&params.source_url()),
+                page_url: userfree_to_string(&params.page_url()),
+                selection_text: userfree_to_string(&params.selection_text()),
+                is_editable: params.is_editable() != 0,
+                can_undo: edit_bits & 1 != 0,
+                can_redo: edit_bits & 2 != 0,
+                can_cut: edit_bits & 4 != 0,
+                can_copy: edit_bits & 8 != 0,
+                can_paste: edit_bits & 16 != 0,
+                can_delete: edit_bits & 32 != 0,
+                can_select_all: edit_bits & 64 != 0,
+            };
+            if context_probe_enabled() {
+                eprintln!(
+                    "CONTEXT_PROBE run_context_menu tab={} x={} y={} link={}",
+                    self.tab_id, event.x, event.y, event.link_url
+                );
+            }
+            if begin_context_menu(self.tab_id, &self.shared, &self.waker, event, callback) {
+                1
+            } else {
+                // Another modal is pending (or shutdown/rollback): show
+                // no menu at all rather than CEF's default over a hidden
+                // shell modal stack. Count it so the following
+                // on_context_menu_dismissed is not mistaken for the
+                // pending menu's dismissal.
+                note_suppressed_context_menu(self.tab_id);
+                callback.cont(0, EventFlags::default());
+                1
+            }
+        }
+
+        fn on_context_menu_command(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            command_id: ::std::os::raw::c_int,
+            _event_flags: EventFlags,
+        ) -> ::std::os::raw::c_int {
+            if context_probe_enabled() {
+                eprintln!(
+                    "CONTEXT_PROBE command tab={} id={command_id} (default handling)",
+                    self.tab_id
+                );
+            }
+            0
+        }
+
+        fn on_context_menu_dismissed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+        ) {
+            if context_probe_enabled() {
+                eprintln!("CONTEXT_PROBE dismissed tab={}", self.tab_id);
+            }
+            if consume_suppressed_context_menu(self.tab_id) {
+                return;
+            }
+            for (request_id, _) in take_context_menus_for_tab(self.tab_id) {
+                self.waker.context_menu_cancelled(request_id);
+            }
+            refresh_tab_suspension(self.tab_id, &self.shared);
+        }
+    }
+}
+
+/// Temporary drag-probe logging switch (`TESSERA_DRAG_PROBE=1`). The
+/// handler is logging-only in the probe phase: it returns 0 (allow the
+/// drag, CEF default) and records what entered the browser.
+static DRAG_PROBE: OnceLock<bool> = OnceLock::new();
+
+fn drag_probe_enabled() -> bool {
+    *DRAG_PROBE.get_or_init(|| {
+        std::env::var("TESSERA_DRAG_PROBE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    })
+}
+
+// Drag policy: allow every drag type into web content (links, text
+// fragments, OS files) — probed live for internal link/text drags; no
+// type filtering in M1. The handler exists to make that an explicit
+// decision (and to log via TESSERA_DRAG_PROBE), not a missing getter.
+wrap_drag_handler! {
+    pub(super) struct CefDragHandler {
+        tab_id: u64,
+    }
+
+    impl DragHandler {
+        fn on_drag_enter(
+            &self,
+            _browser: Option<&mut Browser>,
+            drag_data: Option<&mut DragData>,
+            mask: DragOperationsMask,
+        ) -> ::std::os::raw::c_int {
+            if drag_probe_enabled() {
+                let (is_link, is_file, is_fragment, link, file) = match drag_data {
+                    Some(data) => (
+                        data.is_link() != 0,
+                        data.is_file() != 0,
+                        data.is_fragment() != 0,
+                        userfree_to_string(&data.link_url()),
+                        userfree_to_string(&data.file_name()),
+                    ),
+                    None => (false, false, false, String::new(), String::new()),
+                };
+                // Note: get_file_name covers files dragged OUT of the
+                // browser; inbound OS files arrive via get_file_names(),
+                // which the safe CefStringList wrapper cannot read back.
+                // is_file still distinguishes the case in logs.
+                eprintln!(
+                    "DRAG_PROBE drag_enter tab={} mask={mask:?} link={is_link} file={is_file} fragment={is_fragment} link_url={link} file_name={file}",
+                    self.tab_id
+                );
+            }
+            0
         }
     }
 }
