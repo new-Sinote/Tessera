@@ -5926,12 +5926,37 @@ mod tests {
         open_urlfrom_tab_action, remember_cert_denied, remove_zero_byte_reserved,
         sanitize_download_name, should_create_browser, should_navigate_to_session,
         temp_download_name, unique_download_path, url_scheme, LoadFailure, ModalKind, ModalOwner,
-        OpenUrlAction,
+        OpenUrlAction, FINGERPRINT_REDUCTION_SCRIPT,
     };
 
     const A: &str = "https://www.youtube.com/";
     const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
     const C: &str = "https://github.com/new-Sinote/continue";
+
+    #[test]
+    fn fingerprint_reduction_script_is_deterministic() {
+        // S7: reduction is stable (no randomisation). The script
+        // must be byte-identical every run and carry each reduction
+        // exactly once; see docs/FINGERPRINT_TEST_METHOD.md.
+        let a = FINGERPRINT_REDUCTION_SCRIPT;
+        let b = FINGERPRINT_REDUCTION_SCRIPT;
+        assert_eq!(a, b);
+        for needle in ["webdriver", "hardwareConcurrency", "deviceMemory"] {
+            assert_eq!(
+                a.matches(needle).count(),
+                1,
+                "{needle} must appear exactly once in the reduction script"
+            );
+        }
+        // toDataURL appears twice by design: save the original, then
+        // replace it with the normalising wrapper.
+        assert_eq!(a.matches("toDataURL").count(), 2);
+        // Fixed values, never Math.random or Date-based entropy.
+        assert!(!a.contains("Math.random"), "no randomisation (S7)");
+        assert!(!a.contains("Date.now"), "no time-based entropy (S7)");
+        assert!(a.contains("()=>4"), "concurrency pinned to 4");
+        assert!(a.contains("()=>8"), "deviceMemory pinned to 8");
+    }
 
     #[test]
     fn load_error_classification_covers_each_failure_mode() {
