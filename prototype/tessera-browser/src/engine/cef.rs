@@ -402,7 +402,7 @@ pub type PaneSpec = (u64, (i32, i32, i32, i32), bool);
 
 /// The CEF windowed backend.
 pub struct CefEngine {
-    window: Rc<Window>,
+    window: Option<Rc<Window>>,
     parent_hwnd: isize,
     waker: UiWaker,
     tabs: HashMap<u64, CefTab>,
@@ -429,17 +429,41 @@ pub struct CefEngine {
     state: Arc<super::cef_state::CefState>,
 }
 
+/// Rejects a null parent handle before any CEF global is touched, so an
+/// invalid host window cannot consume the single-engine slot or initialize
+/// CEF against the wrong parent.
+pub(crate) fn validate_parent_hwnd(parent_hwnd: isize) -> Result<(), String> {
+    if parent_hwnd == 0 {
+        return Err("CEF requires a non-null parent window handle".to_owned());
+    }
+    Ok(())
+}
+
 impl CefEngine {
     pub fn new(window: Rc<Window>, waker: UiWaker) -> Result<Self, String> {
-        let state = Arc::new(super::cef_state::CefState::default());
-        ensure_initialized(&state)?;
         let handle = window
             .window_handle()
             .map_err(|error| format!("window handle unavailable: {error}"))?;
         let RawWindowHandle::Win32(win32) = handle.as_raw() else {
             return Err("CEF requires a Win32 window".to_owned());
         };
-        let parent_hwnd = win32.hwnd.get();
+        Self::new_inner(win32.hwnd.get(), waker, Some(window))
+    }
+
+    /// Construct against a raw parent HWND (GPUI host); no winit window is
+    /// retained, so redraw/title/drag calls become no-ops.
+    pub fn with_parent_hwnd(parent_hwnd: isize, waker: UiWaker) -> Result<Self, String> {
+        Self::new_inner(parent_hwnd, waker, None)
+    }
+
+    fn new_inner(
+        parent_hwnd: isize,
+        waker: UiWaker,
+        window: Option<Rc<Window>>,
+    ) -> Result<Self, String> {
+        validate_parent_hwnd(parent_hwnd)?;
+        let state = Arc::new(super::cef_state::CefState::default());
+        ensure_initialized(&state)?;
         #[cfg(debug_assertions)]
         {
             static ENGINE_CREATED: AtomicBool = AtomicBool::new(false);
@@ -525,7 +549,10 @@ impl CefEngine {
     /// guard). Must be called on the creating (winit) thread — the
     /// titlebar runs there.
     pub fn drag_parent_window(&self) -> Result<(), String> {
-        self.window
+        let Some(window) = &self.window else {
+            return Err("no winit parent window to drag".to_owned());
+        };
+        window
             .drag_window()
             .map_err(|err| format!("window drag failed: {err}"))
     }
@@ -540,8 +567,14 @@ impl CefEngine {
 
     pub fn spin(&mut self) {}
 
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     pub fn on_engine_wake(&mut self) {
-        self.window.request_redraw();
+        self.request_redraw();
     }
 
     pub fn shutdown(&mut self) {
@@ -904,7 +937,7 @@ impl CefEngine {
             changed = true;
         }
         if changed {
-            self.window.request_redraw();
+            self.request_redraw();
         }
         changed
     }
@@ -1000,7 +1033,7 @@ impl CefEngine {
             // callback wrapper on the winit thread, and at shutdown the
             // renderer goes away with the process anyway.
         }
-        self.window.request_redraw();
+        self.request_redraw();
     }
 
     /// Answer a pending permission prompt from the shell. The CEF
@@ -1025,7 +1058,7 @@ impl CefEngine {
         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
             // Engine closing: leave the registration (see answer_js_dialog).
         }
-        self.window.request_redraw();
+        self.request_redraw();
     }
 
     /// Answer a custom context menu from the shell (see Engine facade).
@@ -1043,7 +1076,7 @@ impl CefEngine {
         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
             // Engine closing: leave the registration (see answer_js_dialog).
         }
-        self.window.request_redraw();
+        self.request_redraw();
     }
 
     pub fn reload_tab(&mut self, tab_id: u64) {
@@ -1058,7 +1091,7 @@ impl CefEngine {
             }
             let mut task = ReloadTask::new(tab_id);
             let _ = post_task(ThreadId::UI, Some(&mut task));
-            self.window.request_redraw();
+            self.request_redraw();
         }
     }
 
@@ -1393,7 +1426,7 @@ impl CefEngine {
         if self.focus != focus {
             self.focus = focus;
             self.apply_page_focus();
-            self.window.request_redraw();
+            self.request_redraw();
         }
     }
 
@@ -1418,7 +1451,7 @@ impl CefEngine {
 
     pub fn sync_focus_from_egui(&mut self, ctx: &egui::Context) {
         if self.handle_focus_epoch(ctx) {
-            self.window.request_redraw();
+            self.request_redraw();
         }
         let has_egui_focus = ctx.memory(|memory| memory.focused()).is_some();
         if self.focus.egui_has_focus() != has_egui_focus {
@@ -1430,7 +1463,7 @@ impl CefEngine {
                 focus_parent_window(self.parent_hwnd);
             }
             self.apply_page_focus();
-            self.window.request_redraw();
+            self.request_redraw();
         }
     }
 
@@ -1450,12 +1483,14 @@ impl CefEngine {
             if focus != self.focus {
                 self.focus = focus;
                 self.apply_page_focus();
-                self.window.request_redraw();
+                self.request_redraw();
             }
         }
-        let response = egui.on_window_event(&self.window, event);
-        if response.repaint {
-            self.window.request_redraw();
+        if let Some(window) = &self.window {
+            let response = egui.on_window_event(window, event);
+            if response.repaint {
+                window.request_redraw();
+            }
         }
         false
     }
@@ -1468,7 +1503,9 @@ impl CefEngine {
         if self.window_title != title {
             self.window_title.clear();
             self.window_title.push_str(title);
-            self.window.set_title(title);
+            if let Some(window) = &self.window {
+                window.set_title(title);
+            }
         }
     }
 

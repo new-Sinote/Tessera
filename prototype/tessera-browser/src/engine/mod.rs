@@ -448,6 +448,12 @@ impl Engine {
             .map_err(|error| format!("CEF could not start: {error}"))
     }
 
+    pub fn with_parent_hwnd(parent_hwnd: isize, waker: &UiWaker) -> Result<Self, String> {
+        cef::CefEngine::with_parent_hwnd(parent_hwnd, waker.clone())
+            .map(|inner| Self { inner })
+            .map_err(|error| format!("CEF could not start: {error}"))
+    }
+
     pub fn display_name(&self) -> &'static str {
         "CEF"
     }
@@ -744,6 +750,12 @@ mod tests {
         assert_eq!(media_permission_names(1), vec!["microphone"]);
         assert_eq!(media_permission_names(3), vec!["microphone", "camera"]);
         assert_eq!(media_permission_names(4096), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn validate_parent_hwnd_rejects_null_handle() {
+        assert!(cef::validate_parent_hwnd(0).is_err());
+        assert!(cef::validate_parent_hwnd(1).is_ok());
     }
 
     #[test]
