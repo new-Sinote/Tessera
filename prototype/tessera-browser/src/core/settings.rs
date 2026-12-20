@@ -29,6 +29,9 @@ pub enum MemorySaverMode {
 pub struct AppearanceSettings {
     pub density: Density,
     pub reduce_motion: bool,
+    /// F20: shell language code (BCP-47-ish, e.g. "en", "de").
+    /// Unknown codes fall back to English strings.
+    pub language: String,
 }
 
 impl Default for AppearanceSettings {
@@ -36,6 +39,7 @@ impl Default for AppearanceSettings {
         Self {
             density: Density::Comfortable,
             reduce_motion: false,
+            language: "en".to_owned(),
         }
     }
 }
@@ -219,6 +223,7 @@ impl Preset {
                 appearance: AppearanceSettings {
                     density: Density::Compact,
                     reduce_motion: false,
+                    language: "en".to_owned(),
                 },
                 performance: PerformanceSettings {
                     memory_saver: MemorySaverMode::Relaxed,
@@ -232,6 +237,7 @@ impl Preset {
                 appearance: AppearanceSettings {
                     density: Density::Comfortable,
                     reduce_motion: false,
+                    language: "en".to_owned(),
                 },
                 performance: PerformanceSettings {
                     memory_saver: MemorySaverMode::Aggressive,

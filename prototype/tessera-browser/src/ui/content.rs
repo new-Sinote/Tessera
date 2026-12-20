@@ -1114,18 +1114,22 @@ impl TesseraApp {
                 // (rendered once per frame via the Appearance arm).
                 self.settings_preset_search(ui, p);
                 ui.add_space(16.0);
+                // F20: externalised strings (English fallback).
+                let strings =
+                    crate::core::i18n::Language::from_code(&self.settings.appearance.language)
+                        .strings();
                 section_header(
                     ui,
                     p,
-                    "Appearance",
-                    "One pure-black theme. Adjust density and motion; changes apply instantly and save to your profile.",
+                    &strings.t("appearance.title"),
+                    &strings.t("appearance.subtitle"),
                 );
                 group(ui, p, |ui| {
                     setting_row(
                         ui,
                         p,
-                        "Interface density",
-                        "Compact tightens the title bar, tabs and toolbar to leave more room for pages.",
+                        &strings.t("appearance.density"),
+                        &strings.t("appearance.density.help"),
                         196.0,
                         |ui| {
                             widgets::segmented(
@@ -1146,10 +1150,52 @@ impl TesseraApp {
                     toggle_row(
                         ui,
                         p,
-                        "Reduce motion",
-                        "Turns off hover and switch animations so state changes are instant.",
+                        &strings.t("appearance.reduce_motion"),
+                        &strings.t("appearance.reduce_motion.help"),
                         &mut self.settings.appearance.reduce_motion,
                         true,
+                    );
+                });
+                ui.add_space(12.0);
+                // F20: language picker (data-only; unknown codes = en).
+                group(ui, p, |ui| {
+                    setting_row(
+                        ui,
+                        p,
+                        &strings.t("settings.language"),
+                        "Shell language. More translations load as data files; untranslated strings stay in English.",
+                        196.0,
+                        |ui| {
+                            let mut picked: Option<String> = None;
+                            ui.horizontal(|ui| {
+                                for lang in crate::core::i18n::Language::ALL {
+                                    let label = lang.display_name();
+                                    if button(
+                                        ui,
+                                        p,
+                                        label,
+                                        None,
+                                        if self.settings.appearance.language == lang.code() {
+                                            ButtonKind::Primary
+                                        } else {
+                                            ButtonKind::Secondary
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        picked = Some(lang.code().to_owned());
+                                    }
+                                }
+                            });
+                            if let Some(code) = picked {
+                                self.settings.appearance.language = code;
+                                self.settings_changed_logged(
+                                    ui.ctx(),
+                                    "appearance.language changed",
+                                    "settings-ui",
+                                );
+                            }
+                        },
                     );
                 });
             }
