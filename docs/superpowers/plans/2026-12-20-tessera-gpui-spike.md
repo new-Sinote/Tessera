@@ -76,7 +76,7 @@ git commit -m "F16: add HWND-based CEF engine constructor for GPUI host"
 
 **Interfaces:**
 - Consumes: `gpui-kit = 1.0.0`, `gpui-component = 1.0.0`, Tessera library crate via path dependency.
-- Produces: a compilable GPUI Kit application binary named `tessera-gpui-spike` with an empty shell view and Tessera Pure Black theme registration.
+- Produces: a compilable GPUI Kit application binary named `tessera-gpui-spike` with an empty shell view and Orbit-glass theme registration.
 
 - [ ] **Step 1: Check dependency versions with Cargo**
 

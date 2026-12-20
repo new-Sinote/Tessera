@@ -300,7 +300,43 @@ records the active pane's bounds into its `SharedState` (previously
 only egui's `paint_active_content` wrote them, from the same map).
 Required for GPUI resize tracking; egui behavior unchanged (identical
 values). The egui suite stays green: 153 passed (151 + 2 new UiWaker
-seam tests); spike: 15 passed.
+seam tests); spike: 15 passed. (Superseded by the final-wave counts
+in §9.2: spike 18, egui suite 154.)
+
+### Final whole-branch fix wave (2026-12-21)
+
+Final-reviewer Important items fixed, tests green both crates
+(spike 18/18, egui suite 154/154, fmt/clippy clean, egui release
+build PASS), verdict unchanged: CONDITIONAL NO-GO.
+
+- **Engine host-focus seam (Important 1).** `FocusState::apply_host_focus`
+  + `CefEngine::host_focus_changed` / `Engine::host_focus_changed`,
+  driven from the GPUI shell after each `FocusTransfer` transition;
+  `on_page_click` mirrors the click signal into the engine. Unit
+  test `host_focus_seam_enables_page_keyboard_after_tab_switch`.
+  Gate item 3 remains PARTIAL (§9.3 item 0).
+- **Omnibox focus restore (Important 2).** `leave_omnibox` helper
+  (leave edit mode + focus root); blank Enter now also leaves edit
+  mode and restores root focus (`enter_omnibox`). Test
+  `blank_enter_leaves_edit_mode_without_navigating`; live-proven by
+  driver Ctrl+L refocus after a blank Enter.
+- **Spike startup hardening parity (Important 3).** Spike `main`
+  now mirrors `run_app`: `dll_hardening::apply()` before preflight,
+  single-instance acquire (secondary activates + exits; spike can
+  no longer run beside the egui shell against the shared CEF cache —
+  accepted parity trade-off), `scan_beside_exe` (primary only),
+  kill-on-close job for process lifetime. Live-proven: second launch
+  exited while the primary stayed up; WM_CLOSE exit left zero
+  processes. Force-kill reaping NOT live-proven (§9.1 item 6).
+- Minors: M1 Orbit-glass wording in spec/plan; M2 gate mapping
+  corrected above; M4 requirement-vs-resolved lockfile versions in
+  §9.2; M5 `prompt()` text-entry gap noted in §9.3 item 5; M7
+  `main.rs` module doc updated; M10 redundant `pane_bounds.insert`
+  dropped (the map is rebuilt from the same `panes` slice each
+  reconcile, so the insert re-wrote the identical entry); M9 pure
+  tests `prompt_buttons_cover_js_and_consent_kinds` +
+  `activating_unknown_tab_returns_false`; M8 GPUI wording added to
+  the `cef.rs` shutdown SAFETY comment. M6 deferred (§9.3 item 0).
 
 ## 9. Spike decision (2026-12-21): CONDITIONAL NO-GO for cutover
 
@@ -338,18 +374,22 @@ sync behind Forward).
 | Resize tracks content area | PASS | Child rect delta exactly −280×−100 on window resize |
 | CJK IME in omnibox | NOT PERFORMED | Driver typing bypasses IME composition; host user preload is en-US only, no CJK IME automation available |
 | Ctrl+L focuses omnibox | PASS (driver-delivered) | Text input focused with synced value at startup and after submit (required explicit root `FocusHandle` management) |
-| Page-click focus detection | NOT PERFORMED live | Implemented (foreground-window check + GPUI focus state) and unit-tested; driver cannot click the native CEF child |
+| Page-click focus detection | PARTIAL (seam wired, live click/typing not performed) | Engine host-focus seam added in the final whole-branch fix wave (`Engine::host_focus_changed` / `CefEngine::host_focus_changed` + `FocusState::apply_host_focus`, driven from the GPUI shell after the shell `FocusTransfer` transition); live keyboard-to-page still needs a live click/typing check to PASS — this final wave's live smoke confirmed window open, CEF page load, single-instance, and WM_CLOSE shutdown, but did not drive a page click or typing into the page |
 | JS/permission/context/protocol prompts | NOT PERFORMED live | Queue + minimal strip UI + `answer_*` wiring implemented and unit-tested; no page dialog driven |
 | Clean shutdown, no orphans | PASS (WM_CLOSE route) | Fix round 1: WM_CLOSE exits in ~1s with graceful `cef::shutdown()`, no fallback message, zero processes remaining. Caveat: driver `quit` still leaves the window up until an explicit WM_CLOSE |
 | Sandbox bundle mode | NOT PERFORMED | Spike ran plain-binary only (`default-features = false`, `no_sandbox = 1`); see §9.2 |
 
-Gate mapping (§6): items 1 (live CEF child), 2 (resize/DPI tracking —
-resize proven; no dedicated 150%-scaling pass recorded beyond resize),
-6 (clean shutdown, WM_CLOSE route), and 7 (green build — spike tests
-15/15 `@cargo test --offline` in `prototype/tessera-gpui`, verified
-2026-12-21; fmt/clippy clean per §8 fix round) are met. Items 3, 4, 5
-are not met live. Item 2's DPI/150% sub-clause remains only partially
-evidenced and is carried into §9.3.
+Gate mapping (§6): item 1 (live CEF child) is met; item 2 (resize/DPI
+tracking — resize proven, DPI change/150% scaling not proven) is only
+partially met; item 6 is met in its clean-WM_CLOSE-shutdown half
+(final-wave live smoke: WM_CLOSE exit, zero processes remaining) —
+kill-on-close job and single-instance are now wired in the spike
+`main` (Important 3) but are NOT live-proven under force-kill; item 7
+(green build — spike tests 18/18, browser suite 154/154, `@cargo
+test --offline`, verified in the final fix wave) is met. Item 3 is
+not met live: the engine host-focus seam is now wired (see §9.3 item
+0) but live keyboard handoff is still PARTIAL. Items 4, 5 are not
+met live.
 
 ### 9.2 Exact versions and bundle mode tested
 
@@ -362,9 +402,9 @@ Verified 2026-12-21 from `prototype/tessera-gpui/Cargo.lock`,
 | `gpui-component` | 1.0.0 | transitive (lockfile), via `gpui-kit` |
 | `gpui` | 0.3.0 | transitive (lockfile) |
 | `cef` crate | 158.1.1+158.0.7 | `tessera-browser` pins `=158.1.1`; lockfile 158.1.1+158.0.7 (CEF 158.0.7 binaries) |
-| `raw-window-handle` | 0.6 | spike `Cargo.toml` |
-| `async-channel` | 2 | spike `Cargo.toml` |
-| `windows-sys` | 0.61 | both crates |
+| `raw-window-handle` | requirement 0.6 → resolved 0.6.2 | spike `Cargo.toml` / lockfile |
+| `async-channel` | requirement 2 → resolved 2.5.0 | spike `Cargo.toml` / lockfile |
+| `windows-sys` | requirement 0.61 → resolved 0.61.2 | both crates (lockfile; older 0.48/0.52/0.59/0.101 entries are transitive from other deps) |
 
 Bundle mode: **plain binary, no sandbox** — the spike depends on
 `tessera-browser` with `default-features = false`, so `no_sandbox = 1`
@@ -372,19 +412,43 @@ Bundle mode: **plain binary, no sandbox** — the spike depends on
 exporting `RunWinMain`, currently the egui entry) cannot host this
 spike and was not tested. No sandbox parity is claimed.
 
-Test counts (verified 2026-12-21): spike **15 passed**
-(`cargo test --offline` in `prototype/tessera-gpui`); egui suite
-**153 passed** (`cargo test --offline --lib --bins` in
-`prototype/tessera-browser`). Egui release build re-verified after the
-spike work: `cargo build --offline --release` in
-`prototype/tessera-browser` — PASS (exit 0), proving the spike did not
-disturb the current shell.
+Test counts (verified in the final whole-branch fix wave): spike
+**18 passed** (15 + 3 new: `blank_enter_leaves_edit_mode_without_navigating`,
+`prompt_buttons_cover_js_and_consent_kinds`,
+`activating_unknown_tab_returns_false`; `cargo test --offline` in
+`prototype/tessera-gpui`); egui suite **154 passed** (150 + 3 since
+baseline —
+`validate_parent_hwnd_rejects_null_handle` + 2 `UiWaker` seam tests —
+plus 1 new host-focus-seam test; `cargo test --offline` in
+`prototype/tessera-browser`). Egui release build re-verified after
+the fix wave: `cargo build --offline --release` in
+`prototype/tessera-browser` — PASS (exit 0), proving the spike did
+not disturb the current shell.
 
 ### 9.3 Smallest next steps to close each open item
 
 In dependency order; each step ends with a live check, not only unit
 tests. No step starts the §9.4 parity slices.
 
+0. **Engine focus path under the GPUI host (final-review Important 1 —
+   seam wired; gate item 3 still PARTIAL).** Root cause: the engine
+   focus state was only ever fed by the egui/winit paths
+   (`sync_focus_from_egui`, `handle_window_event`), so under GPUI
+   `window_focused` stayed false, `page_has_keyboard()` was always
+   false, and `apply_page_focus` always computed `want_focus=false`
+   — the shell's `FocusTransfer` ran in parallel and was never fed
+   into `Engine::focus`. Fix landed in the final wave:
+   `Engine::host_focus_changed(window_focused, chrome_focused)` /
+   `CefEngine::host_focus_changed` (+ `FocusState::apply_host_focus`),
+   driven from the GPUI shell after each `FocusTransfer` transition
+   (startup, omnibox Focus/Blur, prompt queue/drain, tab
+   activation/switch, submit), plus `on_page_click` for the
+   foreground-check click signal. Remaining to PASS gate item 3: a
+   live click into the CEF child + typing-in-page check (unchanged
+   from item 4 below — §6 item 3 stays PARTIAL, not PASS).
+   Also recorded here (M6 deferral): prompts queued from background
+   tabs must not steal shell focus, and the non-modal prompt strip
+   must become modal — docs-only deferral, not fixed by this wave.
 1. **Forward / session URL sync (unblocks Back+Forward enablement).**
    Diagnose why the session URL did not sync from the engine in the
    fix-round driver session. Reference behavior: egui calls
@@ -410,7 +474,9 @@ tests. No step starts the §9.4 parity slices.
 5. **Live dialogs.** Drive one real page dialog end-to-end from a
    local fixture page (alert first, then permission prompt): strip
    renders above the CEF child (z-order, §6 item 5), `answer_*`
-   round-trips, focus restores to the prior owner on dismiss.
+   round-trips, focus restores to the prior owner on dismiss. Parity
+   gap (M5): the spike has no text entry for `prompt()` — it answers
+   with the dialog's default text.
 6. **Sandbox bundle decision.** Decide the GPUI `RunWinMain` entry
    (the bundle loads the client DLL whose `RunWinMain` is the egui
    entry today), then prove one bundle-mode launch. Until then,

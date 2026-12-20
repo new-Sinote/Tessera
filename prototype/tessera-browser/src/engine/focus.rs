@@ -70,6 +70,17 @@ impl FocusState {
         }
     }
 
+    /// Host-focus seam for shells without winit/egui focus events
+    /// (the GPUI spike): feed the effective window focus and
+    /// whether chrome holds keyboard focus in one call. Mirrors
+    /// the egui host's paired `on_window_focus` (winit event,
+    /// foreground-adjusted) and `on_egui_focus` (egui memory)
+    /// updates; the caller decides both values.
+    pub fn apply_host_focus(&mut self, window_focused: bool, chrome_focused: bool) {
+        self.on_window_focus(window_focused);
+        self.on_egui_focus(chrome_focused);
+    }
+
     #[cfg(test)]
     pub fn on_address_bar_focus(&mut self) {
         self.on_egui_focus(true);
@@ -193,6 +204,37 @@ mod tests {
         focus.on_dialog_dismissed();
         assert_eq!(focus.owner(), FocusOwner::Page);
         assert!(focus.page_has_keyboard());
+    }
+
+    #[test]
+    fn host_focus_seam_enables_page_keyboard_after_tab_switch() {
+        // Regression (GPUI spike final review, Important 1): under the
+        // GPUI host neither egui sync nor winit events feed this state,
+        // so `window_focused` stayed false and the page never got the
+        // keyboard. The host-focus seam must make the tab-switched
+        // page keyboard-eligible when the window is effectively
+        // focused and no chrome widget holds focus.
+        let mut focus = FocusState::new();
+        focus.on_tab_switch();
+        assert!(!focus.page_has_keyboard(), "window focus not yet fed in");
+
+        focus.apply_host_focus(true, false);
+        assert!(
+            focus.page_has_keyboard(),
+            "seam(true, false) after tab switch enables the page keyboard"
+        );
+
+        focus.apply_host_focus(true, true);
+        assert!(
+            !focus.page_has_keyboard(),
+            "chrome focus through the seam blocks the page keyboard"
+        );
+
+        focus.apply_host_focus(false, false);
+        assert!(
+            !focus.page_has_keyboard(),
+            "an unfocused window through the seam blocks the page keyboard"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 ## Intent
 
-Test whether Tessera can move from its egui shell to a GPUI Kit shell without losing the working CEF 158 engine, windowed child-HWND rendering, focus ownership, IME, or clean shutdown. The spike uses Orbit's sidebar-first browser layout as the visual/interaction reference, adapted to Tessera's Pure Black identity and existing session/engine APIs.
+Test whether Tessera can move from its egui shell to a GPUI Kit shell without losing the working CEF 158 engine, windowed child-HWND rendering, focus ownership, IME, or clean shutdown. The spike uses Orbit's sidebar-first browser layout as the visual/interaction reference, adapted to Tessera's existing session/engine APIs (visual identity follows Orbit's glass language per the ruling below, not the Pure Black palette).
 
 ## Goals
 
@@ -76,7 +76,7 @@ The root view follows GPUI Kit's retained-entity model:
 
 ### Theme
 
-- Define a GPUI Kit theme from Tessera's existing ten-token Pure Black palette.
+- Define a GPUI Kit theme from Orbit's glass palette roles (translucent surfaces, system light/dark, Space-tinted backdrop); Tessera's Pure Black palette is not carried into the GPUI spike (see the theme ruling above).
 - Use semantic theme tokens in components; raw colors only inside the theme definition.
 - Bundle or register Geist fonts with GPUI so text rendering matches the current identity. If font registration through GPUI Kit assets is not available in the pinned version, document the fallback and keep system-font fallback explicit.
 - Lucide icons come from `gpui-kit-assets` where available; custom/local SVG assets are only added if the component API requires them.

@@ -1,10 +1,15 @@
 //! Tessera GPUI Kit spike — isolated shell prototype.
 //!
 //! The egui shell under `prototype/tessera-browser` stays untouched
-//! until this spike passes its exit criteria. This binary proves the
-//! GPUI Kit window + Orbit-style glass theme seam first; the
-//! Orbit-pattern shell frame wired to Tessera's session follows, and
-//! the CEF child HWND bridge arrives in a later task.
+//! until this spike passes its exit criteria. Current state: the
+//! Orbit-pattern shell frame (sidebar Spaces/tabs, toolbar, omnibox,
+//! prompt strip) is live-wired to Tessera's `Session`, and the CEF
+//! child HWND bridge is landed — a real page loads in the native
+//! child under the GPUI-owned parent window. The spike is therefore
+//! live-capable, but the cutover verdict remains CONDITIONAL NO-GO
+//! (see `docs/research/GPUI_UI_REPLICATION.md` §9): Forward, CJK IME,
+//! live page-click/dialog checks, and sandbox bundle mode are still
+//! unproven.
 
 mod assets;
 mod shell;
@@ -25,9 +30,14 @@ const GEIST_FONTS: &[&[u8]] = &[
 ];
 
 fn main() {
-    // CEF helper processes are this same executable relaunched with
-    // `--type=...`; they must exit here, before any GPUI window or
-    // event loop exists. Mirrors the egui shell's startup order.
+    // Startup hardening parity with the egui shell's `run_app`
+    // (final-review Important 3): DLL search-path hardening first,
+    // then the CEF helper-process exit, then the single-instance
+    // gate, DLL-beside-exe scan, and kill-on-close job. Helpers are
+    // this same executable relaunched with `--type=...` and must
+    // exit at preflight, before any GPUI window or event loop exists
+    // and before touching the single-instance mutex.
+    tessera_browser::platform::dll_hardening::apply();
     if let Some(code) = tessera_browser::engine::cef::preflight() {
         std::process::exit(code);
     }
@@ -35,6 +45,40 @@ fn main() {
         eprintln!("tessera-gpui-spike: {message}");
         std::process::exit(1);
     }
+
+    // Single-instance gate (same named mutex as the egui shell):
+    // a secondary launch activates the existing window and exits
+    // before CEF initialization, so the spike can never run beside
+    // the egui shell against the shared CEF cache. Parity over
+    // convenience — spike + egui simultaneously is no longer
+    // possible. The guard binding lives until main returns
+    // (process lifetime).
+    let _instance_guard = match tessera_browser::platform::single_instance::acquire() {
+        Ok(tessera_browser::platform::single_instance::AcquireOutcome::Primary(guard)) => guard,
+        Ok(tessera_browser::platform::single_instance::AcquireOutcome::Secondary) => {
+            if !tessera_browser::platform::single_instance::activate_existing_instance() {
+                eprintln!("tessera-gpui-spike: another instance is already running");
+            }
+            return;
+        }
+        Err(message) => {
+            eprintln!("tessera-gpui-spike: {message}");
+            std::process::exit(1);
+        }
+    };
+
+    // Report (never block) any unexpected DLL beside the exe.
+    // Primary instance only — helpers exited via preflight above.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            tessera_browser::platform::dll_hardening::scan_beside_exe(dir);
+        }
+    }
+
+    // Kill-on-close job: if this process dies by any means
+    // (including force-kill), the kernel reaps CEF helpers too.
+    // The binding lives until main returns (process lifetime).
+    let _job_guard = tessera_browser::platform::job_object::enter_kill_on_close_job();
 
     gpui_kit::application()
         .with_assets(assets::TesseraAssets::new())

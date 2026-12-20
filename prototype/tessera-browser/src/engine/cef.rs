@@ -616,6 +616,9 @@ impl CefEngine {
             // SAFETY: `parent_hwnd` is this app's winit top-level window,
             // created on the calling thread; shutdown runs on that same
             // thread during Runtime drop, before the window object drops.
+            // Under the GPUI host the HWND is the GPUI top-level window
+            // and shutdown likewise runs on the main thread (close/quit
+            // hooks) while that window is still alive.
             unsafe {
                 let _ = DestroyWindow(self.parent_hwnd as *mut core::ffi::c_void);
             }
@@ -842,7 +845,6 @@ impl CefEngine {
         self.pane_bounds = panes.iter().map(|(id, bounds, _)| (*id, *bounds)).collect();
         if let Some(focused) = active_id {
             if let Some((_, bounds, _)) = panes.iter().find(|(id, _, _)| *id == focused) {
-                self.pane_bounds.insert(focused, *bounds);
                 // GPUI shells have no egui paint pass to supply the
                 // focused pane's bounds (`paint_active_content` writes
                 // them every egui frame from this same map), so record
@@ -1508,6 +1510,40 @@ impl CefEngine {
             }
         }
         false
+    }
+
+    /// Host-focus seam for shells without winit/egui focus events
+    /// (the GPUI spike): the caller supplies the effective window
+    /// focus (parent-is-foreground, including a CEF child holding
+    /// OS focus — the same computation `handle_window_event`
+    /// makes) and whether chrome holds keyboard focus. Updates
+    /// the shared focus state and reapplies page focus, mirroring
+    /// what `handle_window_event(Focused)` + `sync_focus_from_egui`
+    /// do for the egui host. Without this seam the GPUI host never
+    /// fed `window_focused`, so the page never received keyboard
+    /// focus through `apply_page_focus`.
+    pub fn host_focus_changed(&mut self, window_focused: bool, chrome_focused: bool) {
+        let mut focus = self.focus;
+        focus.apply_host_focus(window_focused, chrome_focused);
+        if focus != self.focus {
+            self.focus = focus;
+            self.apply_page_focus();
+            self.request_redraw();
+        }
+    }
+
+    /// A press landed in the page content area: hand keyboard
+    /// ownership to the page (mirrors the focus-epoch path in
+    /// `handle_focus_epoch` for hosts that detect page clicks
+    /// outside CEF, e.g. the GPUI spike's foreground check).
+    pub fn on_page_click(&mut self) {
+        let mut focus = self.focus;
+        focus.on_page_click();
+        if focus != self.focus {
+            self.focus = focus;
+            self.apply_page_focus();
+            self.request_redraw();
+        }
     }
 
     pub fn sync_ime(&mut self, _egui_allow_ime: bool) {}

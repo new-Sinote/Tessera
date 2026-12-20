@@ -700,6 +700,22 @@ impl Engine {
         self.inner.sync_focus_from_egui(ctx);
     }
 
+    /// Host-focus seam for shells without winit/egui focus events
+    /// (the GPUI spike): `window_focused` is the effective focus
+    /// (parent window foreground, incl. a CEF child holding OS
+    /// focus) and `chrome_focused` says whether shell chrome holds
+    /// the keyboard. See `CefEngine::host_focus_changed`.
+    pub fn host_focus_changed(&mut self, window_focused: bool, chrome_focused: bool) {
+        self.inner
+            .host_focus_changed(window_focused, chrome_focused);
+    }
+
+    /// A press landed in the page content area (hosts that detect
+    /// page clicks outside CEF; see `CefEngine::on_page_click`).
+    pub fn on_page_click(&mut self) {
+        self.inner.on_page_click();
+    }
+
     /// Move OS keyboard focus to the shell window (see CEF impl). Called on
     /// the winit thread when a JS dialog opens.
     pub fn focus_shell(&self) {

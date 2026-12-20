@@ -298,11 +298,20 @@ impl BrowserShell {
                     if let Some(engine) = &this.engine {
                         engine.focus_shell();
                     }
+                    this.sync_engine_focus(true);
                     cx.notify();
                 }
                 InputEvent::Blur => {
                     this.omnibox_editing = false;
                     this.focus.on_blur();
+                    // Focus fell off the (about to unmount) Input;
+                    // land it on the root handle so shell keybindings
+                    // keep dispatching, and mirror chrome-unfocused
+                    // into the engine seam. A click into the CEF
+                    // child blurs the same way — `detect_page_click`
+                    // then hands the page its keyboard explicitly.
+                    this.focus_root(window, cx);
+                    this.sync_engine_focus(false);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -310,20 +319,16 @@ impl BrowserShell {
                         .omnibox
                         .as_ref()
                         .map_or_else(String::new, |input| input.read(cx).value().to_string());
-                    if this.submit_omnibox_text(&text) {
-                        this.focus.submitted();
-                        if let Some(engine) = &mut this.engine {
-                            engine.on_address_submitted();
-                        }
-                        // The input unmounts on submit; GPUI focus would
-                        // fall to nothing and shell shortcuts would stop
-                        // dispatching. Hand focus back to the root handle.
-                        this.focus_root(window, cx);
-                    }
-                    // Back to the pill; the pill shows the session URL,
-                    // and the input value is re-synced on next focus.
-                    this.omnibox_editing = false;
-                    this.reconcile_engine();
+                    // `enter_omnibox` leaves edit mode on success AND
+                    // on blank input; either way the Input unmounts,
+                    // so GPUI focus would fall to nothing and shell
+                    // shortcuts would stop dispatching. Hand focus
+                    // back to the root handle and re-assert
+                    // chrome-unfocused through the engine seam
+                    // (success already ran `on_address_submitted`).
+                    this.enter_omnibox(&text);
+                    this.leave_omnibox(window, cx);
+                    this.sync_engine_focus(false);
                     cx.notify();
                 }
                 InputEvent::Change => {}
@@ -427,6 +432,10 @@ impl BrowserShell {
         self.engine = Some(Engine::with_parent_hwnd(hwnd, &waker)?);
         self.parent_hwnd = Some(hwnd);
         self.reconcile_engine();
+        // Startup assertion through the host-focus seam: the window
+        // is effectively focused and no chrome widget holds the
+        // keyboard yet (root focus only).
+        self.sync_engine_host_focus();
 
         // Finding B (graceful shutdown): GPUI destroys the platform
         // window before the root entity drops, so a Drop-time
@@ -484,6 +493,7 @@ impl BrowserShell {
                 activate,
                 private,
             } => {
+                let was_editing = self.omnibox_editing;
                 self.session
                     .open_popup_tab(tab_id, opener_tab_id, url, activate, private);
                 if private {
@@ -491,17 +501,24 @@ impl BrowserShell {
                         engine.set_tab_private(tab_id);
                     }
                 }
-                if activate {
-                    self.omnibox_editing = false;
+                if activate && was_editing {
+                    self.leave_omnibox(window, cx);
                 }
                 self.reconcile_engine();
                 self.sync_omnibox_to_active_tab(window, cx);
+                if activate {
+                    self.sync_engine_host_focus();
+                }
             }
             UserEvent::PageClosedTab(tab_id) => {
+                let was_editing = self.omnibox_editing;
                 self.session.close_tab_by_id(tab_id);
-                self.omnibox_editing = false;
+                if was_editing {
+                    self.leave_omnibox(window, cx);
+                }
                 self.reconcile_engine();
                 self.sync_omnibox_to_active_tab(window, cx);
+                self.sync_engine_host_focus();
             }
             UserEvent::JsDialog(event) => self.queue_prompt(PendingPrompt::Js(event)),
             UserEvent::JsDialogCancelled(request_id) => {
@@ -581,36 +598,57 @@ impl BrowserShell {
         match shortcut {
             ShellShortcut::FocusOmnibox => self.focus_omnibox(window, cx),
             ShellShortcut::NewTab => {
+                let was_editing = self.omnibox_editing;
                 self.new_tab();
                 self.sync_omnibox_to_active_tab(window, cx);
+                if was_editing {
+                    self.leave_omnibox(window, cx);
+                }
+                self.sync_engine_host_focus();
             }
             ShellShortcut::NewPrivateTab => {
+                let was_editing = self.omnibox_editing;
                 self.new_private_tab();
                 self.sync_omnibox_to_active_tab(window, cx);
+                if was_editing {
+                    self.leave_omnibox(window, cx);
+                }
+                self.sync_engine_host_focus();
             }
             ShellShortcut::CloseTab => {
                 if let Some(id) = self.session.active_tab().map(|tab| tab.id) {
+                    let was_editing = self.omnibox_editing;
                     self.close_tab_by_id(id);
                     self.sync_omnibox_to_active_tab(window, cx);
+                    if was_editing {
+                        self.leave_omnibox(window, cx);
+                    }
+                    self.sync_engine_host_focus();
                 }
             }
             ShellShortcut::ToggleSidebar => self.toggle_sidebar(),
             ShellShortcut::OpenSettings => {
+                let was_editing = self.omnibox_editing;
                 self.session
                     .navigate_active("tessera://settings".to_owned());
-                self.omnibox_editing = false;
+                if was_editing {
+                    self.leave_omnibox(window, cx);
+                }
                 self.reconcile_engine();
                 self.sync_omnibox_to_active_tab(window, cx);
+                self.sync_engine_host_focus();
             }
             ShellShortcut::PrevTab => {
                 self.session.cycle_tab(false);
                 self.reconcile_engine();
                 self.sync_omnibox_to_active_tab(window, cx);
+                self.sync_engine_host_focus();
             }
             ShellShortcut::NextTab => {
                 self.session.cycle_tab(true);
                 self.reconcile_engine();
                 self.sync_omnibox_to_active_tab(window, cx);
+                self.sync_engine_host_focus();
             }
             ShellShortcut::Reload => self.reload_active(),
             ShellShortcut::Back => {
@@ -645,6 +683,7 @@ impl BrowserShell {
             if let Some(engine) = &self.engine {
                 engine.focus_shell();
             }
+            self.sync_engine_focus(true);
         }
     }
 
@@ -666,6 +705,9 @@ impl BrowserShell {
                 engine.restore_page_focus();
             }
         }
+        // Re-assert the drained chrome state through the seam
+        // (chrome-unfocused in the prior-Page restore case).
+        self.sync_engine_host_focus();
     }
 
     /// Answers and pops the front prompt (the spike renders only it).
@@ -791,6 +833,26 @@ impl BrowserShell {
         self.reconcile_engine();
     }
 
+    /// Enter-key path shared by the input handler: navigates on
+    /// non-blank text (the page takes keyboard ownership) and
+    /// ALWAYS leaves edit mode — on failure too — so the handler
+    /// can land focus on the root handle instead of stranding
+    /// GPUI keybindings on the unmounted Input (final-review
+    /// Important 2; blank Enter used to unmount without restoring).
+    /// Returns true when a navigation was submitted.
+    pub fn enter_omnibox(&mut self, text: &str) -> bool {
+        let submitted = self.submit_omnibox_text(text);
+        if submitted {
+            self.focus.submitted();
+            if let Some(engine) = &mut self.engine {
+                engine.on_address_submitted();
+            }
+        }
+        self.omnibox_editing = false;
+        self.reconcile_engine();
+        submitted
+    }
+
     /// Parses `text` with the shared omnibox parser and navigates the
     /// active tab. Returns false for blank input (no navigation).
     pub fn submit_omnibox_text(&mut self, text: &str) -> bool {
@@ -810,12 +872,49 @@ impl BrowserShell {
         }
     }
 
+    /// Leaves omnibox edit mode (unmounting the Input) and lands
+    /// GPUI focus on the root handle, so shell keybindings keep
+    /// dispatching afterwards (final-review Important 2: every
+    /// path that clears `omnibox_editing` in response to a user
+    /// action must end with a focused element — the root handle
+    /// or a still-mounted Input).
+    fn leave_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox_editing = false;
+        self.focus_root(window, cx);
+    }
+
+    /// Feeds the engine's host-focus seam (final-review
+    /// Important 1). Order contract: shell `FocusTransfer`
+    /// transitions run FIRST at every call site; this seam runs
+    /// second so the engine's `apply_page_focus` sees the final
+    /// chrome state. `window_focused` is the effective test —
+    /// parent-is-foreground including a CEF child holding OS
+    /// focus — mirroring `cef.rs handle_window_event`.
+    fn sync_engine_focus(&mut self, chrome_focused: bool) {
+        let parent_hwnd = self.parent_hwnd;
+        if let Some(engine) = &mut self.engine {
+            engine.host_focus_changed(
+                parent_hwnd.is_some_and(foreground_is_parent),
+                chrome_focused,
+            );
+        }
+    }
+
+    /// Re-asserts the current chrome state (omnibox editing or a
+    /// pending prompt) through the engine seam; used on tab
+    /// activation/switch and prompt-drain paths.
+    fn sync_engine_host_focus(&mut self) {
+        let chrome_focused = self.omnibox_editing || !self.pending_prompts.is_empty();
+        self.sync_engine_focus(chrome_focused);
+    }
+
     fn focus_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.omnibox_editing = true;
         self.focus.omnibox_focused();
         if let Some(engine) = &self.engine {
             engine.focus_shell();
         }
+        self.sync_engine_focus(true);
         let url = self.session.active_url().to_owned();
         if let Some(input) = &self.omnibox {
             input.clone().update(cx, |state, cx| {
@@ -934,8 +1033,13 @@ impl BrowserShell {
                     })
                     .hover(|style| style.bg(theme.sidebar_accent))
                     .on_click(cx.listener(move |this, _event, window, cx| {
+                        let was_editing = this.omnibox_editing;
                         this.switch_space(space_index);
                         this.sync_omnibox_to_active_tab(window, cx);
+                        if was_editing {
+                            this.leave_omnibox(window, cx);
+                        }
+                        this.sync_engine_host_focus();
                         cx.notify();
                     }))
                     .child(div().truncate().child(space.name.clone()))
@@ -968,8 +1072,13 @@ impl BrowserShell {
                         })
                         .hover(|style| style.bg(theme.sidebar_accent))
                         .on_click(cx.listener(move |this, _event, window, cx| {
+                            let was_editing = this.omnibox_editing;
                             if this.activate_tab_by_id(tab_id) {
                                 this.sync_omnibox_to_active_tab(window, cx);
+                                if was_editing {
+                                    this.leave_omnibox(window, cx);
+                                }
+                                this.sync_engine_host_focus();
                             }
                             cx.notify();
                         }))
@@ -987,8 +1096,13 @@ impl BrowserShell {
                                 .hover(|style| style.bg(theme.sidebar_accent))
                                 .on_click(cx.listener(move |this, _event, window, cx| {
                                     cx.stop_propagation();
+                                    let was_editing = this.omnibox_editing;
                                     this.close_tab_by_id(tab_id);
                                     this.sync_omnibox_to_active_tab(window, cx);
+                                    if was_editing {
+                                        this.leave_omnibox(window, cx);
+                                    }
+                                    this.sync_engine_host_focus();
                                     cx.notify();
                                 }))
                                 .child(Icon::new(gpui_kit::assets::IconName::X)),
@@ -1009,8 +1123,13 @@ impl BrowserShell {
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.sidebar_accent))
                 .on_click(cx.listener(|this, _event, window, cx| {
+                    let was_editing = this.omnibox_editing;
                     this.new_tab();
                     this.sync_omnibox_to_active_tab(window, cx);
+                    if was_editing {
+                        this.leave_omnibox(window, cx);
+                    }
+                    this.sync_engine_host_focus();
                     cx.notify();
                 }))
                 .child(IconName::Plus)
@@ -1087,6 +1206,12 @@ impl BrowserShell {
         });
         if web_active && chrome_unfocused && foreground_is_parent(hwnd) {
             self.focus.page_clicked();
+            // Mirror into the engine the way egui's focus-epoch path
+            // does (`on_page_click`), so `apply_page_focus` hosts the
+            // click's OS focus instead of revoking it.
+            if let Some(engine) = &mut self.engine {
+                engine.on_page_click();
+            }
         }
     }
 
@@ -1323,14 +1448,24 @@ impl Render for BrowserShell {
                 this.focus_omnibox(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewBrowserTab, window, cx| {
+                let was_editing = this.omnibox_editing;
                 this.new_tab();
                 this.sync_omnibox_to_active_tab(window, cx);
+                if was_editing {
+                    this.leave_omnibox(window, cx);
+                }
+                this.sync_engine_host_focus();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseBrowserTab, window, cx| {
                 if let Some(id) = this.session.active_tab().map(|tab| tab.id) {
+                    let was_editing = this.omnibox_editing;
                     this.close_tab_by_id(id);
                     this.sync_omnibox_to_active_tab(window, cx);
+                    if was_editing {
+                        this.leave_omnibox(window, cx);
+                    }
+                    this.sync_engine_host_focus();
                 }
                 cx.notify();
             }))
@@ -1663,6 +1798,90 @@ mod tests {
         assert_eq!(active.id, id);
         assert!(active.private, "new private tab is marked private");
         assert!(!shell.omnibox_editing, "new private tab exits edit mode");
+    }
+
+    #[test]
+    fn blank_enter_leaves_edit_mode_without_navigating() {
+        // Regression (GPUI spike final review, Important 2): a blank
+        // Enter used to unmount the focused Input (editing=false)
+        // without restoring root focus, stranding GPUI keybindings.
+        // The enter path must leave edit mode on BOTH outcomes so the
+        // handler can land focus on the root handle.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.omnibox_editing = true;
+        let url_before = shell.session.active_url().to_owned();
+        assert!(!shell.enter_omnibox("   "), "blank submit is a no-op");
+        assert_eq!(shell.session.active_url(), url_before);
+        assert!(
+            !shell.omnibox_editing,
+            "failed enter still leaves edit mode (handler restores root focus)"
+        );
+
+        shell.omnibox_editing = true;
+        assert!(shell.enter_omnibox("example.com"));
+        assert_eq!(shell.session.active_url(), "https://example.com");
+        assert!(!shell.omnibox_editing, "successful enter leaves edit mode");
+    }
+
+    #[test]
+    fn prompt_buttons_cover_js_and_consent_kinds() {
+        let js = |kind| {
+            prompt_buttons(&PendingPrompt::Js(JsDialogEvent {
+                request_id: 1,
+                tab_id: 2,
+                kind,
+                message: "m".to_owned(),
+                default_text: "d".to_owned(),
+                origin: "https://example.com".to_owned(),
+            }))
+        };
+        let alert = js(JsDialogKind::Alert);
+        assert_eq!(alert.primary_label, "OK");
+        assert!(alert.primary_approve);
+        assert_eq!(alert.dismiss_label, Some("Dismiss"));
+
+        let prompt = js(JsDialogKind::Prompt);
+        assert_eq!(prompt.primary_label, "OK");
+        assert!(prompt.primary_approve);
+        assert_eq!(prompt.dismiss_label, Some("Cancel"));
+
+        let unload = js(JsDialogKind::BeforeUnload { is_reload: false });
+        assert_eq!(unload.primary_label, "Leave");
+        assert!(unload.primary_approve);
+        assert_eq!(unload.dismiss_label, Some("Cancel"));
+
+        let permission = prompt_buttons(&PendingPrompt::Permission(PermissionPromptEvent {
+            request_id: 1,
+            tab_id: 2,
+            origin: "https://example.com".to_owned(),
+            permissions: 4096,
+            media: true,
+        }));
+        assert_eq!(permission.primary_label, "Allow");
+        assert!(permission.primary_approve);
+        assert_eq!(permission.dismiss_label, Some("Block"));
+
+        let protocol = prompt_buttons(&PendingPrompt::Protocol(ProtocolConsentEvent {
+            tab_id: 2,
+            url: "app://open".to_owned(),
+            scheme: "app".to_owned(),
+            app_label: "App".to_owned(),
+        }));
+        assert_eq!(protocol.primary_label, "Open");
+        assert!(protocol.primary_approve);
+        assert_eq!(protocol.dismiss_label, Some("Block"));
+    }
+
+    #[test]
+    fn activating_unknown_tab_returns_false() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let before = active_id(&shell);
+        assert!(!shell.activate_tab_by_id(u64::MAX));
+        assert_eq!(
+            active_id(&shell),
+            before,
+            "unknown id leaves the active tab"
+        );
     }
 
     #[test]
