@@ -41,6 +41,44 @@ sha2 = "0.10.9"
 hmac = "0.12.1"
 time = { version = "0.3.55", features = ["local-offset"] }
 
+[[package.metadata.packager.resources]]
+src = "target/bundled-release/locales/*.pak"
+target = "/locales"
+
+[[package.metadata.packager.resources]]
+src = "target/bundled-release/*.dll"
+target = "/"
+
+[[package.metadata.packager.resources]]
+src = "target/bundled-release/*.dat"
+target = "/"
+
+[[package.metadata.packager.resources]]
+src = "target/bundled-release/*.pak"
+target = "/"
+
+[[package.metadata.packager.resources]]
+src = "target/bundled-release/*.bin"
+target = "/"
+
+[[package.metadata.packager.resources]]
+src = "target/bundled-release/*.json"
+target = "/"
+
+[[package.metadata.packager.resources]]
+src = "target/bundled-release/*.txt"
+target = "/"
+
+[[package.metadata.packager.binaries]]
+path = "..\\..\\target\\bundled-release\\tessera_browser.exe"
+main = true
+
+[package.metadata.packager.nsis]
+installMode = "currentUser"
+
+[package.metadata.packager.wix]
+languages = ["en-US"]
+
 [profile.dev]
 debug = 0
 

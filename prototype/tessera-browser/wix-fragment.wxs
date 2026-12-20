@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- R3: WiX fragment placeholder. cargo-packager generates the main
+     MSI; this fragment is reserved for future per-machine features.
+     Per-user install (HKCU) is the default scope; no admin required. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <ComponentGroup Id="TesseraUserDataNote">
+      <!-- No components yet: placeholder so the fragment compiles. -->
+    </ComponentGroup>
+  </Fragment>
+</Wix>

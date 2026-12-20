@@ -1,0 +1,47 @@
+# cargo-packager config (R3). The packaged binary is the sandbox
+# bundle's bootstrap.exe (target/bundled-release/tessera_browser.exe),
+# produced by docs/prototype/bundle-sandbox.ps1 -Release BEFORE
+# packaging. Resources are the whole bundle directory (CEF runtime,
+# locales, notices, licence).
+
+product_name = "Tessera"
+version = "0.1.0"
+identifier = "com.tessera.browser"
+
+[binaries]
+tessera_browser = "target/bundled-release/tessera_browser.exe"
+
+[[resources]]
+src = "target/bundled-release/locales/*.pak"
+target = "/locales"
+
+[[resources]]
+src = "target/bundled-release/*.dll"
+target = "/"
+
+[[resources]]
+src = "target/bundled-release/*.dat"
+target = "/"
+
+[[resources]]
+src = "target/bundled-release/*.pak"
+target = "/"
+
+[[resources]]
+src = "target/bundled-release/*.bin"
+target = "/"
+
+[[resources]]
+src = "target/bundled-release/*.json"
+target = "/"
+
+[[resources]]
+src = "target/bundled-release/*.txt"
+target = "/"
+
+[nsis]
+installMode = "currentUser"
+
+[wix]
+languages = ["en-US"]
+fragments = ["wix-fragment.wxs"]
