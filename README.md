@@ -71,7 +71,7 @@ Screenshots from the Phase 2 verification run are in [`docs/prototype/screenshot
 - **Native child windows:** page content is a real child HWND, so egui overlays/tooltips/menus cannot cover it. JS dialogs hide the child while open (focus handed back explicitly).
 - **Accessibility:** no page AccessKit tree (version skew); shell controls lack full Tab traversal/focus rings; no Narrator test was run.
 - **IME / high-DPI:** real IME composition and 150% scaling were not verified for the CEF build.
-- **Media/DRM:** no Widevine (no `widevinecdm` in the CEF distribution; licensing path open — see `docs/research/TESSERA_IMPLEMENTATION_LIST.md`). H.264/AAC status in the default CEF build needs verification.
+- **Media/DRM:** no Widevine (no `widevinecdm` in the CEF distribution; licensing path open — see `docs/research/TESSERA_IMPLEMENTATION_LIST.md`). Open codecs only: VP9/AV1/Opus/WebM as CEF provides (D2 — we do not build Chromium). H.264/AAC decoder strings exist in the pinned `libcef.dll`, but live decode is **unverified** (result channels failed in this build; see `docs/research/G2_CODEC_VERIFICATION.md`) — treat H.264/AAC playback as unsupported until measured.
 - **Credentials:** DPAPI protects against other local users, not same-user malware or offline disk theft (see the vault threat model). Form autofill UI and capture-on-submit are not wired yet.
 - **DevTools:** window rendering unproven (the CEF distribution ships no `devtools_resources.pak`); no CDP test client.
 - **Spaces are keyed by name** (no rename UI exists); renaming a Space in future would orphan its context/permissions.

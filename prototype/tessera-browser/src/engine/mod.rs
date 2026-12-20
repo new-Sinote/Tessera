@@ -505,6 +505,20 @@ impl Engine {
         self.inner.print_active()
     }
 
+    /// G2 probe: queue JS in the active tab; poll `take_js_eval_result`.
+    pub fn eval_active_js(&mut self, script: String) -> Option<u64> {
+        self.inner.eval_active_js(script)
+    }
+
+    pub fn take_js_eval_result(&mut self, request_id: u64) -> Option<String> {
+        self.inner.take_js_eval_result(request_id)
+    }
+
+    /// Raw active-tab title peek for the G2 probe channel.
+    pub fn peek_active_title(&mut self) -> Option<String> {
+        self.inner.peek_active_title()
+    }
+
     /// Whether DevTools is enabled for this process (R5): only when
     /// `TESSERA_DEVTOOLS=1`/`true` was set at startup (read once).
     pub fn devtools_enabled(&self) -> bool {

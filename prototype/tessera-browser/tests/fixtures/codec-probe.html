@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Codec probe</title>
+<body>
+<h1>Codec probe</h1>
+<pre id="out">running</pre>
+<script>
+(function () {
+  const lines = [];
+  function can(type) {
+    const v = document.createElement('video');
+    return v.canPlayType(type) || '(empty)';
+  }
+  for (const t of [
+    'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+    'video/mp4; codecs="avc1.640028, mp4a.40.2"',
+    'video/mp4; codecs="hvc1.1.6.L120.B0, ac-3"',
+    'video/mp4; codecs="hev1.1.6.L120.B0"',
+    'video/webm; codecs="vp9, opus"',
+    'video/webm; codecs="vp8, vorbis"',
+    'video/mp4; codecs="av01.0.05M.08"',
+    'audio/mp4; codecs="mp4a.40.2"',
+    'audio/mpeg',
+    'audio/ogg; codecs="opus"',
+  ]) lines.push(t + '  =>  ' + can(t));
+  lines.push('MSE mp4: ' + (window.MediaSource ? MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028, mp4a.40.2"') : 'no MediaSource'));
+  lines.push('MSE webm: ' + (window.MediaSource ? MediaSource.isTypeSupported('video/webm; codecs="vp9, opus"') : 'no MediaSource'));
+  lines.push('mediaSession: ' + (navigator.mediaSession ? 'present' : 'absent'));
+  lines.push('EME requestMediaKeySystemAccess: ' + (navigator.requestMediaKeySystemAccess ? 'present' : 'absent'));
+  const joined = lines.join('\n');
+  document.getElementById('out').textContent = joined;
+  const probe = document.createElement('div');
+  probe.id = 'probe-result';
+  probe.textContent = joined;
+  document.body.appendChild(probe);
+  try { localStorage.setItem('tessera-codec-probe', joined); } catch (e) {}
+  history.replaceState(null, '', '#CODEC1 ' + encodeURIComponent(joined.slice(0, 900)));
+  location.hash = 'CODEC1 ' + encodeURIComponent(joined.slice(0, 900));
+})();
+</script>
+</body>

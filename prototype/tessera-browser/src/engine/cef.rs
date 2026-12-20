@@ -204,6 +204,10 @@ struct SharedState {
     applied_visible: Option<bool>,
     applied_focus: Option<bool>,
     programmatic_focus: bool,
+    /// G2 probe sink (dev-only): result text captured by
+    /// `eval_active_js` tasks, keyed by request id. Bounded to the
+    /// most recent entries by the task itself.
+    js_eval_results: std::collections::HashMap<u64, String>,
     focus_epoch: u64,
     reset_scroll_on_load: bool,
     /// A custom JS dialog is open for this tab: the CEF child HWND is
@@ -281,6 +285,7 @@ impl Default for SharedState {
             discarded: false,
             audible: false,
             dev_tools_open: false,
+            js_eval_results: std::collections::HashMap::new(),
         }
     }
 }
@@ -3831,6 +3836,104 @@ wrap_task! {
 }
 
 wrap_task! {
+    // G2/dev probe: evaluate JS in the tab's main frame and stash the
+    // stringified result in SharedState under `request_id`. The shell
+    // reads it via `CefEngine::take_js_eval_result`. Dev-only caller
+    // (env-gated in `app.rs`); the script text is fixed by the caller.
+    struct EvalJsTask {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        request_id: u64,
+        script: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                let mut state = lock_state(&self.shared);
+                state.js_eval_results.insert(self.request_id, "<no-browser>".to_owned());
+                return;
+            };
+            let Some(frame) = browser.main_frame() else {
+                let mut state = lock_state(&self.shared);
+                state.js_eval_results.insert(self.request_id, "<no-frame>".to_owned());
+                return;
+            };
+            frame.execute_java_script(
+                Some(&CefString::from(self.script.as_str())),
+                None,
+                0,
+            );
+        }
+    }
+}
+
+// G2 probe observer: collects CDP method results into the tab's
+// SharedState sink. Runs on CEF's UI thread (DevTools message delivery).
+wrap_dev_tools_message_observer! {
+    struct EvalProbeObserver {
+        shared: Arc<Mutex<SharedState>>,
+        request_id: u64,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _message_id: ::std::os::raw::c_int,
+            _success: ::std::os::raw::c_int,
+            result: Option<&[u8]>,
+        ) {
+            let text = result.map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .unwrap_or_default();
+            lock_state(&self.shared)
+                .js_eval_results
+                .insert(self.request_id, text);
+        }
+    }
+}
+
+wrap_task! {
+    // G2/dev probe (CDP): attach a DevTools observer, evaluate the
+    // expression via Runtime.evaluate, and stash the JSON result in
+    // SharedState under `request_id`. Dev-only caller (env-gated).
+    struct EvalJsCdpTask {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        request_id: u64,
+        expression: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser =
+                BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            let Some(browser) = browser else {
+                lock_state(&self.shared)
+                    .js_eval_results
+                    .insert(self.request_id, "{\"error\":\"no-browser\"}".to_owned());
+                return;
+            };
+            let Some(host) = browser.host() else {
+                lock_state(&self.shared)
+                    .js_eval_results
+                    .insert(self.request_id, "{\"error\":\"no-host\"}".to_owned());
+                return;
+            };
+            let mut observer = EvalProbeObserver::new(Arc::clone(&self.shared), self.request_id);
+            let _registration = host.add_dev_tools_message_observer(Some(&mut observer));
+            let message = format!(
+                "{{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":{},\"returnByValue\":true}}}}",
+                serde_json::to_string(&self.expression).unwrap_or_else(|_| "\"\"".to_owned())
+            );
+            let _ = host.send_dev_tools_message(Some(message.as_bytes()));
+        }
+    }
+}
+
+wrap_task! {
     struct PrintTask {
         tab_id: u64,
     }
@@ -5123,6 +5226,41 @@ impl CefEngine {
         if let Some(tab) = self.tabs.get(&tab_id) {
             lock_state(&tab.shared).find_bar_open = open;
         }
+    }
+
+    /// Queue JS evaluation in the active tab's main frame (G2 probe,
+    /// dev-only, via CDP Runtime.evaluate so the result returns).
+    /// Returns the request id to poll via `take_js_eval_result`, or
+    /// None when there is no active live tab.
+    pub fn eval_active_js(&mut self, script: String) -> Option<u64> {
+        let tab_id = self.active_tab?;
+        let tab = self.tabs.get(&tab_id)?;
+        if !lock_state(&tab.shared).created {
+            return None;
+        }
+        static NEXT_EVAL: AtomicU64 = AtomicU64::new(1);
+        let request_id = NEXT_EVAL.fetch_add(1, Ordering::Relaxed);
+        let mut task = EvalJsCdpTask::new(tab_id, Arc::clone(&tab.shared), request_id, script);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            return None;
+        }
+        Some(request_id)
+    }
+
+    /// Raw title peek for the active tab (G2 probe): bypasses the
+    /// pending/visible gates in `sync_active_view`, which would
+    /// otherwise hide the result while the probe page is settling.
+    pub fn peek_active_title(&mut self) -> Option<String> {
+        let tab_id = self.active_tab?;
+        let tab = self.tabs.get(&tab_id)?;
+        lock_state(&tab.shared).title.clone()
+    }
+
+    /// Take a finished probe result for `request_id` (G2 dev probe).
+    pub fn take_js_eval_result(&mut self, request_id: u64) -> Option<String> {
+        let tab_id = self.active_tab?;
+        let tab = self.tabs.get(&tab_id)?;
+        lock_state(&tab.shared).js_eval_results.remove(&request_id)
     }
 
     /// Print the active tab via CEF's built-in print flow. Returns

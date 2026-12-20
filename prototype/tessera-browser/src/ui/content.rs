@@ -938,6 +938,26 @@ impl TesseraApp {
                     inset_mono(ui, p, &path);
                 });
                 ui.add_space(16.0);
+                // G2 disclosure (D2): open codecs only; H.264/AAC decode
+                // unverified in the pinned CEF build; no Widevine.
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Media codecs",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(4.0);
+                    paragraph(
+                        ui,
+                        "Tessera ships open codecs only (VP9, AV1, Opus, WebM as the bundled CEF build provides) and does not build Chromium itself. H.264/AAC decoder remnants exist in the pinned CEF binary, but live decode is unverified — treat H.264/AAC playback as unsupported. There is no Widevine DRM, so protected streaming (Netflix/Disney+/Prime class) will not play.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                });
+                ui.add_space(16.0);
                 // R6 step 10: per-site controls + vault/clear actions.
                 group(ui, p, |ui| {
                     paragraph(

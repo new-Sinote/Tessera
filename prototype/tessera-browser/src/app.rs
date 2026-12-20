@@ -193,6 +193,9 @@ struct Runtime {
     /// HWND is destroyed.
     overlay_spike: Option<crate::overlay_spike::OverlayPopup>,
     overlay_spike_shown: bool,
+    /// G2 codec probe (env-gated `TESSERA_CODEC_PROBE=1`): request id of
+    /// the queued eval, once issued.
+    codec_probe_request: Option<u64>,
 }
 
 impl Runtime {
@@ -234,6 +237,7 @@ impl Runtime {
             window_id,
             overlay_spike: None,
             overlay_spike_shown: false,
+            codec_probe_request: None,
         })
     }
 
@@ -378,9 +382,54 @@ impl Runtime {
         }
     }
 
+    fn poll_codec_probe(&mut self) {
+        // G2 probe (env-gated): read results from the URL fragment
+        // channel (codec-probe.html does history.replaceState with
+        // '#CODEC1 ' + encoded results; address-change sync carries
+        // it unconditionally). CDP eval is issued once as a secondary
+        // channel but delivery is best-effort in this build.
+        const MARKER: &str = "#CODEC1 ";
+        if self.codec_probe_request == Some(u64::MAX) {
+            return; // already reported (one-shot)
+        }
+        let enabled = std::env::var_os("TESSERA_CODEC_PROBE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !enabled {
+            return;
+        }
+        if self.codec_probe_request.is_none() {
+            const SCRIPT: &str = "(()=>{const el=document.getElementById('probe-result');\
+                if(el){history.replaceState(null,'','#CODEC1 '+encodeURIComponent(el.textContent));}})()";
+            if let Some(id) = self.app.engine_mut().eval_active_js(SCRIPT.to_owned()) {
+                eprintln!("tessera(codec-probe): issued request {id}");
+                self.codec_probe_request = Some(id);
+            }
+        }
+        if let Some(state) = self.app.engine_mut().sync_active_view() {
+            if let Some(url) = state.url.as_deref() {
+                if let Some((_, encoded)) = url.split_once(MARKER) {
+                    let decoded = percent_decode(encoded);
+                    eprintln!("tessera(codec-probe): result={decoded:?}");
+                    self.codec_probe_request = Some(u64::MAX);
+                    return;
+                }
+            }
+        }
+        if let Some(id) = self.codec_probe_request {
+            if let Some(text) = self.app.engine_mut().take_js_eval_result(id) {
+                eprintln!("tessera(codec-probe): result(cdp)={text:?}");
+                self.codec_probe_request = Some(u64::MAX);
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_overlay_spike();
-        if self.overlay_spike.is_some() {
+        self.poll_codec_probe();
+        if self.overlay_spike.is_some()
+            || (self.codec_probe_request.is_none()
+                && std::env::var_os("TESSERA_CODEC_PROBE").is_some())
+        {
             // Wake periodically so the popup result is polled even when
             // the shell is otherwise idle.
             event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -389,6 +438,7 @@ impl Runtime {
             return;
         }
         match self.signals.next_action() {
+            // (codec probe polling rides the overlay wake above)
             RepaintAction::Idle => event_loop.set_control_flow(ControlFlow::Wait),
             RepaintAction::Immediate => {
                 self.window.request_redraw();
@@ -413,6 +463,7 @@ impl Runtime {
             self.show_overlay_spike();
         }
         self.poll_overlay_spike();
+        self.poll_codec_probe();
 
         {
             let Self {
@@ -455,6 +506,28 @@ impl Drop for Runtime {
         self.egui.destroy();
         self.app.engine_mut().shutdown();
     }
+}
+
+/// Minimal percent-decoder for the G2 probe title channel (no new deps).
+/// Kept for the title-sync fallback path; the CDP path is primary.
+#[allow(dead_code)]
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn center_on_monitor(window: &Window) {
