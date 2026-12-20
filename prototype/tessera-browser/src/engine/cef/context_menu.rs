@@ -8,7 +8,7 @@ use crate::engine::cef_state::ModalKind;
 use crate::engine::{ContextMenuEvent, UiWaker};
 
 use super::permission::{any_modal_pending, claim_tab_modal, refresh_tab_suspension};
-use super::{SharedState, ENGINE_SHUTTING_DOWN, NEXT_JS_DIALOG_REQUEST};
+use super::{SharedState, ENGINE_SHUTTING_DOWN};
 
 /// Temporary context-menu probe logging switch (`TESSERA_CONTEXT_PROBE=1`).
 static CONTEXT_PROBE: OnceLock<bool> = OnceLock::new();
@@ -23,16 +23,19 @@ pub(super) fn context_probe_enabled() -> bool {
 
 /// Pending custom context-menu callbacks: request_id -> (tab_id, callback).
 /// Same lifecycle rules as the JS-dialog/permission registries.
-static CONTEXT_MENU_CALLBACKS: OnceLock<Mutex<HashMap<u64, (u64, RunContextMenuCallback)>>> =
-    OnceLock::new();
+#[derive(Default)]
+pub(crate) struct ContextMenuRegistry {
+    pub(crate) callbacks: Mutex<HashMap<u64, (u64, RunContextMenuCallback)>>,
+    pub(crate) suppressed: Mutex<HashMap<u64, usize>>,
+}
 
 pub(super) fn lock_context_menu_callbacks(
 ) -> std::sync::MutexGuard<'static, HashMap<u64, (u64, RunContextMenuCallback)>> {
-    let callbacks = CONTEXT_MENU_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
-    match callbacks.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(
+        &crate::engine::cef_state::process_state()
+            .context_menu
+            .callbacks,
+    )
 }
 
 pub(super) fn context_menu_pending(tab_id: u64) -> bool {
@@ -63,23 +66,21 @@ pub(super) fn take_context_menus_for_tab(tab_id: u64) -> Vec<(u64, RunContextMen
 /// carries no id — without this counter the dismissed handler could
 /// mistake a suppressed invocation's dismissal for the pending menu's
 /// and drop the real entry.
-static CONTEXT_MENU_SUPPRESSED: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
-
 pub(super) fn note_suppressed_context_menu(tab_id: u64) {
-    let counts = CONTEXT_MENU_SUPPRESSED.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match counts.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut guard = crate::engine::cef_state::lock(
+        &crate::engine::cef_state::process_state()
+            .context_menu
+            .suppressed,
+    );
     *guard.entry(tab_id).or_insert(0) += 1;
 }
 
 pub(super) fn consume_suppressed_context_menu(tab_id: u64) -> bool {
-    let counts = CONTEXT_MENU_SUPPRESSED.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match counts.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut guard = crate::engine::cef_state::lock(
+        &crate::engine::cef_state::process_state()
+            .context_menu
+            .suppressed,
+    );
     match guard.get_mut(&tab_id) {
         Some(count) if *count > 0 => {
             *count -= 1;
@@ -107,7 +108,9 @@ pub(super) fn begin_context_menu(
     if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) || any_modal_pending(tab_id) {
         return false;
     }
-    event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
+    event.request_id = crate::engine::cef_state::process_state()
+        .next_request_id
+        .fetch_add(1, Ordering::Relaxed);
     lock_context_menu_callbacks().insert(event.request_id, (tab_id, callback.clone()));
     if !claim_tab_modal(shared, ModalKind::ContextMenu) {
         lock_context_menu_callbacks().remove(&event.request_id);

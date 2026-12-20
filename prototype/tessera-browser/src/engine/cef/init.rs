@@ -5,7 +5,6 @@ use cef::args::Args;
 use cef::{api_hash, execute_process, initialize, sys, CefString, LogSeverity, Settings};
 
 use super::handlers::CefHostApp;
-use super::network::{load_adblock_engine, ADBLOCK_ENGINE};
 use super::{cef_cache_dir, INIT};
 
 /// CEF 148+ requires every process to pin an API version through
@@ -107,7 +106,9 @@ pub(super) fn ensure_initialized() -> Result<(), String> {
         write_crash_reporter_config();
         // Parse/load the adblock engine once (serialized cache in the
         // CEF cache dir; EasyList parse is ~100ms, paid at startup).
-        let _ = ADBLOCK_ENGINE.get_or_init(|| load_adblock_engine(&cache_dir));
+        let _ = crate::engine::cef_state::process_state()
+            .adblock
+            .ensure_loaded(&cache_dir);
 
         let settings = Settings {
             // Sandbox builds (bootstrap.exe + client DLL) run with the

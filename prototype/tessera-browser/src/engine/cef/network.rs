@@ -20,7 +20,21 @@ use super::userfree_to_string;
 /// exe overrides it for updates). Parsed once at engine init and
 /// cached serialized (`easylist.bin`) in the CEF cache dir. Local
 /// only — no runtime list fetching yet.
-pub(super) static ADBLOCK_ENGINE: OnceLock<Option<Arc<adblock::Engine>>> = OnceLock::new();
+#[derive(Default)]
+pub(crate) struct AdblockRegistry {
+    pub(crate) engine: OnceLock<Option<Arc<adblock::Engine>>>,
+}
+
+impl AdblockRegistry {
+    /// Load the engine once (serialized cache in `cache_dir`); later
+    /// calls return the cached slot unchanged.
+    pub(crate) fn ensure_loaded(
+        &self,
+        cache_dir: &std::path::Path,
+    ) -> &Option<Arc<adblock::Engine>> {
+        self.engine.get_or_init(|| load_adblock_engine(cache_dir))
+    }
+}
 static ADBLOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub(super) static ADBLOCK_BLOCKED_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -174,7 +188,11 @@ pub(super) fn load_adblock_engine(cache_dir: &std::path::Path) -> Option<Arc<adb
 }
 
 pub(super) fn adblock_engine() -> Option<&'static Arc<adblock::Engine>> {
-    ADBLOCK_ENGINE.get().and_then(|engine| engine.as_ref())
+    crate::engine::cef_state::process_state()
+        .adblock
+        .engine
+        .get()
+        .and_then(|engine| engine.as_ref())
 }
 
 /// Map a CEF `cef_resource_type_t` discriminant to an adblock-rust

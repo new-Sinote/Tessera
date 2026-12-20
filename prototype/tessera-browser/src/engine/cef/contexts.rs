@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use cef::{request_context_create_context, RequestContext, RequestContextSettings};
@@ -8,10 +9,16 @@ use super::cef_cache_dir;
 /// no persistent cookies, empty cache path (in-memory). Created
 /// lazily on the CEF UI thread (first private browser creation);
 /// clones are refcounted wrappers.
-static PRIVATE_CONTEXT: OnceLock<Option<RequestContext>> = OnceLock::new();
+#[derive(Default)]
+pub(crate) struct ContextRegistry {
+    pub(crate) private: OnceLock<Option<RequestContext>>,
+    pub(crate) spaces: Mutex<HashMap<String, Option<RequestContext>>>,
+}
 
 pub(super) fn private_request_context() -> Option<RequestContext> {
-    PRIVATE_CONTEXT
+    crate::engine::cef_state::process_state()
+        .contexts
+        .private
         .get_or_init(|| {
             let settings = RequestContextSettings {
                 persist_session_cookies: 0,
@@ -30,9 +37,6 @@ pub(super) fn private_request_context() -> Option<RequestContext> {
 /// via `space_cache_dir_for_key`). The legacy Space keeps the global
 /// context so pre-R4d cookies/storage stay valid. Created lazily on
 /// the CEF UI thread; `None` results are cached too (fail closed).
-static SPACE_CONTEXTS: OnceLock<Mutex<std::collections::HashMap<String, Option<RequestContext>>>> =
-    OnceLock::new();
-
 fn space_cache_dir(space_name: &str) -> std::path::PathBuf {
     // Legacy (pre-F1) name-keyed dir: FNV-1a hash + slug. Kept only so
     // existing on-disk contexts are found after migration; new keys
@@ -70,11 +74,8 @@ fn space_cache_dir_for_key(space_key: &str) -> std::path::PathBuf {
 }
 
 pub(super) fn space_request_context(space_key: &str) -> Option<RequestContext> {
-    let contexts = SPACE_CONTEXTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let mut guard = match contexts.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut guard =
+        crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().contexts.spaces);
     if let Some(cached) = guard.get(space_key) {
         return cached.clone();
     }

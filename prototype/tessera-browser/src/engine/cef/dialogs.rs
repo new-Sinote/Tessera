@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cef::rc::Rc;
@@ -21,17 +21,18 @@ use crate::engine::cef_state::ModalKind;
 /// cannot deadlock on the registry lock. Entries CEF dismisses itself
 /// (dialog-closed/close paths) are dropped without cont — CEF has
 /// already resolved those.
-static JS_DIALOG_CALLBACKS: OnceLock<Mutex<HashMap<u64, (u64, JsdialogCallback)>>> =
-    OnceLock::new();
-pub(crate) static NEXT_JS_DIALOG_REQUEST: AtomicU64 = AtomicU64::new(1);
+#[derive(Default)]
+pub(crate) struct JsDialogRegistry {
+    pub(crate) callbacks: Mutex<HashMap<u64, (u64, JsdialogCallback)>>,
+}
 
 pub(super) fn lock_js_dialog_callbacks(
 ) -> std::sync::MutexGuard<'static, HashMap<u64, (u64, JsdialogCallback)>> {
-    let callbacks = JS_DIALOG_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
-    match callbacks.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(
+        &crate::engine::cef_state::process_state()
+            .js_dialogs
+            .callbacks,
+    )
 }
 
 /// Register a custom JS dialog: store the callback clone, suspend the
@@ -55,7 +56,9 @@ pub(super) fn begin_js_dialog(
     if any_modal_pending(tab_id) {
         return false;
     }
-    event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
+    event.request_id = crate::engine::cef_state::process_state()
+        .next_request_id
+        .fetch_add(1, Ordering::Relaxed);
     {
         // Single lock acquisition for check-then-insert. (CEF serializes
         // these handlers on its UI thread, but one guard makes the

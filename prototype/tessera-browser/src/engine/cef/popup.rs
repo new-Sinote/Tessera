@@ -16,34 +16,25 @@ pub(super) fn popup_probe_enabled() -> bool {
 /// The popup browser is created by CEF immediately; the shell tab is
 /// adopted asynchronously via `UiWaker::open_popup_tab`, and reconcile
 /// takes the registered state so both sides share one `SharedState`.
-static POPUP_SHARED_STATES: OnceLock<Mutex<HashMap<u64, Arc<Mutex<SharedState>>>>> =
-    OnceLock::new();
-
-/// popup_id -> (popup_tab_id, opener_tab_id) for abort/close cleanup.
-static POPUP_PENDING: OnceLock<Mutex<HashMap<::std::os::raw::c_int, (u64, u64)>>> = OnceLock::new();
-
-fn popup_shared_states() -> &'static Mutex<HashMap<u64, Arc<Mutex<SharedState>>>> {
-    POPUP_SHARED_STATES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn popup_pending() -> &'static Mutex<HashMap<::std::os::raw::c_int, (u64, u64)>> {
-    POPUP_PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+pub(crate) struct PopupRegistry {
+    pub(crate) shared_states: Mutex<HashMap<u64, Arc<Mutex<SharedState>>>>,
+    /// popup_id -> (popup_tab_id, opener_tab_id) for abort/close cleanup.
+    pub(crate) pending: Mutex<HashMap<::std::os::raw::c_int, (u64, u64)>>,
 }
 
 pub(super) fn lock_popup_shared_states(
 ) -> std::sync::MutexGuard<'static, HashMap<u64, Arc<Mutex<SharedState>>>> {
-    match popup_shared_states().lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(
+        &crate::engine::cef_state::process_state()
+            .popups
+            .shared_states,
+    )
 }
 
 pub(super) fn lock_popup_pending(
 ) -> std::sync::MutexGuard<'static, HashMap<::std::os::raw::c_int, (u64, u64)>> {
-    match popup_pending().lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().popups.pending)
 }
 
 /// Take a registered popup state for shell adoption (reconcile), also

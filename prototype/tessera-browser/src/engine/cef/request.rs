@@ -238,11 +238,13 @@ pub(super) fn tab_url_matches(state: &SharedState, url: &str) -> bool {
 /// TLS error page (F7) is the only surface, so nothing auto-continues
 /// and there is no silent downgrade. Session-only by design (a restart
 /// clears it; the user explicitly re-navigating re-asks Chromium).
-pub(super) static CERT_DENIED_HOSTS: OnceLock<Mutex<std::collections::HashSet<String>>> =
-    OnceLock::new();
+#[derive(Default)]
+pub(crate) struct CertRegistry {
+    pub(crate) denied: Mutex<std::collections::HashSet<String>>,
+}
 
 pub(super) fn cert_denied_hosts() -> &'static Mutex<std::collections::HashSet<String>> {
-    CERT_DENIED_HOSTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    &crate::engine::cef_state::process_state().certs.denied
 }
 
 pub(super) fn remember_cert_denied(host: &str) {

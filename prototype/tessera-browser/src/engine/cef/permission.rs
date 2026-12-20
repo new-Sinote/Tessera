@@ -14,7 +14,6 @@ use crate::engine::{PermissionPromptEvent, UiWaker};
 use super::super::cef_state::ModalKind;
 use super::{
     context_menu_pending, lock_js_dialog_callbacks, lock_state, SharedState, ENGINE_SHUTTING_DOWN,
-    NEXT_JS_DIALOG_REQUEST,
 };
 
 /// Temporary permission-probe logging switch (`TESSERA_PERMISSION_PROBE=1`).
@@ -28,12 +27,12 @@ pub(super) fn permission_probe_enabled() -> bool {
     })
 }
 
-pub(super) enum PermissionCallback {
+pub(crate) enum PermissionCallback {
     Media(MediaAccessCallback),
     Prompt(PermissionPromptCallback),
 }
 
-pub(super) struct PermissionEntry {
+pub(crate) struct PermissionEntry {
     pub(super) tab_id: u64,
     pub(super) cef_prompt_id: Option<u64>,
     // Stored at registration so the answer task conts the ENTRY's mask,
@@ -45,15 +44,18 @@ pub(super) struct PermissionEntry {
 /// Pending permission callbacks by request id. Same lifecycle rules as the
 /// JS dialog registry: remove before cont, never execute from the winit
 /// thread, exactly-once completion.
-static PERMISSION_CALLBACKS: OnceLock<Mutex<HashMap<u64, PermissionEntry>>> = OnceLock::new();
+#[derive(Default)]
+pub(crate) struct PermissionRegistry {
+    pub(crate) callbacks: Mutex<HashMap<u64, PermissionEntry>>,
+}
 
 pub(super) fn lock_permission_callbacks(
 ) -> std::sync::MutexGuard<'static, HashMap<u64, PermissionEntry>> {
-    let callbacks = PERMISSION_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
-    match callbacks.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(
+        &crate::engine::cef_state::process_state()
+            .permissions
+            .callbacks,
+    )
 }
 
 fn permission_pending_for_tab(tab_id: u64) -> bool {
@@ -124,7 +126,9 @@ pub(super) fn begin_permission_prompt(
     if any_modal_pending(event.tab_id) {
         return false;
     }
-    event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
+    event.request_id = crate::engine::cef_state::process_state()
+        .next_request_id
+        .fetch_add(1, Ordering::Relaxed);
     {
         let mut callbacks = lock_permission_callbacks();
         if callbacks.values().any(|entry| entry.tab_id == event.tab_id) {

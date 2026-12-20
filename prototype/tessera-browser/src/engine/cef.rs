@@ -48,18 +48,18 @@ use super::geometry::ViewportGeometry;
 use super::ActiveViewState;
 use super::{same_url, UiWaker};
 
-mod context_menu;
-mod contexts;
+pub(crate) mod context_menu;
+pub(crate) mod contexts;
 mod creation;
-mod dialogs;
-mod downloads;
+pub(crate) mod dialogs;
+pub(crate) mod downloads;
 mod handlers;
 mod init;
 mod lifespan;
-mod network;
-mod permission;
-mod popup;
-mod request;
+pub(crate) mod network;
+pub(crate) mod permission;
+pub(crate) mod popup;
+pub(crate) mod request;
 mod tasks;
 
 #[cfg(test)]
@@ -80,7 +80,6 @@ use self::creation::{
     apply_needed, apply_tab_window, create_browser, focus_parent_window, post_apply_task,
 };
 use self::dialogs::lock_js_dialog_callbacks;
-pub(super) use self::dialogs::NEXT_JS_DIALOG_REQUEST;
 pub use self::downloads::{
     active_downloads, download_action, take_download_records, ActiveDownload, DownloadAction,
 };
@@ -147,7 +146,7 @@ thread_local! {
 pub use super::cef_state::{classify_load_error, LoadFailure};
 
 /// State shared between the egui/winit thread, CEF callbacks and CEF UI tasks.
-struct SharedState {
+pub(crate) struct SharedState {
     expected_url: Option<String>,
     current_url: Option<String>,
     last_seen_url: Option<String>,
@@ -439,11 +438,11 @@ pub struct CefEngine {
     window_title: String,
     last_focus_epoch: u64,
     shutting_down: bool,
-    /// Engine-owned state (F16): created with the engine; the CEF
-    /// callback registries still held as file-scope globals will
-    /// move here once handlers can reach it (see cef_state docs).
+    /// Engine-owned state (F16): the process-wide `CefState` (see
+    /// cef_state docs); handlers reach it via `process_state()` this
+    /// slice, so the field is not read yet.
     #[allow(dead_code)]
-    state: super::cef_state::CefState,
+    state: Arc<super::cef_state::CefState>,
 }
 
 impl CefEngine {
@@ -470,7 +469,7 @@ impl CefEngine {
             window_title: "Tessera".to_owned(),
             last_focus_epoch: 0,
             shutting_down: false,
-            state: super::cef_state::CefState::default(),
+            state: super::cef_state::process_state_arc(),
         })
     }
 

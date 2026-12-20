@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use cef::rc::Rc;
 use cef::{
@@ -209,43 +209,33 @@ pub(super) fn reserve_download_temp(
 /// F11: final destination per in-flight download: (final path, final
 /// name). Set in on_before_download (auto-save and Save-As paths),
 /// consumed in on_download_updated on completion.
-pub(super) type DownloadFinals = HashMap<(u64, u32), (std::path::PathBuf, String)>;
-static DOWNLOAD_FINALS: OnceLock<Mutex<DownloadFinals>> = OnceLock::new();
+pub(crate) type DownloadFinals = HashMap<(u64, u32), (std::path::PathBuf, String)>;
+
+#[derive(Default)]
+pub(crate) struct DownloadRegistry {
+    pub(crate) finals: Mutex<DownloadFinals>,
+    pub(crate) reserved: Mutex<ReservedDownloads>,
+    /// Terminal download records queued by CEF threads for the shell to
+    /// persist on the main thread (the profile DB is main-thread only).
+    pub(crate) records: Mutex<Vec<crate::core::storage::DownloadRecord>>,
+    pub(crate) active: Mutex<ActiveDownloads>,
+}
 
 pub(super) fn lock_download_finals() -> std::sync::MutexGuard<'static, DownloadFinals> {
-    let finals = DOWNLOAD_FINALS.get_or_init(|| Mutex::new(HashMap::new()));
-    match finals.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().downloads.finals)
 }
 
-pub(super) type ReservedDownloadKey = (u64, u32);
-pub(super) type ReservedDownloads =
+pub(crate) type ReservedDownloadKey = (u64, u32);
+pub(crate) type ReservedDownloads =
     HashMap<ReservedDownloadKey, (std::path::PathBuf, std::time::SystemTime)>;
 
-static DOWNLOAD_RESERVED: OnceLock<Mutex<ReservedDownloads>> = OnceLock::new();
-
 pub(super) fn lock_download_reserved() -> std::sync::MutexGuard<'static, ReservedDownloads> {
-    let reserved = DOWNLOAD_RESERVED.get_or_init(|| Mutex::new(HashMap::new()));
-    match reserved.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().downloads.reserved)
 }
-
-/// Terminal download records queued by CEF threads for the shell to
-/// persist on the main thread (the profile DB is main-thread only).
-static DOWNLOAD_RECORDS: OnceLock<Mutex<Vec<crate::core::storage::DownloadRecord>>> =
-    OnceLock::new();
 
 pub(super) fn lock_download_records(
 ) -> std::sync::MutexGuard<'static, Vec<crate::core::storage::DownloadRecord>> {
-    let records = DOWNLOAD_RECORDS.get_or_init(|| Mutex::new(Vec::new()));
-    match records.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().downloads.records)
 }
 
 /// Drain queued terminal download records (called on the main thread).
@@ -261,17 +251,11 @@ pub struct ActiveDownload {
     pub record: crate::core::storage::DownloadRecord,
 }
 
-pub(super) type ActiveDownloads =
+pub(crate) type ActiveDownloads =
     HashMap<(u64, u32), (crate::core::storage::DownloadRecord, DownloadItemCallback)>;
 
-static DOWNLOAD_ACTIVE: OnceLock<Mutex<ActiveDownloads>> = OnceLock::new();
-
 pub(super) fn lock_download_active() -> std::sync::MutexGuard<'static, ActiveDownloads> {
-    let active = DOWNLOAD_ACTIVE.get_or_init(|| Mutex::new(HashMap::new()));
-    match active.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    crate::engine::cef_state::lock(&crate::engine::cef_state::process_state().downloads.active)
 }
 
 /// Snapshot of in-progress downloads (called on the main thread).
