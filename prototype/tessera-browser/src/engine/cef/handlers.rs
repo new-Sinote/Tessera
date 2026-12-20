@@ -2,19 +2,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cef::rc::Rc;
 use cef::{
-    wrap_audio_handler, wrap_client, wrap_context_menu_handler, wrap_dialog_handler,
-    wrap_display_handler, wrap_drag_handler, wrap_find_handler, wrap_focus_handler,
-    wrap_keyboard_handler, wrap_load_handler, wrap_print_handler, AudioHandler, AudioParameters,
-    Browser, CefString, CefStringList, Client, ContextMenuHandler, ContextMenuParams,
+    wrap_app, wrap_audio_handler, wrap_browser_process_handler, wrap_client,
+    wrap_context_menu_handler, wrap_dialog_handler, wrap_display_handler, wrap_drag_handler,
+    wrap_find_handler, wrap_focus_handler, wrap_keyboard_handler, wrap_load_handler,
+    wrap_print_handler, App, AudioHandler, AudioParameters, Browser, BrowserProcessHandler,
+    CefString, CefStringList, Client, CommandLine, ContextMenuHandler, ContextMenuParams,
     DialogHandler, DisplayHandler, DownloadHandler, DragData, DragHandler, DragOperationsMask,
     Errorcode, EventFlags, FileDialogCallback, FileDialogMode, FindHandler, FocusHandler, Frame,
-    ImplAudioHandler, ImplClient, ImplContextMenuHandler, ImplContextMenuParams, ImplDialogHandler,
-    ImplDisplayHandler, ImplDragData, ImplDragHandler, ImplFindHandler, ImplFocusHandler,
-    ImplFrame, ImplKeyboardHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel,
-    ImplPrintHandler, ImplRunContextMenuCallback, JsdialogHandler, KeyEvent, KeyEventType,
-    KeyboardHandler, LifeSpanHandler, LoadHandler, MenuModel, PermissionHandler, PrintHandler,
-    Rect, RequestHandler, RunContextMenuCallback, TransitionType, WrapAudioHandler, WrapClient,
-    WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapDragHandler,
+    ImplApp, ImplAudioHandler, ImplBrowserProcessHandler, ImplClient, ImplCommandLine,
+    ImplContextMenuHandler, ImplContextMenuParams, ImplDialogHandler, ImplDisplayHandler,
+    ImplDragData, ImplDragHandler, ImplFindHandler, ImplFocusHandler, ImplFrame,
+    ImplKeyboardHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPrintHandler,
+    ImplRunContextMenuCallback, JsdialogHandler, KeyEvent, KeyEventType, KeyboardHandler,
+    LifeSpanHandler, LoadHandler, MenuModel, PermissionHandler, PrintHandler, Rect, RequestHandler,
+    RunContextMenuCallback, TransitionType, WrapApp, WrapAudioHandler, WrapBrowserProcessHandler,
+    WrapClient, WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapDragHandler,
     WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
 };
 
@@ -741,4 +743,50 @@ wrap_drag_handler! {
             0
         }
     }
+}
+
+wrap_app! {
+    pub(super) struct CefHostApp;
+
+    impl App {
+        /// R2: hardware GPU is attempted by default. The software
+        /// compositor (`--disable-gpu`) is only forced when
+        /// `TESSERA_DISABLE_GPU=1` — the escape hatch for machines
+        /// where the GPU helper fails (historically `0x80000003` at
+        /// startup in the test environment; see probes doc).
+        fn on_before_command_line_processing(
+            &self,
+            process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            // F4 safe mode: software rendering for this run (persisted
+            // settings untouched; extensions/CSS don't exist yet).
+            let safe_mode = std::env::args().any(|arg| arg == "--safe-mode");
+            if !safe_mode && std::env::var("TESSERA_DISABLE_GPU").as_deref() != Ok("1") {
+                return;
+            }
+            // Browser process only: helpers inherit browser switches,
+            // and CEF warns against modifying non-browser command lines.
+            let is_browser_process = match process_type {
+                None => true,
+                Some(kind) => CefString::to_string(kind).is_empty(),
+            };
+            if !is_browser_process {
+                return;
+            }
+            if let Some(command_line) = command_line {
+                command_line.append_switch(Some(&CefString::from("disable-gpu")));
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(CefBrowserProcessHandler::new())
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    pub(super) struct CefBrowserProcessHandler;
+
+    impl BrowserProcessHandler {}
 }

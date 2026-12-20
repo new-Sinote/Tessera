@@ -91,7 +91,7 @@ use self::downloads::{
     remove_zero_byte_reserved, reserve_download_temp, temp_download_name, unique_download_path,
     DownloadPolicy,
 };
-use self::handlers::CefClient;
+use self::handlers::{CefClient, CefHostApp};
 use self::popup::{lock_popup_shared_states, take_popup_shared};
 #[cfg(test)]
 use self::request::{
@@ -452,52 +452,6 @@ fn ensure_initialized() -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(error) => Err(error.clone()),
     }
-}
-
-wrap_app! {
-    struct CefHostApp;
-
-    impl App {
-        /// R2: hardware GPU is attempted by default. The software
-        /// compositor (`--disable-gpu`) is only forced when
-        /// `TESSERA_DISABLE_GPU=1` — the escape hatch for machines
-        /// where the GPU helper fails (historically `0x80000003` at
-        /// startup in the test environment; see probes doc).
-        fn on_before_command_line_processing(
-            &self,
-            process_type: Option<&CefString>,
-            command_line: Option<&mut CommandLine>,
-        ) {
-            // F4 safe mode: software rendering for this run (persisted
-            // settings untouched; extensions/CSS don't exist yet).
-            let safe_mode = std::env::args().any(|arg| arg == "--safe-mode");
-            if !safe_mode && std::env::var("TESSERA_DISABLE_GPU").as_deref() != Ok("1") {
-                return;
-            }
-            // Browser process only: helpers inherit browser switches,
-            // and CEF warns against modifying non-browser command lines.
-            let is_browser_process = match process_type {
-                None => true,
-                Some(kind) => CefString::to_string(kind).is_empty(),
-            };
-            if !is_browser_process {
-                return;
-            }
-            if let Some(command_line) = command_line {
-                command_line.append_switch(Some(&CefString::from("disable-gpu")));
-            }
-        }
-
-        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(CefBrowserProcessHandler::new())
-        }
-    }
-}
-
-wrap_browser_process_handler! {
-    struct CefBrowserProcessHandler;
-
-    impl BrowserProcessHandler {}
 }
 
 /// Temporary download-probe logging switch (`TESSERA_DOWNLOAD_PROBE=1`).
