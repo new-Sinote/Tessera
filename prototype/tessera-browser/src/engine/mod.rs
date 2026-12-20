@@ -40,6 +40,8 @@ pub struct ActiveViewState {
     pub zoom_applied: Option<f64>,
     /// Page is producing sound (discard exemption, R4a).
     pub audible: bool,
+    /// Typed load failure for this tab (F7 error page), if any.
+    pub failure: Option<cef::LoadFailure>,
 }
 
 /// Compare two URL strings by parsed value, falling back to exact text.

@@ -378,6 +378,86 @@ impl TesseraApp {
     // Content dispatch
     // ----------------------------------------------------------------------
 
+    /// F7 error page: headline + plain-language cause + failed URL +
+    /// detail + Retry. The CEF child is hidden while errored
+    /// (`error_suspended`), so egui owns this rect.
+    fn error_page(
+        &mut self,
+        ui: &mut Ui,
+        rect: egui::Rect,
+        failure: &crate::engine::cef::LoadFailure,
+    ) {
+        let p = self.palette.clone();
+        let ctx = ui.ctx().clone();
+        let col_w = 520.0_f32.min(rect.width() - 48.0).max(260.0);
+        let mut retry = false;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(rect);
+                ui.add_space(((rect.height() - 220.0).max(40.0)) / 2.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            ui.set_width(col_w);
+                            paragraph_centered(
+                                ui,
+                                failure.headline(),
+                                theme::semibold(22.0),
+                                p.text_primary,
+                                col_w,
+                            );
+                            ui.add_space(10.0);
+                            paragraph_centered(
+                                ui,
+                                &failure.explanation(),
+                                theme::font(13.5),
+                                p.text_secondary,
+                                col_w,
+                            );
+                            let url = failure.url();
+                            if !url.is_empty() {
+                                ui.add_space(14.0);
+                                paragraph_centered(
+                                    ui,
+                                    url,
+                                    theme::mono(12.0),
+                                    p.text_secondary,
+                                    col_w,
+                                );
+                            }
+                            let detail = failure.detail();
+                            if !detail.is_empty() {
+                                ui.add_space(6.0);
+                                paragraph_centered(
+                                    ui,
+                                    detail,
+                                    theme::font(11.5),
+                                    p.text_disabled,
+                                    col_w,
+                                );
+                            }
+                            ui.add_space(20.0);
+                            ui.horizontal_centered(|ui| {
+                                if button(ui, &p, "Retry", None, ButtonKind::Primary).clicked() {
+                                    retry = true;
+                                }
+                            });
+                        },
+                    );
+                });
+            },
+        );
+        if retry {
+            self.active_failure = None;
+            self.reload_active(&ctx);
+        }
+    }
+
     pub(super) fn content_ui(&mut self, ui: &mut Ui) {
         // Commands earlier in this frame (omnibox submit, tab switch, back or
         // forward) may have changed the active tab or URL; reconcile before
@@ -392,6 +472,12 @@ impl TesseraApp {
         let Some(page) = parse_tessera_url(&active_url) else {
             // Any non-`tessera://` URL is a web page rendered by CEF.
             let content_rect = ui.max_rect();
+            // F7: typed failure → shell error page. The engine hides
+            // the child while error_suspended, so egui owns the rect.
+            if let Some(failure) = self.active_failure.clone() {
+                self.error_page(ui, content_rect, &failure);
+                return;
+            }
             self.engine.paint_active_content(ui, content_rect);
             // R4b: divider drag + pane click-to-focus.
             if self.session.split.is_some() {

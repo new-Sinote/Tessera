@@ -239,6 +239,8 @@ pub struct TesseraApp {
     /// sync); the frame check compares it against the tab's desired
     /// level and reposts until they match (covers slow creation).
     pub(super) active_zoom_applied: Option<f64>,
+    /// F7: typed load failure of the active tab (error page), if any.
+    pub(super) active_failure: Option<crate::engine::cef::LoadFailure>,
     pub(super) settings_path_display: String,
     pub(super) storage_notice: Option<String>,
     pub(super) palette: Palette,
@@ -434,6 +436,7 @@ impl TesseraApp {
             find_total: 0,
             focus_find: false,
             active_zoom_applied: None,
+            active_failure: None,
             settings_path_display,
             storage_notice,
             palette,
@@ -625,6 +628,9 @@ impl TesseraApp {
         self.find_active_ordinal = state.find_active_ordinal;
         self.find_total = state.find_count;
         self.active_zoom_applied = state.zoom_applied;
+        // F7: remember the typed failure so content_ui can show the
+        // error page (and hide the dead child) for this tab.
+        self.active_failure = state.failure.clone();
         // Keep the session tab's audible flag in step (discard exemption).
         if let Some(active) = self.session.active_tab_mut() {
             active.audible = state.audible;

@@ -182,12 +182,96 @@ thread_local! {
 }
 
 /// State shared between the egui/winit thread, CEF callbacks and CEF UI tasks.
+/// Typed load failure (F7): classified from CEF error codes so the
+/// shell can show a plain-language error page per failure mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadFailure {
+    /// Renderer process terminated (crash / OOM kill), not eviction.
+    Crashed { detail: String },
+    /// DNS resolution failed (ERR_NAME_NOT_RESOLVED = -105).
+    Dns { url: String, detail: String },
+    /// Certificate/TLS failure (ERR_CERT_* = -200..-220, -714/-716).
+    Tls { url: String, detail: String },
+    /// No network / address unreachable / timed out.
+    Offline { url: String, detail: String },
+    /// Anything else (HTTP-level, aborted-by-policy is filtered earlier).
+    Failed { url: String, detail: String },
+}
+
+impl LoadFailure {
+    /// Short headline for the error page.
+    pub fn headline(&self) -> &'static str {
+        match self {
+            LoadFailure::Crashed { .. } => "This page crashed",
+            LoadFailure::Dns { .. } => "Site not found",
+            LoadFailure::Tls { .. } => "Secure connection failed",
+            LoadFailure::Offline { .. } => "You're offline",
+            LoadFailure::Failed { .. } => "Could not load page",
+        }
+    }
+
+    /// Plain-language explanation (no invented specifics).
+    pub fn explanation(&self) -> String {
+        match self {
+            LoadFailure::Crashed { .. } => {
+                "The page's renderer stopped. Your other tabs are unaffected — reload to try again.".to_owned()
+            }
+            LoadFailure::Dns { .. } => {
+                "Tessera could not find this site's address. Check the spelling, or your connection, then try again.".to_owned()
+            }
+            LoadFailure::Tls { .. } => {
+                "The site's security certificate could not be verified, so Tessera did not load it. This can mean a misconfigured or impersonated site.".to_owned()
+            }
+            LoadFailure::Offline { .. } => {
+                "Tessera could not reach the network. Check your connection, then try again.".to_owned()
+            }
+            LoadFailure::Failed { .. } => {
+                "The page could not be loaded. Try again, or check the address.".to_owned()
+            }
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        match self {
+            LoadFailure::Crashed { .. } => "",
+            LoadFailure::Dns { url, .. }
+            | LoadFailure::Tls { url, .. }
+            | LoadFailure::Offline { url, .. }
+            | LoadFailure::Failed { url, .. } => url,
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            LoadFailure::Crashed { detail }
+            | LoadFailure::Dns { detail, .. }
+            | LoadFailure::Tls { detail, .. }
+            | LoadFailure::Offline { detail, .. }
+            | LoadFailure::Failed { detail, .. } => detail,
+        }
+    }
+}
+
+/// Classify a CEF error code into a typed failure (F7). Pure; tested.
+pub fn classify_load_error(code: i32, url: String, detail: String) -> LoadFailure {
+    match code {
+        -105 => LoadFailure::Dns { url, detail },
+        -106 | -109 | -118 | -21 | -7 => LoadFailure::Offline { url, detail },
+        -220..=-200 | -714 | -716 => LoadFailure::Tls { url, detail },
+        _ => LoadFailure::Failed { url, detail },
+    }
+}
+
 struct SharedState {
     expected_url: Option<String>,
     current_url: Option<String>,
     last_seen_url: Option<String>,
     title: Option<String>,
     error: Option<String>,
+    /// Typed mirror of `error` (F7): set by load-error and crash
+    /// handlers, cleared on load start/complete. `error` text stays
+    /// for the paint path; `failure` drives the shell error page.
+    failure: Option<LoadFailure>,
     /// Browser-creation failure, kept separate from load `error` so a
     /// transient create failure cannot wedge the tab (the reconcile
     /// create gate keys off this field, never the load error).
@@ -214,6 +298,10 @@ struct SharedState {
     /// hidden so the shell's egui dialog (which the native child would
     /// cover) is visible and interactive.
     dialog_suspended: bool,
+    /// F7: typed load failure pending → child hidden so the shell's
+    /// error page is visible (same mechanism as dialog_suspended,
+    /// set/cleared with `failure`).
+    error_suspended: bool,
     /// Session URL seen at the previous reconcile. Lets reconcile tell a
     /// shell-initiated navigation (session URL changed: omnibox, back/forward)
     /// apart from a page-initiated one (CEF `current_url` changed on a link
@@ -258,6 +346,7 @@ impl Default for SharedState {
             last_seen_url: None,
             title: None,
             error: None,
+            failure: None,
             create_error: None,
             hwnd: None,
             created: false,
@@ -274,6 +363,7 @@ impl Default for SharedState {
             focus_epoch: 0,
             reset_scroll_on_load: false,
             dialog_suspended: false,
+            error_suspended: false,
             last_session_url: None,
             find_active_ordinal: 0,
             find_count: 0,
@@ -2656,6 +2746,8 @@ wrap_request_handler! {
             {
                 let mut state = lock_state(&self.shared);
                 if !state.closed && !evicted {
+                    state.failure = Some(LoadFailure::Crashed { detail: detail.clone() });
+                    state.error_suspended = true;
                     state.error = Some(format!("Page crashed ({detail})"));
                 }
             }
@@ -3162,6 +3254,8 @@ wrap_load_handler! {
             let loading = is_loading != 0;
             if loading && state.error.is_some() {
                 state.error = None;
+                state.failure = None;
+                state.error_suspended = false;
                 drop(state);
                 self.waker.engine_wake();
             }
@@ -3197,6 +3291,12 @@ wrap_load_handler! {
                     .map(|url| tab_url_matches(&state, url))
                     .unwrap_or(true);
             if applies && state.error.as_deref() != Some(message.as_str()) {
+                state.failure = Some(classify_load_error(
+                    code as i32,
+                    failed_url_text.clone().unwrap_or_default(),
+                    message.clone(),
+                ));
+                state.error_suspended = true;
                 state.error = Some(message);
                 drop(state);
                 self.waker.engine_wake();
@@ -3462,6 +3562,8 @@ wrap_life_span_handler! {
                     state.created = true;
                     state.create_error = None;
                     state.error = None;
+                state.failure = None;
+                state.error_suspended = false;
                 }
                 self.waker.engine_wake();
                 return;
@@ -3499,6 +3601,8 @@ wrap_life_span_handler! {
                 // A fresh browser supersedes any stale failure state.
                 state.create_error = None;
                 state.error = None;
+                state.failure = None;
+                state.error_suspended = false;
                 state.discarded = false;
                 state.dev_tools_open = false;
                 state
@@ -4865,6 +4969,8 @@ impl CefEngine {
                             if navigate {
                                 state.expected_url = Some(url.to_owned());
                                 state.error = None;
+                                state.failure = None;
+                                state.error_suspended = false;
                                 state.create_error = None;
                                 state.last_seen_url = state.current_url.clone();
                                 true
@@ -5004,8 +5110,10 @@ impl CefEngine {
         for (id, tab) in &self.tabs {
             let mut state = lock_state(&tab.shared);
             let in_panes = panes.iter().any(|(pane_id, _, _)| pane_id == id);
-            let desired_visible =
-                is_web && (Some(*id) == active_id || in_panes) && !state.dialog_suspended;
+            let desired_visible = is_web
+                && (Some(*id) == active_id || in_panes)
+                && !state.dialog_suspended
+                && !state.error_suspended;
             if state.visible != desired_visible {
                 state.visible = desired_visible;
                 changed = true;
@@ -5064,6 +5172,7 @@ impl CefEngine {
         } else {
             state.title.clone().filter(|title| !title.trim().is_empty())
         };
+        let _ = &state; // failure cloned below after title moves
         Some(ActiveViewState {
             url: wv_url,
             title,
@@ -5072,6 +5181,7 @@ impl CefEngine {
             find_count: state.find_count,
             zoom_applied: state.applied_zoom_level,
             audible: state.audible,
+            failure: state.failure.clone(),
         })
     }
 
@@ -5143,6 +5253,8 @@ impl CefEngine {
             {
                 let mut state = lock_state(&tab.shared);
                 state.error = None;
+                state.failure = None;
+                state.error_suspended = false;
                 state.create_error = None;
                 state.reset_scroll_on_load = true;
             }
@@ -5594,7 +5706,10 @@ impl CefEngine {
             // A tab with a custom JS dialog open must not (re)take OS
             // focus: its child is hidden and keystrokes belong to the
             // shell's dialog (prompt typing, Enter/Esc).
-            let desired = Some(*id) == active_id && page_keyboard && !state.dialog_suspended;
+            let desired = Some(*id) == active_id
+                && page_keyboard
+                && !state.dialog_suspended
+                && !state.error_suspended;
             if state.want_focus != desired {
                 state.want_focus = desired;
                 changed = true;
@@ -5644,14 +5759,45 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        basetime_ymd, before_browse_probe_line, cert_error_message, devtools_gate, download_policy,
-        open_urlfrom_tab_action, sanitize_download_name, should_create_browser,
-        should_navigate_to_session, unique_download_path, url_scheme, OpenUrlAction,
+        basetime_ymd, before_browse_probe_line, cert_error_message, classify_load_error,
+        devtools_gate, download_policy, open_urlfrom_tab_action, sanitize_download_name,
+        should_create_browser, should_navigate_to_session, unique_download_path, url_scheme,
+        LoadFailure, OpenUrlAction,
     };
 
     const A: &str = "https://www.youtube.com/";
     const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
     const C: &str = "https://github.com/new-Sinote/continue";
+
+    #[test]
+    fn load_error_classification_covers_each_failure_mode() {
+        // F7: DNS / TLS / offline / generic each classify distinctly.
+        let dns = classify_load_error(-105, "https://nope.invalid/".into(), "name".into());
+        assert!(matches!(dns, LoadFailure::Dns { .. }));
+        assert_eq!(dns.headline(), "Site not found");
+        for code in [-200, -201, -202, -207, -214, -714, -716] {
+            let tls = classify_load_error(code, "https://bad.example/".into(), "cert".into());
+            assert!(matches!(tls, LoadFailure::Tls { .. }), "code {code}");
+        }
+        assert_eq!(
+            classify_load_error(-202, "u".into(), "d".into()).headline(),
+            "Secure connection failed"
+        );
+        for code in [-106, -109, -118] {
+            let off = classify_load_error(code, "https://example.com/".into(), "net".into());
+            assert!(matches!(off, LoadFailure::Offline { .. }), "code {code}");
+        }
+        let generic = classify_load_error(-2, "https://example.com/".into(), "boom".into());
+        assert!(matches!(generic, LoadFailure::Failed { .. }));
+        assert_eq!(generic.url(), "https://example.com/");
+        assert_eq!(generic.detail(), "boom");
+        let crashed = LoadFailure::Crashed {
+            detail: "exit 137".into(),
+        };
+        assert_eq!(crashed.headline(), "This page crashed");
+        assert_eq!(crashed.url(), "");
+        assert!(!crashed.explanation().is_empty());
+    }
 
     #[test]
     fn devtools_gate_only_accepts_1_or_true() {
