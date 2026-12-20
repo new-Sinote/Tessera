@@ -3,9 +3,15 @@ use std::sync::{Arc, OnceLock};
 
 use cef::rc::Rc;
 use cef::{
-    wrap_cookie_access_filter, Browser, CefString, Cookie, CookieAccessFilter, Frame,
-    ImplCookieAccessFilter, ImplRequest, Request, Response, WrapCookieAccessFilter,
+    wrap_cookie_access_filter, wrap_resource_request_handler, Browser, Callback, CefString, Cookie,
+    CookieAccessFilter, Frame, ImplCookieAccessFilter, ImplRequest, ImplResourceRequestHandler,
+    Request, ResourceRequestHandler, Response, ReturnValue, WrapCookieAccessFilter,
+    WrapResourceRequestHandler,
 };
+
+use crate::engine::{ProtocolConsentEvent, UiWaker};
+
+use super::request::request_probe_enabled;
 
 use super::userfree_to_string;
 
@@ -236,5 +242,133 @@ fn third_party_cookie_decision(
         0
     } else {
         1
+    }
+}
+
+wrap_resource_request_handler! {
+    pub(super) struct CefResourceRequestHandler {
+        tab_id: u64,
+        is_navigation: bool,
+        request_initiator: String,
+        waker: UiWaker,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_protocol_execution(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            allow_os_execution: Option<&mut ::std::os::raw::c_int>,
+        ) {
+            // S6: a page wants to hand off to an OS app. Never allow
+            // silently — deny first, then let the shell prompt with
+            // the exact URL + target app; only an explicit user
+            // answer may re-launch (see core::protocol).
+            if let Some(allow) = allow_os_execution {
+                *allow = 0;
+            }
+            let url = request
+                .as_ref()
+                .map(|r| userfree_to_string(&r.url()))
+                .unwrap_or_default();
+            let scheme = crate::core::protocol::scheme_of(&url);
+            if crate::core::protocol::scheme_offerable(&scheme) {
+                let command = crate::core::protocol::target_command(&scheme);
+                let app = crate::core::protocol::target_label(&scheme, command.as_deref());
+                if request_probe_enabled() {
+                    eprintln!(
+                        "REQUEST_PROBE protocol_execution_denied scheme={scheme} app={app} url={url}"
+                    );
+                }
+                // S6: hand the exact URL + target app to the shell
+                // consent prompt. Execution stays denied here; only
+                // an explicit user approval relaunches (shell side).
+                self.waker.protocol_consent(ProtocolConsentEvent {
+                    tab_id: self.tab_id,
+                    url,
+                    scheme,
+                    app_label: app,
+                });
+            } else if request_probe_enabled() {
+                eprintln!("REQUEST_PROBE protocol_execution_blocked scheme={scheme} url={url}");
+            }
+        }
+
+        fn cookie_access_filter(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+        ) -> Option<CookieAccessFilter> {
+            // R6: only install the filter when blocking is on; None
+            // keeps CEF defaults untouched.
+            if block_third_party_cookies_enabled() {
+                Some(CefThirdPartyCookieFilter::new())
+            } else {
+                None
+            }
+        }
+
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            if self.is_navigation || !adblock_enabled() {
+                return ReturnValue::CONTINUE;
+            }
+            let Some(engine) = adblock_engine() else {
+                return ReturnValue::CONTINUE;
+            };
+            let Some(request) = request else {
+                return ReturnValue::CONTINUE;
+            };
+            let url = userfree_to_string(&request.url());
+            if url.is_empty() {
+                return ReturnValue::CONTINUE;
+            }
+            let source = {
+                let referrer = userfree_to_string(&request.referrer_url());
+                if referrer.is_empty() {
+                    self.request_initiator.clone()
+                } else {
+                    referrer
+                }
+            };
+            if source.is_empty() {
+                // No initiator/referrer: adblock-rust would treat the
+                // request as third-party, over-matching third-party-only
+                // rules (e.g. favicons). Fail open instead.
+                return ReturnValue::CONTINUE;
+            }
+            let resource = request.resource_type();
+            let resource_raw: cef::sys::cef_resource_type_t = *resource.as_ref();
+            let method = userfree_to_string(&request.method());
+            let Ok(blocking_request) = adblock::request::Request::new(
+                &url,
+                &source,
+                adblock_request_type(resource_raw as i32),
+                if method.is_empty() { "GET" } else { &method },
+            ) else {
+                return ReturnValue::CONTINUE;
+            };
+            if engine.check_network_request(&blocking_request).should_block() {
+                let count =
+                    ADBLOCK_BLOCKED_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+                if request_probe_enabled() {
+                    eprintln!("REQUEST_PROBE adblock_blocked url={url}");
+                }
+                // Wake at most every 16 blocks (settings counter
+                // refresh); per-request wakes storm the UI thread.
+                if count.is_multiple_of(16) {
+                    self.waker.engine_wake();
+                }
+                return ReturnValue::CANCEL;
+            }
+            ReturnValue::CONTINUE
+        }
     }
 }
