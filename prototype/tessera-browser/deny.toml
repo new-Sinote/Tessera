@@ -1,0 +1,37 @@
+# cargo-deny policy (R1): permissive licences only.
+# Schema verified against `cargo deny init` template (cargo-deny
+# 0.22.x) and `cargo deny check licenses` locally.
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "BSL-1.0",
+    # Build-only toolchain licences (cef-dll-sys build deps:
+    # download-cef pulls bzip2 + a TLS stack at build time only).
+    "bzip2-1.0.6",
+    "CDLA-Permissive-2.0",
+    # egui default-fonts bundle (SIL OFL + Ubuntu Font Licence).
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

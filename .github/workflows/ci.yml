@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "agent/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: fmt / clippy / test / license / audit / sbom
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: prototype/tessera-browser
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (pinned toolchain)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry + target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            prototype/tessera-browser/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('prototype/tessera-browser/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: rustfmt (check)
+        run: cargo fmt --check
+
+      - name: clippy (warnings denied)
+        run: cargo clippy --offline --all-targets -- -D warnings
+
+      - name: tests
+        run: cargo test --offline
+
+      - name: Build release + assemble sandbox bundle
+        shell: pwsh
+        run: |
+          cargo build --offline --release
+          & ../../docs/prototype/bundle-sandbox.ps1 -Release
+
+      - name: Dist check (bundled files match bundle-sandbox list)
+        shell: pwsh
+        run: |
+          $bundle = 'target/bundled-release'
+          $expected = @(
+            'tessera_browser.exe',
+            'tessera_browser.dll',
+            'libcef.dll', 'chrome_elf.dll', 'd3dcompiler_47.dll',
+            'dxcompiler.dll', 'vk_swiftshader.dll', 'vulkan-1.dll',
+            'icudtl.dat', 'resources.pak',
+            'chrome_100_percent.pak', 'chrome_200_percent.pak',
+            'v8_context_snapshot.bin', 'vk_swiftshader_icd.json',
+            'locales'
+          )
+          $missing = $expected | Where-Object { -not (Test-Path (Join-Path $bundle $_)) }
+          if ($missing) {
+            Write-Error "Missing from bundle: $($missing -join ', ')"
+            exit 1
+          }
+          Write-Output "dist check OK: $($expected.Count) entries present"
+
+      - name: License check (cargo deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: prototype/tessera-browser/Cargo.toml
+          command: check licenses
+
+      - name: Vulnerability audit (cargo audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: SBOM (CycloneDX from cargo metadata)
+        shell: pwsh
+        run: |
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --format json --all-features
+          Get-ChildItem -Recurse -Filter '*.cdx.json' | ForEach-Object {
+            Write-Output "SBOM: $($_.FullName)"
+          }
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tessera-sbom
+          path: prototype/tessera-browser/target/cyclonedx/**/*.json
+          if-no-files-found: warn
