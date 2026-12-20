@@ -57,6 +57,10 @@ pub enum UserEvent {
 }
 
 pub fn run_app(sandbox_info: *mut u8) -> Result<(), Box<dyn Error>> {
+    // S1: shrink the DLL search path before anything else loads.
+    // Runs for helpers too (they are this exe relaunched) — the calls
+    // are idempotent and CEF's explicit loads are unaffected.
+    crate::platform::dll_hardening::apply();
     crate::engine::cef::set_sandbox_info(sandbox_info);
     // CEF launches helper subprocesses by re-running this executable with
     // `--type=...` and no `--engine` argument. Detect that before engine
@@ -84,6 +88,14 @@ pub fn run_app(sandbox_info: *mut u8) -> Result<(), Box<dyn Error>> {
         }
         Err(message) => return Err(io::Error::other(message).into()),
     };
+
+    // S1: report (never block) any unexpected DLL beside the exe.
+    // Primary instance only — helpers exited via preflight above.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            crate::platform::dll_hardening::scan_beside_exe(dir);
+        }
+    }
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let waker = UiWaker::new(event_loop.create_proxy(), Arc::new(AtomicBool::new(false)));

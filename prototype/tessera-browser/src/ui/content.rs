@@ -2795,7 +2795,10 @@ impl TesseraApp {
                                 );
                                 if !download.path.is_empty() && ui.button("Open folder").clicked() {
                                     let arg = format!("/select,{}", download.path);
-                                    let _ = std::process::Command::new("explorer").arg(arg).spawn();
+                                    // S1: full system path, never PATH-resolved.
+                                    let explorer =
+                                        crate::platform::dll_hardening::system_explorer_path();
+                                    let _ = std::process::Command::new(explorer).arg(arg).spawn();
                                 }
                                 ui.add_space(10.0);
                             }

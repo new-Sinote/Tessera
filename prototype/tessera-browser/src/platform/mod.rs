@@ -1,6 +1,7 @@
 //! Platform services boundary. Windows-specific path resolution lives here so
 //! the rest of the shell stays portable.
 
+pub mod dll_hardening;
 pub mod single_instance;
 
 use directories::BaseDirs;
