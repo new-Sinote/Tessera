@@ -1,0 +1,39 @@
+Tessera
+Copyright 2026 The Tessera contributors
+
+This product includes software developed by the Tessera contributors and
+third-party components under their own licences. This file lists the
+principal third-party components shipped with the distributed bundle;
+exact versions are pinned in prototype/tessera-browser/Cargo.lock.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components
+----------------------
+- CEF (Chromium Embedded Framework) 158.0.7 binary distribution and the
+  `cef` / `cef-dll-sys` 158.1.1 crates — BSD-3-Clause (CEF itself);
+  Chromium runtime components keep their upstream licences.
+- Chromium — BSD-3-Clause (see CEF distribution licences).
+- adblock-rust (`adblock` 0.13.9) — Mozilla Public License 2.0, linked
+  unmodified. EasyList snapshot bundled under its own terms (see
+  prototype/tessera-browser/assets/).
+- egui / egui_glow / egui_extras / epaint 0.38.1 — MIT or Apache-2.0.
+- winit 0.30.13, glutin 0.32, glow 0.17 — MIT or Apache-2.0 (winit/glutin
+  Apache-2.0).
+- rusqlite 0.38 (bundled SQLite) — MIT; SQLite itself is public domain.
+- windows-sys 0.61 / windows 0.61.3 — MIT or Apache-2.0.
+- url 2.5, serde / serde_json, directories, time — MIT or Apache-2.0
+  (serde_json MIT; time MIT or Apache-2.0).
+- Geist fonts — SIL Open Font License 1.1
+  (prototype/tessera-browser/assets/fonts/OFL.txt, LICENSE.txt).
+- Lucide icons via egui-lucide 0.2.10 — ISC (Feather-derived icons MIT);
+  egui default fonts include Ubuntu font under Ubuntu Font Licence 1.0
+  (via epaint_default_fonts; see Cargo.lock metadata).
+
+No Widevine CDM or other proprietary media component is included.
+No code from EUPL/GPL/no-licence projects is included; such projects
+were studied for patterns only (see docs/research/LICENSING.md).
+
+The name "Tessera" is provisional pending a trademark search before
+public launch (backlog G7). This NOTICE does not grant rights in any
+trademark.

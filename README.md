@@ -248,10 +248,11 @@ Geist by The Geist Project Authors / Vercel under SIL OFL 1.1 (`assets/fonts/OFL
 
 ## Licensing
 
-No project-wide licence has been chosen yet. Until a `LICENSE` file is added, the Tessera source code and documentation are not licensed for redistribution or reuse. Third-party material keeps its own terms:
+Tessera's own code and documentation are licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)). The name "Tessera" is provisional pending a trademark search before public launch. Third-party material keeps its own terms:
 
+- **CEF (Chromium Embedded Framework)** - BSD-3-Clause terms for CEF itself; Chromium runtime components keep their upstream licences. Linked as the `cef` crate dependency (CEF 158.0.7 binary distribution).
+- **adblock-rust** - Mozilla Public License 2.0, linked unmodified; bundled EasyList snapshot under its own terms.
 - **Geist fonts** - SIL Open Font License 1.1 (`prototype/tessera-browser/assets/fonts/OFL.txt`, `LICENSE.txt`).
 - **Lucide icons** via `egui-lucide` - ISC; Feather-derived icons MIT.
-- **CEF (Chromium Embedded Framework)** - BSD-3-Clause terms for CEF itself; Chromium runtime components keep their upstream licences. Linked as the `cef` crate dependency (CEF 158.0.7 binary distribution).
-- **Other Rust dependencies** - exact versions and licenses are pinned in `Cargo.lock` and listed in [DEVELOPMENT_REPORT.md](docs/prototype/DEVELOPMENT_REPORT.md).
+- **Other Rust dependencies** - exact versions and licences are pinned in `Cargo.lock`; see [`NOTICE`](NOTICE) for the principal components.
 - **Research and competitor names** - cited for analysis only; trademarks belong to their respective owners.

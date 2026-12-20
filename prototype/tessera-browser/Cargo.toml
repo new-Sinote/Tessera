@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Tessera browser prototype (Phase 2) - egui shell with CEF web content"
+license = "Apache-2.0"
 publish = false
 
 [lib]
