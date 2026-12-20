@@ -209,3 +209,49 @@ Verification per step: `cargo fmt --check`, `cargo clippy
 (keep the 150-test core/engine suite green throughout; UI tests via
 `#[gpui_kit::test]`/driver screenshots for visible surfaces), plus
 the live isolated-profile launch check before checking any step done.
+
+## 8. Spike Task 4 outcome (2026-12-20): live CEF embedding, focus, IME
+
+Build mode: **plain binary, no sandbox** — `tessera-browser` is depended
+on with `default-features = false`, so `no_sandbox = 1`
+(`engine/cef/init.rs:114`). The sandbox bundle cannot host this spike:
+`bootstrap.exe` loads `tessera_browser.dll` whose `RunWinMain` is the
+egui entry point. No sandbox parity is claimed; production bundling
+remains open for the cutover decision.
+
+Event bridge: `UiWaker` transport is now an erased
+`WakeSender = Arc<dyn Fn(UserEvent) -> bool + Send + Sync>`
+(`UiWaker::new` wraps the winit proxy unchanged; `UiWaker::with_sender`
+takes a custom sender). GPUI's `AsyncApp` is `!Send`/`!Sync`
+(`rc::Weak<AppCell>`), so the spike instead captures an
+`async-channel` sender in the closure and runs a foreground listener
+task (`cx.spawn_in`) on the GPUI main thread that forwards each event
+into the shell via `update_in`. Delivery failure returns `false` so
+engine callers roll back per their contracts.
+
+Live checks (isolated `LOCALAPPDATA`, probes on, debug build; input
+driven with the gpui-kit driver feature, screenshots via OS capture):
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Window opens, title "Tessera" | PASS | Process/window enumeration |
+| HTTPS page loads in CEF child | PASS | `REQUEST_PROBE before_browse ... url=https://example.com/`; screenshot shows example.com rendered in child; tab title synced to "Example Domain" |
+| Submit navigation | PASS | Pill click → type → Enter; Back enabled; URL synced to pill |
+| Back | PASS | After Back, Ctrl+L input value = `tessera://newtab` |
+| Reload | PASS | Second `before_browse` with `transition=8` |
+| Forward | NOT PERFORMED | Not driven live (session logic unit-tested) |
+| Tab create/switch/close | PARTIAL | Ctrl+T dispatched live; sidebar tab activation unit-tested; close not driven live |
+| Space switch | PASS (incidental) | Probe `tab=4` shows Research space became active after row click |
+| Resize tracks content area | PASS | Child rect before 881,366-1911,1099 → after resize 881,366-1631,999 (exact −280×−100 delta) |
+| CJK IME in omnibox | NOT PERFORMED | Driver typing bypasses IME composition; no CJK IME automation available on this host |
+| Ctrl+L focuses omnibox | PASS (driver-delivered) | At startup and after submit: text-input focused with synced value. Note: required a root `FocusHandle` focused at startup + refocused after submit — GPUI does not auto-focus |
+| Page-click focus detection | NOT PERFORMED live | Implemented (foreground-window check + GPUI focus state) and unit-tested; driver cannot click the native CEF child |
+| JS/permission/context/protocol prompts | NOT PERFORMED live | Queue + minimal strip UI + `answer_*` wiring implemented and unit-tested; no page dialog driven |
+| Clean shutdown, no orphans | PASS with concern | WM_CLOSE and driver quit both exit; zero tessera processes remain. Concern: with a live browser, engine shutdown used the 5s timeout fallback (`1 CEF browser(s) did not close in time; exiting without CEF shutdown`, exit 0) instead of completing `cef::shutdown()` — same racy path documented for egui |
+
+Engine change beyond the spike crate: `cef.rs` reconcile now also
+records the active pane's bounds into its `SharedState` (previously
+only egui's `paint_active_content` wrote them, from the same map).
+Required for GPUI resize tracking; egui behavior unchanged (identical
+values). The egui suite stays green: 153 passed (151 + 2 new UiWaker
+seam tests); spike: 13 passed.

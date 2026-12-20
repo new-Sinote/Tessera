@@ -8,7 +8,13 @@ publish = false
 
 [dependencies]
 gpui-kit = "1.0.0"
-tessera-browser = { path = "../tessera-browser" }
+# Plain-binary CEF mode (no_sandbox=1): the sandbox bundle needs
+# bootstrap.exe + client DLL exporting RunWinMain, which stays the egui
+# entry; this spike is its own executable. See GPUI_UI_REPLICATION.md.
+tessera-browser = { path = "../tessera-browser", default-features = false }
+raw-window-handle = "0.6"
+async-channel = "2"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 
 # gpui_platform_web (wasm-only, pulled into resolution by gpui-kit's
 # gpui-pre feature) pins unicode-properties =0.1.3, while tessera-browser's

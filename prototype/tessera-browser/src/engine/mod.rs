@@ -100,33 +100,53 @@ fn check_engine_name(value: &str) -> Result<(), String> {
     }
 }
 
+/// Erased event transport behind [`UiWaker`]: delivers one shell user
+/// event to the host event loop and reports whether delivery succeeded
+/// (`false` = loop gone; callers roll back per the method contracts).
+/// The winit constructor wraps `EventLoopProxy::send_event`; the GPUI
+/// spike wraps a channel whose receiver feeds a main-thread listener
+/// task (GPUI's `AsyncApp` is `!Send`/`!Sync`, so it cannot be captured
+/// by a sender called from CEF threads directly).
+pub type WakeSender = Arc<dyn Fn(UserEvent) -> bool + Send + Sync>;
+
 /// Waker and shortcut dispatcher handed to the engine.
 ///
 /// The engine calls these from whatever thread receives its callbacks; the
-/// winit proxy is thread-safe, so shortcut and wake notifications always land
-/// on the winit event loop thread.
+/// transport is `Send + Sync`, so shortcut and wake notifications always
+/// land on the host event loop thread.
 #[derive(Clone)]
 pub struct UiWaker {
-    // `EventLoopProxy` is `Send` but not `Sync`; the mutex allows native
-    // engine callbacks to share one waker across their worker threads.
-    proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
+    sender: WakeSender,
     shutting_down: Arc<AtomicBool>,
 }
 
 impl UiWaker {
     pub fn new(proxy: EventLoopProxy<UserEvent>, shutting_down: Arc<AtomicBool>) -> Self {
+        // `EventLoopProxy` is `Send` but not `Sync`; the mutex allows
+        // native engine callbacks to share one waker across threads.
+        let proxy = Arc::new(Mutex::new(proxy));
+        let sender: WakeSender = Arc::new(move |event| {
+            let result = match proxy.lock() {
+                Ok(proxy) => proxy.send_event(event),
+                Err(poisoned) => poisoned.into_inner().send_event(event),
+            };
+            result.is_ok()
+        });
+        Self::with_sender(sender, shutting_down)
+    }
+
+    /// Build a waker over a custom transport (the GPUI spike's channel
+    /// sender). Delivery and failure semantics match [`UiWaker::new`]:
+    /// `send` logs failures unless `shutting_down` is set.
+    pub fn with_sender(sender: WakeSender, shutting_down: Arc<AtomicBool>) -> Self {
         Self {
-            proxy: Arc::new(Mutex::new(proxy)),
+            sender,
             shutting_down,
         }
     }
 
     fn send(&self, event: UserEvent) -> bool {
-        let result = match self.proxy.lock() {
-            Ok(proxy) => proxy.send_event(event),
-            Err(poisoned) => poisoned.into_inner().send_event(event),
-        };
-        let sent = result.is_ok();
+        let sent = (self.sender)(event);
         if !sent && !self.shutting_down.load(Ordering::Acquire) {
             eprintln!("tessera: failed to wake event loop");
         }
@@ -835,5 +855,49 @@ mod tests {
             ShellShortcut::from_virtual_key(true, false, false, 0xBD),
             Some(ShellShortcut::ZoomOut)
         );
+    }
+
+    fn sample_js_dialog() -> JsDialogEvent {
+        JsDialogEvent {
+            request_id: 7,
+            tab_id: 3,
+            kind: JsDialogKind::Alert,
+            message: "hi".to_owned(),
+            default_text: String::new(),
+            origin: "https://example.com".to_owned(),
+        }
+    }
+
+    #[test]
+    fn ui_waker_with_sender_delivers_events_in_order() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        let sender: WakeSender = Arc::new(move |event| {
+            sink.lock()
+                .expect("test sink lock must not be poisoned")
+                .push(event);
+            true
+        });
+        let waker = UiWaker::with_sender(sender, Arc::new(AtomicBool::new(false)));
+        waker.engine_wake();
+        assert!(waker.js_dialog(sample_js_dialog()), "sender accepted");
+        let received = received
+            .lock()
+            .expect("test sink lock must not be poisoned");
+        assert_eq!(received.len(), 2);
+        assert!(matches!(received[0], UserEvent::EngineWake));
+        assert!(matches!(received[1], UserEvent::JsDialog(_)));
+    }
+
+    #[test]
+    fn ui_waker_with_sender_false_propagates_for_rollback() {
+        let sender: WakeSender = Arc::new(|_event| false);
+        // shutting_down=true suppresses the failure log in send().
+        let waker = UiWaker::with_sender(sender, Arc::new(AtomicBool::new(true)));
+        assert!(
+            !waker.js_dialog(sample_js_dialog()),
+            "a gone event loop must report false so callers roll back"
+        );
+        assert!(!waker.open_popup_tab(1, 2, "https://example.com".to_owned(), true, false));
     }
 }
