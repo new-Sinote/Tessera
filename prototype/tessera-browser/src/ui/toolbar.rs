@@ -1,14 +1,14 @@
 //! Minimal pure-black navigation toolbar.
 //!
-//! Only the sidebar toggle, back / forward / reload and the address/search
-//! field live here. There are no placeholder buttons, status chips or
-//! decorative icons in the toolbar.
+//! Only the sidebar toggle, back / forward / reload, the trust indicator
+//! and the address/search field (with F8 autocomplete) live here. There are
+//! no placeholder buttons, status chips or decorative icons.
 
 use super::widgets::{self, Icon};
 use super::TesseraApp;
 use crate::theme::{self, alpha};
 use egui::{
-    self, Align, CornerRadius, Layout, Pos2, Rect, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    self, Align, Align2, CornerRadius, Layout, Pos2, Rect, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 
 impl TesseraApp {
@@ -60,7 +60,14 @@ impl TesseraApp {
         }
         x += 8.0;
 
-        // Omnibox: one quiet surface, no leading or trailing placeholder icons.
+        // F8 trust indicator: lock (https/internal), globe (http/local),
+        // alert (failed/TLS). Purely derived from the active URL + failure.
+        let trust = self.trust_indicator();
+        let trust_rect = Rect::from_center_size(Pos2::new(x + btn / 2.0, by), Vec2::splat(btn));
+        let _trust_resp = widgets::icon_button(ui, &p, trust_rect, trust.0, trust.2, true, false);
+        x += btn + 4.0;
+
+        // Omnibox: one quiet surface with a leading trust icon slot.
         let field_h = if compact { 30.0 } else { 34.0 };
         let field = Rect::from_min_size(
             Pos2::new(x, by - field_h / 2.0),
@@ -207,5 +214,140 @@ impl TesseraApp {
             let input = self.omnibox.clone();
             self.navigate_input(&ctx, &input);
         }
+
+        // F8: autocomplete dropdown (history + bookmarks) while editing.
+        self.omnibox_dropdown(ui, field);
     }
+
+    /// Trust indicator for the active tab (F8): (icon, tooltip).
+    fn trust_indicator(&self) -> (Icon, &'static str, &'static str) {
+        use crate::engine::cef::LoadFailure;
+        if let Some(failure) = &self.active_failure {
+            return match failure {
+                LoadFailure::Tls { .. } => (
+                    Icon::AlertTriangle,
+                    "Certificate problem",
+                    "Secure connection failed — certificate could not be verified",
+                ),
+                LoadFailure::Crashed { .. } => (
+                    Icon::AlertTriangle,
+                    "Page crashed",
+                    "This page crashed — Retry to reload",
+                ),
+                _ => (
+                    Icon::AlertTriangle,
+                    "Could not load",
+                    "This page could not be loaded",
+                ),
+            };
+        }
+        let url = self.session.active_url();
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("tessera://") || url == "about:blank"
+        {
+            (
+                Icon::Lock,
+                "Secure connection",
+                "Connection is encrypted (HTTPS) or internal",
+            )
+        } else if lower.starts_with("http://") {
+            (Icon::Unlock, "Not secure", "This site does not use HTTPS")
+        } else {
+            (Icon::Globe, "Website", "Web address")
+        }
+    }
+
+    /// F8 autocomplete: dropdown under the field while the user edits.
+    fn omnibox_dropdown(&mut self, ui: &mut Ui, field: Rect) {
+        let p = self.palette.clone();
+        let focused = ui
+            .ctx()
+            .memory(|memory| memory.has_focus(super::omnibox_id()));
+        if !focused {
+            return;
+        }
+        let query = self.omnibox.clone();
+        if query.trim().is_empty() {
+            return;
+        }
+        // Private tabs never surface suggestions (they never wrote any,
+        // but guard anyway so nothing private leaks into the list).
+        if self.session.active_tab().is_some_and(|tab| tab.private) {
+            return;
+        }
+        let (visits, bookmarks) = match &self.profile {
+            Some(store) => (
+                store.recent_visits(50).unwrap_or_default(),
+                store.list_bookmarks().unwrap_or_default(),
+            ),
+            None => return,
+        };
+        let suggestions = crate::core::omnibox_suggestions(&query, &visits, &bookmarks, 6);
+        if suggestions.is_empty() {
+            return;
+        }
+        let row_h = 30.0;
+        let dropdown = Rect::from_min_size(
+            Pos2::new(field.left(), field.bottom() + 4.0),
+            Vec2::new(field.width(), row_h * suggestions.len() as f32 + 8.0),
+        );
+        ui.painter()
+            .rect_filled(dropdown, CornerRadius::same(8), p.surface);
+        let mut picked: Option<String> = None;
+        for (i, suggestion) in suggestions.iter().enumerate() {
+            let row = Rect::from_min_size(
+                Pos2::new(
+                    dropdown.left() + 4.0,
+                    dropdown.top() + 4.0 + i as f32 * row_h,
+                ),
+                Vec2::new(dropdown.width() - 8.0, row_h),
+            );
+            let resp = ui.interact(
+                row,
+                ui.scope_id().with(("omni_sugg", i)),
+                egui::Sense::click(),
+            );
+            let hovered = resp.hovered();
+            if hovered {
+                ui.painter()
+                    .rect_filled(row, CornerRadius::same(6), p.hover);
+            }
+            let kind_label = if suggestion.kind == "bookmark" {
+                "Bookmark"
+            } else {
+                "History"
+            };
+            ui.painter().text(
+                Pos2::new(row.left() + 10.0, row.center().y),
+                emigui_align(),
+                format!("{}  ·  {}", suggestion.title, kind_label),
+                theme::font(12.5),
+                if hovered {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                },
+            );
+            if resp.clicked() {
+                picked = Some(suggestion.insert.clone());
+            }
+        }
+        ui.painter().rect_stroke(
+            dropdown,
+            CornerRadius::same(8),
+            Stroke::new(1.0, p.border),
+            StrokeKind::Inside,
+        );
+        if let Some(insert) = picked {
+            self.omnibox = insert;
+            self.omnibox_select_all = false;
+            let input = self.omnibox.clone();
+            let ctx = ui.ctx().clone();
+            self.navigate_input(&ctx, &input);
+        }
+    }
+}
+
+fn emigui_align() -> Align2 {
+    Align2::LEFT_CENTER
 }

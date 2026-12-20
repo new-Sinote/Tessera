@@ -339,6 +339,61 @@ fn search_target(query: &str, search_template: &str) -> NavigationTarget {
     }
 }
 
+/// One omnibox autocomplete suggestion (F8). `insert` is the text to
+/// put in the field on accept; `title`/`kind` drive the dropdown row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmniboxSuggestion {
+    pub insert: String,
+    pub title: String,
+    pub kind: &'static str, // "history" | "bookmark"
+}
+
+/// Rank history + bookmark candidates for an omnibox prefix (F8).
+/// Pure and deterministic: case-insensitive substring match on URL and
+/// title, bookmarks first, then most-recent visits; capped at `limit`.
+/// Private-tab filtering is the caller's job (never query private data).
+pub fn omnibox_suggestions(
+    prefix: &str,
+    visits: &[storage::Visit],
+    bookmarks: &[storage::Bookmark],
+    limit: usize,
+) -> Vec<OmniboxSuggestion> {
+    let needle = prefix.trim().to_ascii_lowercase();
+    if needle.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let matches = |url: &str, title: &str| {
+        url.to_ascii_lowercase().contains(&needle) || title.to_ascii_lowercase().contains(&needle)
+    };
+    let mut out: Vec<OmniboxSuggestion> = Vec::new();
+    for bookmark in bookmarks {
+        if matches(&bookmark.url, &bookmark.title) {
+            out.push(OmniboxSuggestion {
+                insert: bookmark.url.clone(),
+                title: bookmark.title.clone(),
+                kind: "bookmark",
+            });
+        }
+    }
+    // Visits arrive newest-first from the store; dedupe by URL.
+    let mut seen: std::collections::HashSet<String> =
+        out.iter().map(|s| s.insert.clone()).collect();
+    for visit in visits {
+        if out.len() >= limit {
+            break;
+        }
+        if matches(&visit.url, &visit.title) && seen.insert(visit.url.clone()) {
+            out.push(OmniboxSuggestion {
+                insert: visit.url.clone(),
+                title: visit.title.clone(),
+                kind: "history",
+            });
+        }
+    }
+    out.truncate(limit);
+    out
+}
+
 fn looks_like_host(token: &str) -> bool {
     let host_port = token.split(['/', '?', '#']).next().unwrap_or_default();
     if host_port.is_empty() {
@@ -1950,6 +2005,60 @@ mod tests {
             parse_omnibox("1.5", TEMPLATE),
             Some(NavigationTarget::Search { .. })
         ));
+    }
+
+    #[test]
+    fn search_template_encoding_vectors() {
+        // F8 vectors (Magnetite S4 model): unreserved kept, space as %20
+        // or + per template, reserved chars percent-encoded.
+        let t = "https://duckduckgo.com/?q=%s";
+        assert_eq!(
+            build_search_url(t, "a&b=c#d"),
+            "https://duckduckgo.com/?q=a%26b%3Dc%23d"
+        );
+        assert_eq!(
+            build_search_url(t, "Straße"),
+            "https://duckduckgo.com/?q=Stra%C3%9Fe"
+        );
+        assert_eq!(
+            build_search_url(t, "rust browser"),
+            "https://duckduckgo.com/?q=rust%20browser"
+        );
+        assert_eq!(
+            build_search_url(t, "a/b?c"),
+            "https://duckduckgo.com/?q=a%2Fb%3Fc"
+        );
+        assert_eq!(
+            build_search_url("https://x.test/?q=", "hi"),
+            "https://x.test/?q=hi"
+        );
+    }
+
+    #[test]
+    fn omnibox_suggestions_rank_bookmarks_then_recency() {
+        let visits = vec![
+            storage::Visit {
+                url: "https://example.com/old".into(),
+                title: "Old Example".into(),
+                visited_at_ms: 1,
+            },
+            storage::Visit {
+                url: "https://example.com/new".into(),
+                title: "New Example".into(),
+                visited_at_ms: 2,
+            },
+        ];
+        let bookmarks = vec![storage::Bookmark {
+            url: "https://example.com/old".into(),
+            title: "Bookmarked Example".into(),
+            created_at_ms: 3,
+        }];
+        let out = omnibox_suggestions("example", &visits, &bookmarks, 6);
+        assert_eq!(out.len(), 2, "bookmark dedupes the same URL");
+        assert_eq!(out[0].kind, "bookmark");
+        assert_eq!(out[1].insert, "https://example.com/new");
+        assert!(omnibox_suggestions("  ", &visits, &bookmarks, 6).is_empty());
+        assert!(omnibox_suggestions("zzz", &visits, &bookmarks, 6).is_empty());
     }
 
     #[test]

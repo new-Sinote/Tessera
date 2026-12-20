@@ -34,6 +34,9 @@ pub enum Icon {
     Info,
     ChevronRight,
     Globe,
+    Lock,
+    Unlock,
+    AlertTriangle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +151,9 @@ pub fn lucide(icon: Icon) -> Lucide {
         Icon::Info => Lucide::Info,
         Icon::ChevronRight => Lucide::ChevronRight,
         Icon::Globe => Lucide::Globe,
+        Icon::Lock => Lucide::Lock,
+        Icon::Unlock => Lucide::LockOpen,
+        Icon::AlertTriangle => Lucide::TriangleAlert,
     }
 }
 

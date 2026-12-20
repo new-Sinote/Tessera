@@ -2389,6 +2389,57 @@ fn tab_url_matches(state: &SharedState, url: &str) -> bool {
     })
 }
 
+/// F8: hosts whose certificate we refused in this session. A later
+/// navigation to the same origin is cancelled in `on_before_browse`
+/// before CEF can show its Proceed interstitial — the shell's typed
+/// TLS error page (F7) is the only surface, so nothing auto-continues
+/// and there is no silent downgrade. Session-only by design (a restart
+/// clears it; the user explicitly re-navigating re-asks Chromium).
+static CERT_DENIED_HOSTS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+fn cert_denied_hosts() -> &'static Mutex<std::collections::HashSet<String>> {
+    CERT_DENIED_HOSTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn remember_cert_denied(host: &str) {
+    if host.is_empty() {
+        return;
+    }
+    let mut guard = match cert_denied_hosts().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.insert(host.to_ascii_lowercase());
+}
+
+fn cert_host_denied(host: &str) -> bool {
+    let guard = match cert_denied_hosts().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.contains(&host.to_ascii_lowercase())
+}
+
+/// Lowercase host of a URL (empty when unparseable). Pure; tested (F8).
+fn host_of_url(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(ToOwned::to_owned))
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Set the typed failure (+ text mirror) only when it belongs to this
+/// tab's current navigation and the tab was not closed by the shell.
+fn set_tab_failure(shared: &Arc<Mutex<SharedState>>, url: &str, failure: LoadFailure) {
+    let mut state = lock_state(shared);
+    if !state.closed && tab_url_matches(&state, url) {
+        state.error = Some(failure.detail().to_owned());
+        state.failure = Some(failure);
+        state.error_suspended = true;
+    }
+}
+
 /// Set the tab's shell error only when the failure belongs to this tab's
 /// current navigation and the tab was not closed by the shell.
 fn set_tab_error(shared: &Arc<Mutex<SharedState>>, url: &str, message: String) {
@@ -2453,6 +2504,36 @@ wrap_request_handler! {
                 .unwrap_or_default();
             let scheme = url_scheme(&url);
             let allowed = browse_scheme_allowed(&scheme);
+            // F8: a host whose certificate was refused earlier this
+            // session never reaches Chromium again — cancel here and
+            // show the typed TLS error page. Never silently continued,
+            // never downgraded to http.
+            if allowed
+                && scheme == "https"
+                && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+            {
+                let host = host_of_url(&url);
+                if cert_host_denied(&host) {
+                    let detail = format!(
+                        "Certificate refused earlier in this session: connection blocked for {host}"
+                    );
+                    let mut state = lock_state(&self.shared);
+                    if !state.closed {
+                        state.error = Some(detail.clone());
+                        state.failure = Some(LoadFailure::Tls { url: url.clone(), detail });
+                        state.error_suspended = true;
+                    }
+                    drop(state);
+                    self.waker.engine_wake();
+                    if request_probe_enabled() {
+                        eprintln!(
+                            "REQUEST_PROBE before_browse_cert_denied tab={} host={host}",
+                            self.tab_id
+                        );
+                    }
+                    return 1;
+                }
+            }
             // R6 HTTPS-first: upgrade insecure main-frame navigations
             // by canceling and loading the https URL in this tab.
             // Subresources/redirects are left to page/HSTS handling.
@@ -2581,18 +2662,16 @@ wrap_request_handler! {
             ssl_info: Option<&mut Sslinfo>,
             callback: Option<&mut Callback>,
         ) -> ::std::os::raw::c_int {
-            // Policy: Tessera never continues a bad-cert request — return 1
-            // and execute the callback's cancel() ourselves (cont() would
-            // CONTINUE it; the C callback has separate cont/cancel entry
-            // points). Live-probed limitation (CEF 158.1.1 Alloy): neither
-            // this nor returning 0 removes Chromium's SSL interstitial —
-            // its Advanced → Proceed link still loads the page after an
-            // explicit, warned user click (verified for both paths). So
-            // the interstitial is the decision point, exactly as in
-            // Chrome: nothing auto-continues and Tessera never continues
-            // on its own. A hard block (remember denied hosts and cancel
-            // in on_before_browse) is an M6 option if product wants no
-            // Proceed path at all.
+            // Policy (F8): Tessera never continues a bad-cert request —
+            // return 1 and execute the callback's cancel() ourselves
+            // (cont() would CONTINUE it). The typed TLS failure hides
+            // the CEF child (error_suspended), so Chromium's own SSL
+            // interstitial — and its Proceed link — is never reachable
+            // in the shell; the shell error page (F7) with the accurate
+            // ssl_info details is the only surface. The host is
+            // remembered for the session, so later navigations are
+            // cancelled in on_before_browse before CEF can re-ask.
+            // Nothing is ever auto-continued or downgraded to http.
             let url = request_url.map(CefString::to_string).unwrap_or_default();
             let code = cef::sys::cef_errorcode_t::from(cert_error) as i32;
             let details = cert_details(ssl_info.as_deref());
@@ -2603,10 +2682,14 @@ wrap_request_handler! {
                     details.as_deref().unwrap_or("")
                 );
             }
-            set_tab_error(
+            remember_cert_denied(&host_of_url(&url));
+            set_tab_failure(
                 &self.shared,
                 &url,
-                cert_error_message(code, &url, details.as_deref()),
+                LoadFailure::Tls {
+                    url: url.clone(),
+                    detail: cert_error_message(code, &url, details.as_deref()),
+                },
             );
             if let Some(callback) = callback {
                 callback.cancel();
@@ -5759,10 +5842,10 @@ fn state_bounds_or_default(tab: &CefTab) -> (i32, i32, i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        basetime_ymd, before_browse_probe_line, cert_error_message, classify_load_error,
-        devtools_gate, download_policy, open_urlfrom_tab_action, sanitize_download_name,
-        should_create_browser, should_navigate_to_session, unique_download_path, url_scheme,
-        LoadFailure, OpenUrlAction,
+        basetime_ymd, before_browse_probe_line, cert_error_message, cert_host_denied,
+        classify_load_error, devtools_gate, download_policy, host_of_url, open_urlfrom_tab_action,
+        remember_cert_denied, sanitize_download_name, should_create_browser,
+        should_navigate_to_session, unique_download_path, url_scheme, LoadFailure, OpenUrlAction,
     };
 
     const A: &str = "https://www.youtube.com/";
@@ -5797,6 +5880,21 @@ mod tests {
         assert_eq!(crashed.headline(), "This page crashed");
         assert_eq!(crashed.url(), "");
         assert!(!crashed.explanation().is_empty());
+    }
+
+    #[test]
+    fn cert_denied_host_remembered_case_insensitively() {
+        // F8: host extraction + session memory (clearing is a restart).
+        assert_eq!(host_of_url("https://EXAMPLE.com:443/a?b=1"), "example.com");
+        assert_eq!(host_of_url("not a url"), "");
+        assert_eq!(host_of_url("https://sub.Example.COM/"), "sub.example.com");
+        assert!(!cert_host_denied("f8-denied-test.invalid"));
+        remember_cert_denied("F8-Denied-Test.INVALID");
+        assert!(cert_host_denied("f8-denied-test.invalid"));
+        assert!(cert_host_denied("F8-DENIED-TEST.INVALID"));
+        assert!(!cert_host_denied("other-test.invalid"));
+        remember_cert_denied("");
+        assert!(!cert_host_denied(""));
     }
 
     #[test]
