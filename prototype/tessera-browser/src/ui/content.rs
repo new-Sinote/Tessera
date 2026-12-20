@@ -1341,6 +1341,49 @@ impl TesseraApp {
                     );
                 });
                 ui.add_space(16.0);
+                // S5: complete network-activity inventory. Every row
+                // names its endpoint class; unbuilt classes say so.
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Network activity",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(4.0);
+                    paragraph(
+                        ui,
+                        "Everything Tessera can send, and where it goes. Nothing here is hidden: rows marked “Not wired yet” send nothing today.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(8.0);
+                    for endpoint in crate::core::network::NETWORK_ENDPOINTS {
+                        let state_label = match endpoint.state {
+                            crate::core::network::EndpointState::Live => "Active",
+                            crate::core::network::EndpointState::NotImplemented => "Not wired yet",
+                            crate::core::network::EndpointState::LocalOnly => "Local only",
+                        };
+                        paragraph(
+                            ui,
+                            &format!(
+                                "{} — {} · {} · {} · sends: {}",
+                                endpoint.title,
+                                state_label,
+                                endpoint.target,
+                                endpoint.cadence,
+                                endpoint.payload
+                            ),
+                            theme::font(12.0),
+                            p.text_primary,
+                            ui.available_width(),
+                        );
+                        ui.add_space(2.0);
+                    }
+                });
+                ui.add_space(16.0);
                 group(ui, p, |ui| {
                     paragraph(
                         ui,

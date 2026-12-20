@@ -5,6 +5,7 @@
 //! SQLite profile store, both touched only on the main (UI) thread.
 
 pub mod i18n;
+pub mod network;
 pub mod settings;
 pub mod storage;
 pub mod vault;
