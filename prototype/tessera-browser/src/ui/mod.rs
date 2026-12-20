@@ -778,8 +778,16 @@ impl TesseraApp {
         self.omnibox_synced_url = tab.url.clone();
     }
 
-    /// Applies settings changes to the palette/style and persists them.
-    pub(super) fn settings_changed(&mut self, ctx: &Context) {
+    /// THE settings write path (F3): apply style, persist through the
+    /// store (sealed), and append one change-log entry. Every settings
+    /// mutation in the shell goes through here so no write is silent.
+    /// `summary`/`source` describe the change for the log.
+    pub(super) fn settings_changed_logged(
+        &mut self,
+        ctx: &Context,
+        summary: &str,
+        source: &'static str,
+    ) {
         self.palette = Palette::pure_black();
         self.metrics = Metrics::from_density(self.settings.appearance.density);
         theme::apply_style(ctx, &self.palette, self.settings.appearance.reduce_motion);
@@ -807,13 +815,24 @@ impl TesseraApp {
                         .to_owned();
                 self.save_error = Some(message.clone());
                 self.show_toast(ctx, message, ToastKind::Warning);
+                return;
+            }
+        }
+        // Log the change (F3). Best-effort: a failed log write must
+        // never block or crash the settings save itself.
+        if let Some(store) = &self.store {
+            let path = store.path().to_path_buf();
+            let entry =
+                crate::core::settings::SettingsChange::new(now_ms(), summary.to_owned(), source);
+            if let Err(err) = crate::core::settings::prepend_change(&path, entry) {
+                eprintln!("tessera: settings change log failed: {err}");
             }
         }
     }
 
     pub(super) fn reset_settings(&mut self, ctx: &Context) {
         self.settings = Settings::default();
-        self.settings_changed(ctx);
+        self.settings_changed_logged(ctx, "Reset to defaults", "user");
         self.show_toast(ctx, "Settings restored to defaults", ToastKind::Info);
     }
 

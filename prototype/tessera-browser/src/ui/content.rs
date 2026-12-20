@@ -92,6 +92,97 @@ fn bullet(ui: &mut Ui, p: &Palette, text: &str) {
     ui.add_space(4.0);
 }
 
+/// Human-readable one-line summary of what changed between two settings
+/// snapshots (F3 change log; never includes secrets — settings have none).
+fn summarize_settings_diff(
+    before: &crate::core::settings::Settings,
+    after: &crate::core::settings::Settings,
+) -> String {
+    use crate::core::settings::{Density, MemorySaverMode};
+    let mut parts: Vec<String> = Vec::new();
+    let mut bool_change = |label: &str, old: bool, new: bool| {
+        if old != new {
+            parts.push(format!("{label}: {old} → {new}"));
+        }
+    };
+    bool_change(
+        "privacy.block_ads_trackers",
+        before.privacy.block_ads_trackers,
+        after.privacy.block_ads_trackers,
+    );
+    bool_change(
+        "privacy.block_third_party_cookies",
+        before.privacy.block_third_party_cookies,
+        after.privacy.block_third_party_cookies,
+    );
+    bool_change(
+        "privacy.https_first",
+        before.privacy.https_first,
+        after.privacy.https_first,
+    );
+    bool_change(
+        "privacy.block_fingerprinting",
+        before.privacy.block_fingerprinting,
+        after.privacy.block_fingerprinting,
+    );
+    bool_change(
+        "performance.never_sleep_pinned",
+        before.performance.never_sleep_pinned,
+        after.performance.never_sleep_pinned,
+    );
+    bool_change(
+        "appearance.reduce_motion",
+        before.appearance.reduce_motion,
+        after.appearance.reduce_motion,
+    );
+    if before.performance.memory_saver != after.performance.memory_saver {
+        parts.push(format!(
+            "performance.memory_saver: {:?} → {:?}",
+            before.performance.memory_saver, after.performance.memory_saver
+        ));
+    }
+    if before.appearance.density != after.appearance.density {
+        let name = |d: &Density| match d {
+            Density::Comfortable => "Comfortable",
+            Density::Compact => "Compact",
+        };
+        parts.push(format!(
+            "appearance.density: {} → {}",
+            name(&before.appearance.density),
+            name(&after.appearance.density)
+        ));
+    }
+    let _ = MemorySaverMode::Relaxed; // keep import used in all cfgs
+    if parts.is_empty() {
+        "Settings changed".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// Local date+time for a change-log timestamp (F3 display). Falls back
+/// to the raw epoch-ms when conversion fails.
+fn format_unix_ms(ms: i64) -> String {
+    let seconds = ms.div_euclid(1000);
+    match time::OffsetDateTime::from_unix_timestamp(seconds) {
+        Ok(dt) => {
+            let shifted = match time::UtcOffset::local_offset_at(dt) {
+                Ok(offset) => dt.to_offset(offset),
+                Err(_) => dt,
+            };
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                shifted.year(),
+                u8::from(shifted.month()),
+                shifted.day(),
+                shifted.hour(),
+                shifted.minute()
+            )
+        }
+        Err(_) => ms.to_string(),
+    }
+}
+
 /// A quiet explanatory note: a hairline rule at the left, no icon container.
 fn note(ui: &mut Ui, p: &Palette, text: &str) {
     let width = ui.available_width();
@@ -726,7 +817,8 @@ impl TesseraApp {
         if reset_clicked {
             self.reset_settings(&ctx);
         } else if self.settings != before {
-            self.settings_changed(&ctx);
+            let summary = summarize_settings_diff(&before, &self.settings);
+            self.settings_changed_logged(&ctx, &summary, "user");
         }
     }
 
@@ -1041,6 +1133,68 @@ impl TesseraApp {
                             }
                         }
                     });
+                });
+                ui.add_space(16.0);
+                // F3: settings change log (local-only, clearable) + seal note.
+                group(ui, p, |ui| {
+                    paragraph(
+                        ui,
+                        "Settings change history",
+                        theme::medium(13.0),
+                        p.text_primary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(4.0);
+                    paragraph(
+                        ui,
+                        "Every settings change is recorded here on this device only. The seal stops other users and offline edits to settings.json (a trusted copy is kept); it does not stop malware running as you.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(8.0);
+                    let log_path = self.store.as_ref().map(|store| store.path().to_path_buf());
+                    let entries: Vec<crate::core::settings::SettingsChange> = log_path
+                        .as_deref()
+                        .map(crate::core::settings::load_change_log)
+                        .unwrap_or_default();
+                    if entries.is_empty() {
+                        paragraph(
+                            ui,
+                            "No changes recorded yet.",
+                            theme::font(12.0),
+                            p.text_disabled,
+                            ui.available_width(),
+                        );
+                    } else {
+                        for entry in entries.iter().take(12) {
+                            paragraph(
+                                ui,
+                                &format!(
+                                    "{} · {} · {}",
+                                    format_unix_ms(entry.at_ms),
+                                    entry.source,
+                                    entry.summary
+                                ),
+                                theme::font(11.5),
+                                p.text_secondary,
+                                ui.available_width(),
+                            );
+                            ui.add_space(2.0);
+                        }
+                        if button(ui, p, "Clear change history", None, ButtonKind::Secondary)
+                            .clicked()
+                        {
+                            if let Some(path) = &log_path {
+                                let _ = crate::core::settings::clear_change_log(path);
+                            }
+                            self.show_toast(
+                                ui.ctx(),
+                                "Settings change history cleared",
+                                ToastKind::Info,
+                            );
+                        }
+                    }
                 });
             }
             SettingsSection::Extensions => {

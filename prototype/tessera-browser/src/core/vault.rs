@@ -169,6 +169,22 @@ pub mod platform {
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
+    /// Fill `buf` with OS CSPRNG bytes (F3 seal key). Returns false on
+    /// failure so callers can fall back explicitly.
+    pub fn random_bytes(buf: &mut [u8]) -> bool {
+        // SAFETY: BCryptGenRandom writes buf.len() bytes into buf;
+        // NULL alg selects the system-preferred RNG (documented).
+        let status = unsafe {
+            windows_sys::Win32::Security::Cryptography::BCryptGenRandom(
+                ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                windows_sys::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status == 0
+    }
+
     use super::{SealedSecret, Sealer, VaultError, SEALED_VERSION};
 
     /// DPAPI sealer for the current Windows user profile.
@@ -290,6 +306,19 @@ pub mod platform {
             ),
             Err(_) => false,
         }
+    }
+}
+
+/// Fill `buf` with OS CSPRNG bytes (F3 seal key). False = unavailable.
+pub fn random_bytes(buf: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    {
+        platform::random_bytes(buf)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = buf;
+        false
     }
 }
 

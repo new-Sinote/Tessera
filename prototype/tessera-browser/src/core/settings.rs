@@ -216,7 +216,6 @@ impl SettingsStore {
         Self { path }
     }
 
-    #[cfg(test)]
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -238,6 +237,34 @@ impl SettingsStore {
                     )),
                 };
             }
+        };
+
+        // F3: verify the seal BEFORE trusting the file. A mismatch
+        // means an external edit: keep the trusted copy, note it, and
+        // log it (best-effort; logging must never wedge startup).
+        const SEAL_NOTICE: &str = "Settings file was modified outside Tessera; the last trusted copy was kept instead. Nothing was changed silently — see the change log.";
+        let raw = match self.verify_seal(&raw) {
+            SealVerdict::Tampered { trusted_json } => {
+                let _ = prepend_change(
+                    &self.path,
+                    SettingsChange::new(
+                        now_ms(),
+                        "External settings edit rejected; trusted copy kept".to_owned(),
+                        "system",
+                    ),
+                );
+                match serde_json::from_str::<Settings>(&trusted_json) {
+                    Ok(mut settings) => {
+                        settings.sanitize();
+                        return LoadOutcome {
+                            settings,
+                            notice: Some(SEAL_NOTICE.to_owned()),
+                        };
+                    }
+                    Err(_) => raw,
+                }
+            }
+            _ => raw,
         };
 
         match serde_json::from_str::<Settings>(&raw) {
@@ -265,10 +292,207 @@ impl SettingsStore {
         let json = serde_json::to_string_pretty(settings)
             .map_err(|err| format!("Could not serialize settings: {err}"))?;
         let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|err| format!("Could not write settings: {err}"))?;
+        fs::write(&tmp, &json).map_err(|err| format!("Could not write settings: {err}"))?;
         fs::rename(&tmp, &self.path)
             .map_err(|err| format!("Could not replace settings file: {err}"))?;
+        // F3 seal: keep a trusted copy + HMAC under a DPAPI-sealed key
+        // beside the settings file. Best-effort: seal failures never
+        // block the main save, but they are surfaced in the notice
+        // channel by the caller when load detects a mismatch.
+        if let Err(err) = self.write_seal(&json) {
+            eprintln!("tessera: settings seal failed: {err}");
+        }
         Ok(())
+    }
+
+    /// Sibling paths for the F3 seal trio (`settings.json.trusted`,
+    /// `settings.json.seal`, `settings.sealkey`).
+    fn trusted_path(&self) -> PathBuf {
+        self.path.with_extension("json.trusted")
+    }
+
+    fn seal_path(&self) -> PathBuf {
+        self.path.with_extension("json.seal")
+    }
+
+    fn seal_key_path(&self) -> PathBuf {
+        self.path.with_extension("sealkey")
+    }
+
+    /// Load (or create) the 32-byte seal key, DPAPI-sealed at rest.
+    /// Returns None when sealing is unavailable (non-Windows or DPAPI
+    /// failure) — callers then run unsealed rather than crash.
+    fn seal_key(&self) -> Option<Vec<u8>> {
+        let key_path = self.seal_key_path();
+        if let Ok(blob) = fs::read(&key_path) {
+            if let Ok(sealed) = crate::core::vault::SealedSecret::from_blob(&blob) {
+                if let Ok(key) = crate::core::vault::unseal_secret(&sealed) {
+                    if key.len() == 32 {
+                        return Some(key);
+                    }
+                }
+            }
+            return None; // corrupt/unreadable key: treat as unsealed
+        }
+        // Create: random 32 bytes, sealed immediately.
+        let fresh = random_bytes();
+        let sealed = crate::core::vault::seal_secret(&fresh).ok()?;
+        let blob = sealed.to_blob();
+        if let Some(parent) = key_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&key_path, blob).ok()?;
+        Some(fresh)
+    }
+
+    fn write_seal(&self, json: &str) -> Result<(), String> {
+        let Some(key) = self.seal_key() else {
+            return Err("seal key unavailable".to_owned());
+        };
+        let mac_hex = hmac_sha256_hex(&key, json.as_bytes());
+        let trusted = self.trusted_path();
+        let seal = self.seal_path();
+        fs::write(&trusted, json).map_err(|err| format!("trusted copy: {err}"))?;
+        fs::write(&seal, mac_hex).map_err(|err| format!("seal file: {err}"))?;
+        Ok(())
+    }
+
+    /// Verify the live file against its seal. Returns:
+    /// - `Verified` — seal matches (or no seal exists yet),
+    /// - `Tampered { trusted_json }` — mismatch; caller keeps trusted.
+    pub(crate) fn verify_seal(&self, live_json: &str) -> SealVerdict {
+        let Some(key) = self.seal_key() else {
+            return SealVerdict::Unsealed;
+        };
+        let seal_text = match fs::read_to_string(self.seal_path()) {
+            Ok(text) => text,
+            Err(_) => return SealVerdict::Unsealed,
+        };
+        let expected = hmac_sha256_hex(&key, live_json.as_bytes());
+        if expected == seal_text.trim() {
+            return SealVerdict::Verified;
+        }
+        match fs::read_to_string(self.trusted_path()) {
+            Ok(trusted) => SealVerdict::Tampered {
+                trusted_json: trusted,
+            },
+            Err(_) => SealVerdict::Unsealed,
+        }
+    }
+}
+
+/// Outcome of F3 seal verification at load time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealVerdict {
+    /// Seal present and matches (or unsealed legacy file).
+    Verified,
+    /// No seal/key available: running unsealed (legacy installs).
+    Unsealed,
+    /// Mismatch: the trusted copy must be used instead of the live file.
+    Tampered { trusted_json: String },
+}
+
+/// HMAC-SHA256 hex (F3 settings seal).
+fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    crate::core::vault::to_hex(&mac.finalize().into_bytes())
+}
+
+/// 32 random bytes from the OS CSPRNG (vault::random_bytes, F3 seal
+/// key); falls back to a time/pid-mixed xorshift (dev only —
+/// documented weakness, sealing is best-effort on non-Windows).
+fn random_bytes() -> Vec<u8> {
+    let mut buf = vec![0u8; 32];
+    if crate::core::vault::random_bytes(&mut buf) {
+        return buf;
+    }
+    // Fallback (non-Windows / RNG failure): xorshift seeded from time+pid.
+    // NOTE: not cryptographic; sealing degrades to tamper-evidence only.
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_nanos() as u64) ^ ((std::process::id() as u64) << 32))
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    (0..32)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// One recorded settings change (F3 change log; local-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsChange {
+    pub at_ms: i64,
+    /// What changed, human-readable ("privacy.block_ads_trackers: true → false",
+    /// "reset to defaults", "external edit rejected (trusted copy kept)").
+    pub summary: String,
+    /// "user" | "preset" | "import" | "system".
+    pub source: String,
+}
+
+impl SettingsChange {
+    pub fn new(at_ms: i64, summary: impl Into<String>, source: &'static str) -> Self {
+        Self {
+            at_ms,
+            summary: summary.into(),
+            source: source.to_owned(),
+        }
+    }
+}
+
+/// Bounded local change log beside settings.json (`settings_changes.json`).
+/// Newest first; capped at 200 entries; never uploaded anywhere.
+pub const CHANGE_LOG_LIMIT: usize = 200;
+
+pub fn change_log_path(settings_path: &std::path::Path) -> PathBuf {
+    settings_path.with_extension("changes.json")
+}
+
+pub fn load_change_log(settings_path: &std::path::Path) -> Vec<SettingsChange> {
+    match fs::read_to_string(change_log_path(settings_path)) {
+        Ok(raw) => serde_json::from_str::<Vec<SettingsChange>>(&raw).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn prepend_change(
+    settings_path: &std::path::Path,
+    entry: SettingsChange,
+) -> Result<(), String> {
+    let mut log = load_change_log(settings_path);
+    log.insert(0, entry);
+    log.truncate(CHANGE_LOG_LIMIT);
+    let json =
+        serde_json::to_string_pretty(&log).map_err(|err| format!("serialize change log: {err}"))?;
+    if let Some(parent) = settings_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("create settings folder: {err}"))?;
+    }
+    let tmp = change_log_path(settings_path).with_extension("json.tmp");
+    fs::write(&tmp, &json).map_err(|err| format!("write change log: {err}"))?;
+    fs::rename(&tmp, change_log_path(settings_path))
+        .map_err(|err| format!("replace change log: {err}"))?;
+    Ok(())
+}
+
+pub fn clear_change_log(settings_path: &std::path::Path) -> Result<(), String> {
+    let path = change_log_path(settings_path);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("clear change log: {err}")),
     }
 }
 
@@ -392,6 +616,43 @@ mod tests {
         for (id, _, _) in FEATURES {
             assert!(seen.insert(*id), "duplicate feature id {id}");
         }
+    }
+
+    #[test]
+    fn seal_detects_external_edit_and_keeps_trusted_copy() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // F3: save seals; an external edit to the live file is
+        // detected and the trusted copy wins at load.
+        let store = temp_store("seal")?;
+        let mut settings = Settings::default();
+        settings.privacy.block_ads_trackers = false;
+        store.save(&settings).map_err(std::io::Error::other)?;
+        // Trusted + seal files exist next to the live file.
+        assert!(store.trusted_path().exists());
+        assert!(store.seal_path().exists());
+        // External edit: flip a value directly in the live file.
+        let mut raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(store.path())?)?;
+        raw["privacy"]["block_ads_trackers"] = serde_json::json!(true);
+        fs::write(store.path(), serde_json::to_string_pretty(&raw)?)?;
+        assert!(matches!(
+            store.verify_seal(&fs::read_to_string(store.path())?),
+            SealVerdict::Tampered { .. }
+        ));
+        let outcome = store.load();
+        assert!(
+            !outcome.settings.privacy.block_ads_trackers,
+            "trusted value kept"
+        );
+        assert!(outcome.notice.is_some(), "edit surfaced to the user");
+        // Change log recorded the rejection.
+        let log = load_change_log(store.path());
+        assert!(log
+            .iter()
+            .any(|e| e.summary.contains("External settings edit rejected")));
+        if let Some(parent) = store.path().parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
