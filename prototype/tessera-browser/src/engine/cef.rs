@@ -262,6 +262,77 @@ pub fn classify_load_error(code: i32, url: String, detail: String) -> LoadFailur
     }
 }
 
+/// Which shell modal currently owns a tab's child HWND (F10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalKind {
+    JsDialog,
+    ContextMenu,
+    Permission,
+}
+
+/// Single modal owner for a tab (F10): one counter + kind gating child
+/// visibility and page focus for JS dialogs, context menus and
+/// permission prompts. Replaces the parallel `dialog_suspended` bool
+/// writes. MISTAKES #41 class: while active, the hidden child must
+/// never (re)take OS focus, and releasing one modal must not unsuspend
+/// while another claim is still held (count > 0).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ModalOwner {
+    kind: Option<ModalKind>,
+    count: u32,
+}
+
+impl ModalOwner {
+    /// Claim the slot. Same-kind re-claim increments the counter; a
+    /// different kind while held is refused (returns false, no change).
+    pub fn claim(&mut self, kind: ModalKind) -> bool {
+        match self.kind {
+            None if self.count == 0 => {
+                self.kind = Some(kind);
+                self.count = 1;
+                true
+            }
+            Some(held) if held == kind => {
+                self.count += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Release one claim of `kind`; mismatched/absent releases are no-ops.
+    pub fn release(&mut self, kind: ModalKind) {
+        if self.kind != Some(kind) || self.count == 0 {
+            return;
+        }
+        self.count -= 1;
+        if self.count == 0 {
+            self.kind = None;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = ModalOwner::default();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.count > 0
+    }
+
+    pub fn kind(&self) -> Option<ModalKind> {
+        self.kind
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// MISTAKES #41: page focus eligibility is blocked while modal active.
+    pub fn blocks_page_focus(&self) -> bool {
+        self.is_active()
+    }
+}
+
 struct SharedState {
     expected_url: Option<String>,
     current_url: Option<String>,
@@ -294,12 +365,11 @@ struct SharedState {
     js_eval_results: std::collections::HashMap<u64, String>,
     focus_epoch: u64,
     reset_scroll_on_load: bool,
-    /// A custom JS dialog is open for this tab: the CEF child HWND is
-    /// hidden so the shell's egui dialog (which the native child would
-    /// cover) is visible and interactive.
-    dialog_suspended: bool,
+    /// F10 single modal owner: while active the CEF child HWND is
+    /// hidden (egui dialog/menu/prompt on top) and page focus is blocked.
+    modal: ModalOwner,
     /// F7: typed load failure pending → child hidden so the shell's
-    /// error page is visible (same mechanism as dialog_suspended,
+    /// error page is visible (same mechanism as the modal owner,
     /// set/cleared with `failure`).
     error_suspended: bool,
     /// Session URL seen at the previous reconcile. Lets reconcile tell a
@@ -362,7 +432,7 @@ impl Default for SharedState {
             programmatic_focus: false,
             focus_epoch: 0,
             reset_scroll_on_load: false,
-            dialog_suspended: false,
+            modal: ModalOwner::default(),
             error_suspended: false,
             last_session_url: None,
             find_active_ordinal: 0,
@@ -830,16 +900,15 @@ fn begin_context_menu(
     mut event: super::ContextMenuEvent,
     callback: &RunContextMenuCallback,
 ) -> bool {
-    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire)
-        || js_dialog_pending(tab_id)
-        || permission_pending_for_tab(tab_id)
-        || context_menu_pending(tab_id)
-    {
+    if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) || any_modal_pending(tab_id) {
         return false;
     }
     event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
     lock_context_menu_callbacks().insert(event.request_id, (tab_id, callback.clone()));
-    lock_state(shared).dialog_suspended = true;
+    if !claim_tab_modal(shared, ModalKind::ContextMenu) {
+        lock_context_menu_callbacks().remove(&event.request_id);
+        return false;
+    }
     let request_id = event.request_id;
     if !waker.context_menu(event) {
         lock_context_menu_callbacks().remove(&request_id);
@@ -1980,14 +2049,25 @@ fn js_dialog_pending(tab_id: u64) -> bool {
         .any(|(owner, _)| *owner == tab_id)
 }
 
-/// Clear the child-HWND suspension once neither a JS dialog nor a
-/// permission prompt is pending for the tab.
+/// F10: is any shell modal (JS dialog, context menu, permission
+/// prompt) pending for this tab? The one exclusivity check all three
+/// begin paths share.
+fn any_modal_pending(tab_id: u64) -> bool {
+    js_dialog_pending(tab_id) || permission_pending_for_tab(tab_id) || context_menu_pending(tab_id)
+}
+
+/// Claim the tab's single modal slot (F10). False when a different
+/// modal kind already owns it.
+fn claim_tab_modal(shared: &Arc<Mutex<SharedState>>, kind: ModalKind) -> bool {
+    lock_state(shared).modal.claim(kind)
+}
+
+/// F10 single suspend path: reset the modal owner once no modal
+/// registry holds an entry for the tab. Called by every answer,
+/// dismissal and rollback path after its registry entry is removed.
 fn refresh_tab_suspension(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
-    if !js_dialog_pending(tab_id)
-        && !permission_pending_for_tab(tab_id)
-        && !context_menu_pending(tab_id)
-    {
-        lock_state(shared).dialog_suspended = false;
+    if !any_modal_pending(tab_id) {
+        lock_state(shared).modal.reset();
     }
 }
 
@@ -2018,10 +2098,11 @@ fn begin_permission_prompt(
     if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
         return false;
     }
-    // Cross-registry exclusivity: a JS dialog and a permission prompt for
-    // the same tab must never be pending at once (both suspend the same
-    // child HWND; answering one must not unsuspend the other).
-    if js_dialog_pending(event.tab_id) || context_menu_pending(event.tab_id) {
+    // Cross-registry exclusivity (F10): a JS dialog and a permission
+    // prompt for the same tab must never be pending at once (both
+    // suspend the same child HWND; answering one must not unsuspend
+    // the other).
+    if any_modal_pending(event.tab_id) {
         return false;
     }
     event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
@@ -2040,7 +2121,10 @@ fn begin_permission_prompt(
             },
         );
     }
-    lock_state(shared).dialog_suspended = true;
+    if !claim_tab_modal(shared, ModalKind::Permission) {
+        lock_permission_callbacks().remove(&event.request_id);
+        return false;
+    }
     let request_id = event.request_id;
     let tab_id = event.tab_id;
     if !waker.permission_prompt(event) {
@@ -2876,8 +2960,8 @@ fn begin_js_dialog(
     if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
         return false;
     }
-    // Cross-registry exclusivity (see begin_permission_prompt).
-    if permission_pending_for_tab(tab_id) || context_menu_pending(tab_id) {
+    // Cross-registry exclusivity (F10, see begin_permission_prompt).
+    if any_modal_pending(tab_id) {
         return false;
     }
     event.request_id = NEXT_JS_DIALOG_REQUEST.fetch_add(1, Ordering::Relaxed);
@@ -2891,7 +2975,10 @@ fn begin_js_dialog(
         }
         callbacks.insert(event.request_id, (tab_id, callback.clone()));
     }
-    lock_state(shared).dialog_suspended = true;
+    if !claim_tab_modal(shared, ModalKind::JsDialog) {
+        lock_js_dialog_callbacks().remove(&event.request_id);
+        return false;
+    }
     let request_id = event.request_id;
     if !waker.js_dialog(event) {
         // Event loop already gone: roll back so renderer JS is not left
@@ -3797,7 +3884,7 @@ wrap_life_span_handler! {
                 state.want_focus = false;
                 state.page_focus = false;
                 state.programmatic_focus = false;
-                state.dialog_suspended = false;
+                state.modal.reset();
                 state.applied_zoom_level = None;
                 state.create_error = None;
                 state.dev_tools_open = false;
@@ -5195,7 +5282,7 @@ impl CefEngine {
             let in_panes = panes.iter().any(|(pane_id, _, _)| pane_id == id);
             let desired_visible = is_web
                 && (Some(*id) == active_id || in_panes)
-                && !state.dialog_suspended
+                && !state.modal.is_active()
                 && !state.error_suspended;
             if state.visible != desired_visible {
                 state.visible = desired_visible;
@@ -5791,7 +5878,7 @@ impl CefEngine {
             // shell's dialog (prompt typing, Enter/Esc).
             let desired = Some(*id) == active_id
                 && page_keyboard
-                && !state.dialog_suspended
+                && !state.modal.blocks_page_focus()
                 && !state.error_suspended;
             if state.want_focus != desired {
                 state.want_focus = desired;
@@ -5845,7 +5932,8 @@ mod tests {
         basetime_ymd, before_browse_probe_line, cert_error_message, cert_host_denied,
         classify_load_error, devtools_gate, download_policy, host_of_url, open_urlfrom_tab_action,
         remember_cert_denied, sanitize_download_name, should_create_browser,
-        should_navigate_to_session, unique_download_path, url_scheme, LoadFailure, OpenUrlAction,
+        should_navigate_to_session, unique_download_path, url_scheme, LoadFailure, ModalKind,
+        ModalOwner, OpenUrlAction,
     };
 
     const A: &str = "https://www.youtube.com/";
@@ -5895,6 +5983,43 @@ mod tests {
         assert!(!cert_host_denied("other-test.invalid"));
         remember_cert_denied("");
         assert!(!cert_host_denied(""));
+    }
+
+    #[test]
+    fn modal_owner_single_counter_covers_mistakes_41() {
+        // F10 / MISTAKES #41: while a modal owns the slot the hidden
+        // child must stay unfocused; a second kind can never claim;
+        // releasing one of two same-kind claims keeps suspension;
+        // mismatched release is a no-op; reset frees the slot.
+        let mut owner = ModalOwner::default();
+        assert!(!owner.is_active());
+        assert!(!owner.blocks_page_focus());
+        assert_eq!(owner.kind(), None);
+        owner.release(ModalKind::JsDialog); // no-op on empty
+        assert_eq!(owner.count(), 0);
+
+        assert!(owner.claim(ModalKind::JsDialog));
+        assert!(owner.is_active() && owner.blocks_page_focus());
+        assert_eq!(owner.kind(), Some(ModalKind::JsDialog));
+        assert!(!owner.claim(ModalKind::Permission));
+        assert!(!owner.claim(ModalKind::ContextMenu));
+        assert_eq!(owner.count(), 1);
+
+        assert!(owner.claim(ModalKind::JsDialog));
+        assert_eq!(owner.count(), 2);
+        owner.release(ModalKind::Permission); // mismatched: no-op
+        assert_eq!(owner.count(), 2);
+        owner.release(ModalKind::JsDialog);
+        assert!(owner.is_active(), "still suspended after one release");
+        assert!(owner.blocks_page_focus());
+        owner.release(ModalKind::JsDialog);
+        assert!(!owner.is_active());
+        assert_eq!(owner.kind(), None);
+
+        assert!(owner.claim(ModalKind::Permission));
+        owner.reset();
+        assert!(!owner.is_active() && owner.count() == 0);
+        assert!(owner.claim(ModalKind::ContextMenu));
     }
 
     #[test]
