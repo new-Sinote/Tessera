@@ -407,6 +407,39 @@ pub fn random_bytes(buf: &mut [u8]) -> bool {
     }
 }
 
+/// F9 password alphabet: letters, digits, and common symbols.
+/// No quotes, backslash, comma, or whitespace — generated passwords
+/// survive forms, shells, and CSV without escaping surprises.
+pub const PASSWORD_ALPHABET: &[u8] =
+    b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*()-_=+";
+/// Minimum generated length (shorter requests clamp up).
+pub const PASSWORD_MIN_LEN: usize = 8;
+/// Maximum generated length (longer requests clamp down).
+pub const PASSWORD_MAX_LEN: usize = 64;
+
+/// Generate a password of `length` characters (clamped to
+/// [`PASSWORD_MIN_LEN`]..=[`PASSWORD_MAX_LEN`]) from OS CSPRNG bytes
+/// with rejection sampling (no modulo bias). `None` when the CSPRNG
+/// is unavailable — callers fail closed, never a weaker fallback.
+pub fn generate_password(length: usize) -> Option<SecretBytes> {
+    let length = length.clamp(PASSWORD_MIN_LEN, PASSWORD_MAX_LEN);
+    let alphabet_len = PASSWORD_ALPHABET.len();
+    let limit = 256 - (256 % alphabet_len);
+    let mut out = Vec::with_capacity(length);
+    let mut chunk = [0u8; 64];
+    while out.len() < length {
+        if !random_bytes(&mut chunk) {
+            return None;
+        }
+        for byte in chunk {
+            if usize::from(byte) < limit && out.len() < length {
+                out.push(PASSWORD_ALPHABET[byte as usize % alphabet_len]);
+            }
+        }
+    }
+    Some(SecretBytes::new(out))
+}
+
 /// Seals `plaintext` for the current user profile (Windows: DPAPI;
 /// other platforms fail closed). Callers must not fall back to storing
 /// plaintext when this errors.
@@ -773,6 +806,31 @@ mod tests {
         assert_eq!(
             SealedSecret::from_blob(&future),
             Err(VaultError::UnsupportedVersion(2))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generate_password_length_charset_and_uniqueness() {
+        // F9: CSPRNG generation — clamped length, alphabet-only
+        // characters, and (practically) never a repeat.
+        let a = generate_password(20).expect("csprng available");
+        assert_eq!(a.len(), 20);
+        assert!(
+            a.as_slice()
+                .iter()
+                .all(|byte| PASSWORD_ALPHABET.contains(byte)),
+            "generated password escapes the alphabet"
+        );
+        let b = generate_password(20).expect("csprng available");
+        assert_ne!(a.as_slice(), b.as_slice());
+        assert_eq!(
+            generate_password(4).expect("clamps").len(),
+            PASSWORD_MIN_LEN
+        );
+        assert_eq!(
+            generate_password(4096).expect("clamps").len(),
+            PASSWORD_MAX_LEN
         );
     }
 

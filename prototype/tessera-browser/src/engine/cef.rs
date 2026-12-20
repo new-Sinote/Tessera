@@ -1118,15 +1118,11 @@ fn is_third_party_cookie(first_party_url: &str, cookie_domain: &str) -> bool {
 /// no shell handle crosses threads. Returns (username, password)
 /// only on consent + unseal success; every failure is None (deny).
 fn vault_http_auth(origin_url: &str, host: &str, port: i32) -> Option<(String, String)> {
-    // Exact-origin key: prefer the challenge origin; fall back to
-    // host[:port] reconstruction for origin-less challenges.
-    let origin = crate::core::vault::origin_of(origin_url).unwrap_or_else(|| {
-        if port > 0 && port != 443 && port != 80 {
-            format!("https://{host}:{port}")
-        } else {
-            format!("https://{host}")
-        }
-    });
+    let _ = (host, port);
+    // Exact-origin key only: an origin-less or non-http(s) challenge
+    // is denied rather than guessed (F9 hardening — the old https
+    // fallback could mislabel an http challenge's origin).
+    let origin = crate::core::vault::origin_of(origin_url)?;
     let db_path = crate::platform::profile_db_path().ok()?;
     // F12: read-only — this CEF UI-thread lookup must never write,
     // migrate, or checkpoint the profile database.
@@ -1141,7 +1137,9 @@ fn vault_http_auth(origin_url: &str, host: &str, port: i32) -> Option<(String, S
     let blob = store.load_credential(saved_origin, username).ok()??;
     let sealed = crate::core::vault::SealedSecret::from_blob(&blob).ok()?;
     let plaintext = crate::core::vault::unseal_secret(&sealed).ok()?;
-    let text = String::from_utf8_lossy(&plaintext);
+    // Strict UTF-8 (lossy decoding could silently corrupt a stored
+    // password and supply wrong credentials).
+    let text = String::from_utf8(plaintext).ok()?;
     let (user, pass) = text.split_once('\n')?;
     Some((user.to_owned(), pass.to_owned()))
 }
@@ -2626,7 +2624,9 @@ wrap_request_handler! {
             // unsealed here (contains "username\npassword"). Any
             // failure falls through to the deny path below; nothing is
             // ever supplied without consent + exact-origin match.
-            if is_proxy == 0 {
+            // F9/F21: private tabs never read the vault (no Hello
+            // prompt, no credential supply) — deny falls through.
+            if is_proxy == 0 && !lock_state(&self.shared).private {
                 if let Some(callback) = callback {
                     if let Some((username, password)) =
                         vault_http_auth(&origin_text, &host_text, port)

@@ -1592,6 +1592,165 @@ impl TesseraApp {
                             }
                         }
                     });
+                    // F9 CSV export/import: export needs Hello consent
+                    // (plaintext clipboard — warned); import seals
+                    // each row for its exact origin, skipping bad rows.
+                    ui.add_space(8.0);
+                    paragraph(
+                        ui,
+                        "CSV import/export uses columns name,origin,username,password. Export decrypts to your clipboard — anyone with clipboard access can read it; import re-seals every row.",
+                        theme::font(12.0),
+                        p.text_secondary,
+                        ui.available_width(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, p, "Export sign-ins (CSV)", None, ButtonKind::Secondary)
+                            .clicked()
+                            && !saved.is_empty()
+                        {
+                                if !crate::core::vault::platform::hello_consent() {
+                                    self.show_toast(
+                                        ui.ctx(),
+                                        "Export denied (verification failed).",
+                                        ToastKind::Warning,
+                                    );
+                                } else if let Some(store) = &self.profile {
+                                    let mut records = Vec::new();
+                                    for (origin, username) in &saved {
+                                        let blob = store
+                                            .load_credential(origin, username)
+                                            .ok()
+                                            .flatten();
+                                        let Some(blob) = blob else { continue };
+                                        let Ok(sealed) =
+                                            crate::core::vault::SealedSecret::from_blob(&blob)
+                                        else {
+                                            continue;
+                                        };
+                                        let Ok(plaintext) =
+                                            crate::core::vault::unseal_secret(&sealed)
+                                        else {
+                                            continue;
+                                        };
+                                        let Ok(text) = String::from_utf8(plaintext) else {
+                                            continue;
+                                        };
+                                        let Some((user, pass)) = text.split_once('\n') else {
+                                            continue;
+                                        };
+                                        let _ = user;
+                                        records.push(crate::core::csv::CredentialRecord {
+                                            origin: origin.clone(),
+                                            username: username.clone(),
+                                            password: pass.to_owned(),
+                                        });
+                                    }
+                                    let csv_text =
+                                        crate::core::csv::render_records(&records);
+                                    ui.ctx().copy_text(csv_text);
+                                    self.show_toast(
+                                        ui.ctx(),
+                                        format!(
+                                            "Exported {} sign-in(s) to clipboard as plaintext CSV — clear your clipboard when done.",
+                                            records.len()
+                                        ),
+                                        ToastKind::Warning,
+                                    );
+                                }
+                        }
+                        ui.add_space(12.0);
+                        if button(ui, p, "Import sign-ins (CSV)", None, ButtonKind::Secondary)
+                            .clicked()
+                        {
+                            self.credential_import_pending = true;
+                        }
+                    });
+                    if self.credential_import_pending {
+                        ui.add_space(6.0);
+                        paragraph(
+                            ui,
+                            "Paste CSV here (a header row is accepted and skipped):",
+                            theme::font(12.0),
+                            p.text_secondary,
+                            ui.available_width(),
+                        );
+                        let mut draft = self.credential_import_draft.clone();
+                        if ui
+                            .add(egui::TextEdit::multiline(&mut draft).desired_rows(4))
+                            .changed()
+                        {
+                            self.credential_import_draft = draft.clone();
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if button(ui, p, "Seal & save rows", None, ButtonKind::Primary)
+                                .clicked()
+                            {
+                                match crate::core::csv::parse_records(
+                                    &self.credential_import_draft,
+                                ) {
+                                    Ok(records) => {
+                                        let mut saved_count = 0_usize;
+                                        let mut skipped = 0_usize;
+                                        if let Some(store) = &mut self.profile {
+                                            for record in &records {
+                                                let Some(origin) =
+                                                    crate::core::vault::origin_of(
+                                                        &record.origin,
+                                                    )
+                                                else {
+                                                    skipped += 1;
+                                                    continue;
+                                                };
+                                                let plaintext = format!(
+                                                    "{}\n{}",
+                                                    record.username, record.password
+                                                );
+                                                let Ok(sealed) =
+                                                    crate::core::vault::seal_secret(
+                                                        plaintext.as_bytes(),
+                                                    )
+                                                else {
+                                                    skipped += 1;
+                                                    continue;
+                                                };
+                                                if store
+                                                    .save_credential(
+                                                        &origin,
+                                                        &record.username,
+                                                        &sealed.to_blob(),
+                                                        super::now_ms(),
+                                                    )
+                                                    .is_ok()
+                                                {
+                                                    saved_count += 1;
+                                                } else {
+                                                    skipped += 1;
+                                                }
+                                            }
+                                        }
+                                        self.credential_import_pending = false;
+                                        self.show_toast(
+                                            ui.ctx(),
+                                            format!(
+                                                "Imported {saved_count} sign-in(s); skipped {skipped} row(s)."
+                                            ),
+                                            ToastKind::Info,
+                                        );
+                                    }
+                                    Err(err) => self.show_toast(
+                                        ui.ctx(),
+                                        format!("CSV import failed: {err}"),
+                                        ToastKind::Error,
+                                    ),
+                                }
+                            }
+                            if button(ui, p, "Cancel", None, ButtonKind::Secondary).clicked() {
+                                self.credential_import_pending = false;
+                            }
+                        });
+                    }
                 });
                 ui.add_space(16.0);
                 // F15: permissions source of truth — SQLite is

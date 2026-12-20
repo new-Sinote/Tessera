@@ -89,6 +89,36 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// F9 fill script: set the password field (and username when given)
+/// via the native value setter so framework bindings observe input/
+/// change events. Values are JSON-escaped — never interpolated raw.
+fn fill_script(username: Option<&str>, password: &str) -> String {
+    let user_js = username.map_or_else(
+        || "null".to_owned(),
+        |u| serde_json::to_string(u).unwrap_or_else(|_| "\"\"".to_owned()),
+    );
+    let pass_js = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        "(()=>{{const U={user_js},P={pass_js};\
+        const set=(el,v)=>{{if(!el)return false;\
+        const s=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;\
+        if(s){{s.call(el,v);}}else{{el.value=v;}}\
+        el.dispatchEvent(new Event('input',{{bubbles:true}}));\
+        el.dispatchEvent(new Event('change',{{bubbles:true}}));return true;}};\
+        const pw=document.querySelector('input[type=password],input[autocomplete=current-password],input[autocomplete=new-password]')\
+        ||document.activeElement;\
+        let ok=false;\
+        if(pw&&pw.tagName==='INPUT'){{\
+        if(U!==null){{const form=pw.form||document;\
+        let un=form.querySelector('input[autocomplete=username]');\
+        if(!un){{const inputs=[...form.querySelectorAll('input')];const i=inputs.indexOf(pw);\
+        un=inputs.slice(0,i).reverse().find(el=>['text','email','tel',''].includes(el.type));}}\
+        if(un)ok=set(un,U)||ok;}}\
+        ok=set(pw,P)||ok;}}\
+        return ok;}})()"
+    )
+}
+
 /// One row of the shell context menu. Returns true when clicked.
 fn context_menu_row(ui: &mut Ui, palette: &Palette, label: &str, enabled: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(224.0, 28.0), Sense::click());
@@ -299,6 +329,13 @@ pub struct TesseraApp {
     #[allow(dead_code)]
     pub(super) session_watcher: Option<crate::platform::session_watch::SessionWatcher>,
     pub(super) toast: Option<Toast>,
+    /// F9: in-flight "save sign-in" harvest — (JS request id, exact
+    /// origin, polls). Polled from `ui()`; capped so a page whose
+    /// eval channel never answers cannot wedge the shell.
+    pub(super) pending_credential_harvest: Option<(u64, String, u32)>,
+    /// F9: CSV import draft (paste target in Privacy settings).
+    pub(super) credential_import_pending: bool,
+    pub(super) credential_import_draft: String,
     /// F1 inline Space rename: (space index, draft text) while editing.
     pub(super) renaming_space: Option<(usize, String)>,
     /// F4 settings search query + import draft state.
@@ -555,6 +592,9 @@ impl TesseraApp {
             )),
             session_watcher: None,
             toast: None,
+            pending_credential_harvest: None,
+            credential_import_pending: false,
+            credential_import_draft: String::new(),
             renaming_space: None,
             settings_search: String::new(),
             import_clipboard_pending: false,
@@ -853,7 +893,7 @@ impl TesseraApp {
     ///   record_permission — answer_permission_by_id + handle_permission_prompt: `!req.private` / `!private` gates
     ///   archive_tab       — archive_closing_tab: `tab.private` early-return
     ///   record_download   — engine-side private check in on_download_updated (discarded, never queued)
-    ///   save_credential    — no production caller yet (vault plumbing only); must inherit the engine private-context check when wired
+    ///   save_credential    — F9 context-menu save only: private-tab guard + exact-origin check before sealing (ui/mod.rs `save_harvested_credential`)
     ///   set_meta          — shell lifecycle keys only (clean_exit, space migration), never per-tab data
     /// Cross-checked by `core::storage::tests::private_writers_cross_check_tables`.
     /// Record the active tab's committed URL in history once per URL
@@ -1938,6 +1978,209 @@ impl TesseraApp {
         }
     }
 
+    /// F9: fill the active form from the vault. Hello consent per
+    /// operation; exact-origin match only (`autofill_allowed`);
+    /// private tabs never touch the vault. Fire-and-forget JS fill
+    /// through the existing eval channel (no renderer IPC needed).
+    fn fill_saved_credential(&mut self, ctx: &Context, page_url: &str) {
+        if self.session.active_tab().is_some_and(|tab| tab.private) {
+            self.show_toast(
+                ctx,
+                "Sign-ins are not used in private tabs.",
+                ToastKind::Warning,
+            );
+            return;
+        }
+        if crate::core::vault::origin_of(page_url).is_none() {
+            self.show_toast(
+                ctx,
+                "Saved sign-ins only fill on web pages.",
+                ToastKind::Warning,
+            );
+            return;
+        }
+        let Some(store) = &self.profile else {
+            self.show_toast(ctx, "Profile store unavailable.", ToastKind::Warning);
+            return;
+        };
+        let saved = store
+            .list_credentials()
+            .ok()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(saved_origin, _)| crate::core::vault::autofill_allowed(saved_origin, page_url));
+        let Some((saved_origin, username)) = saved else {
+            self.show_toast(ctx, "No saved sign-in for this site.", ToastKind::Warning);
+            return;
+        };
+        if !crate::core::vault::platform::hello_consent() {
+            self.show_toast(
+                ctx,
+                "Sign-in denied (verification failed).",
+                ToastKind::Warning,
+            );
+            return;
+        }
+        let Some(store) = &self.profile else { return };
+        let Some(blob) = store
+            .load_credential(&saved_origin, &username)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let Ok(sealed) = crate::core::vault::SealedSecret::from_blob(&blob) else {
+            return;
+        };
+        let Ok(plaintext) = crate::core::vault::unseal_secret(&sealed) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(plaintext) else {
+            return;
+        };
+        let Some((user, pass)) = text.split_once('\n') else {
+            return;
+        };
+        let script = fill_script(Some(user), pass);
+        if self.engine.eval_active_js(script).is_some() {
+            self.show_toast(ctx, "Sign-in filled.", ToastKind::Info);
+        }
+    }
+
+    /// F9: generate a fresh password and fill it (no save — pair
+    /// with "Save sign-in" to store it, or copy it from the field).
+    fn generate_and_fill_password(&mut self, ctx: &Context, page_url: &str) {
+        let _ = page_url;
+        if self.session.active_tab().is_some_and(|tab| tab.private) {
+            self.show_toast(
+                ctx,
+                "Sign-ins are not used in private tabs.",
+                ToastKind::Warning,
+            );
+            return;
+        }
+        let Some(generated) = crate::core::vault::generate_password(20) else {
+            self.show_toast(
+                ctx,
+                "Secure random generator unavailable.",
+                ToastKind::Error,
+            );
+            return;
+        };
+        let Ok(password) = std::str::from_utf8(generated.as_slice()).map(str::to_owned) else {
+            return;
+        };
+        let script = fill_script(None, &password);
+        if self.engine.eval_active_js(script).is_some() {
+            self.show_toast(
+                ctx,
+                "Generated password filled — use Save sign-in to store it.",
+                ToastKind::Info,
+            );
+        }
+    }
+
+    /// F9: harvest the active form's username/password via eval and
+    /// seal it for the exact page origin (polled in `ui()`).
+    fn harvest_sign_in_for_save(&mut self, ctx: &Context, page_url: &str) {
+        if self.session.active_tab().is_some_and(|tab| tab.private) {
+            self.show_toast(
+                ctx,
+                "Sign-ins are not saved from private tabs.",
+                ToastKind::Warning,
+            );
+            return;
+        }
+        let Some(origin) = crate::core::vault::origin_of(page_url) else {
+            self.show_toast(ctx, "Sign-ins save only on web pages.", ToastKind::Warning);
+            return;
+        };
+        const HARVEST: &str = "(()=>{const pw=document.querySelector('input[type=password]')||document.activeElement;\
+            if(!pw||!pw.value||pw.tagName!=='INPUT')return '';const form=pw.form||document;\
+            let un=form.querySelector('input[autocomplete=username]');\
+            if(!un){const inputs=[...form.querySelectorAll('input')];const i=inputs.indexOf(pw);\
+            un=inputs.slice(0,i).reverse().find(el=>['text','email','tel',''].includes(el.type));}\
+            return JSON.stringify({u:un?un.value:'',p:pw.value});})()";
+        match self.engine.eval_active_js(HARVEST.to_owned()) {
+            Some(id) => {
+                self.pending_credential_harvest = Some((id, origin, 0));
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+            None => self.show_toast(
+                ctx,
+                "Could not read this form for saving.",
+                ToastKind::Warning,
+            ),
+        }
+    }
+
+    /// Poll the F9 harvest eval; seal + store on answer. Capped at
+    /// 50 polls (~7.5 s) because the eval channel is best-effort.
+    fn poll_credential_harvest(&mut self, ctx: &Context) {
+        let Some((id, origin, polls)) = self.pending_credential_harvest.take() else {
+            return;
+        };
+        match self.engine.take_js_eval_result(id) {
+            Some(text) => {
+                self.save_harvested_credential(ctx, &origin, &text);
+            }
+            None if polls >= 50 => {
+                self.show_toast(
+                    ctx,
+                    "Could not read this form for saving (no answer from the page).",
+                    ToastKind::Warning,
+                );
+            }
+            None => {
+                self.pending_credential_harvest = Some((id, origin, polls + 1));
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+        }
+    }
+
+    fn save_harvested_credential(&mut self, ctx: &Context, origin: &str, text: &str) {
+        let parsed: Option<(String, String)> = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| {
+                let user = value.get("u")?.as_str()?.to_owned();
+                let pass = value.get("p")?.as_str()?.to_owned();
+                if pass.is_empty() {
+                    None
+                } else {
+                    Some((user, pass))
+                }
+            });
+        let Some((user, pass)) = parsed else {
+            self.show_toast(
+                ctx,
+                "No completed sign-in found in this form.",
+                ToastKind::Warning,
+            );
+            return;
+        };
+        let plaintext = format!("{user}\n{pass}");
+        let sealed = match crate::core::vault::seal_secret(plaintext.as_bytes()) {
+            Ok(sealed) => sealed,
+            Err(_) => {
+                self.show_toast(
+                    ctx,
+                    "Could not seal this sign-in for storage.",
+                    ToastKind::Error,
+                );
+                return;
+            }
+        };
+        let blob = sealed.to_blob();
+        if let Some(store) = &mut self.profile {
+            match store.save_credential(origin, &user, &blob, now_ms()) {
+                Ok(()) => {
+                    self.show_toast(ctx, format!("Sign-in saved for {origin}."), ToastKind::Info)
+                }
+                Err(_) => self.show_toast(ctx, "Could not save this sign-in.", ToastKind::Error),
+            }
+        }
+    }
+
     fn paint_context_menu(&mut self, ctx: &Context, content_rect: egui::Rect) {
         let valid_tabs: Vec<u64> = self
             .session
@@ -1974,6 +2217,9 @@ impl TesseraApp {
             ViewSource,
             TogglePin,
             ToggleSplit,
+            FillSaved,
+            GenerateFill,
+            SaveSignIn,
             Command(i32),
         }
         let mut action = MenuAction::None;
@@ -1996,8 +2242,8 @@ impl TesseraApp {
             sep_count += 1;
         }
         if req.is_editable {
-            row_count += 7;
-            sep_count += 1;
+            row_count += 10; // 7 edit commands + 3 F9 sign-in rows
+            sep_count += 2;
         } else if has_selection {
             row_count += 1;
             sep_count += 1;
@@ -2126,6 +2372,22 @@ impl TesseraApp {
                                 action = MenuAction::Command(id);
                             }
                         }
+                        context_menu_separator(ui, &palette);
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "Fill saved sign-in", true)
+                        {
+                            action = MenuAction::FillSaved;
+                        }
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "Generate password & fill", true)
+                        {
+                            action = MenuAction::GenerateFill;
+                        }
+                        if action == MenuAction::None
+                            && context_menu_row(ui, &palette, "Save sign-in", true)
+                        {
+                            action = MenuAction::SaveSignIn;
+                        }
                     } else if has_selection {
                         context_menu_separator(ui, &palette);
                         if action == MenuAction::None
@@ -2229,6 +2491,18 @@ impl TesseraApp {
                     self.save_profile_session();
                 }
                 self.answer_context_menu_by_id(req.request_id, Some(0));
+            }
+            MenuAction::FillSaved => {
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+                self.fill_saved_credential(ctx, &req.page_url);
+            }
+            MenuAction::GenerateFill => {
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+                self.generate_and_fill_password(ctx, &req.page_url);
+            }
+            MenuAction::SaveSignIn => {
+                self.answer_context_menu_by_id(req.request_id, Some(0));
+                self.harvest_sign_in_for_save(ctx, &req.page_url);
             }
             MenuAction::Command(id) => {
                 self.answer_context_menu_by_id(req.request_id, Some(id));
@@ -2697,6 +2971,8 @@ impl TesseraApp {
             ctx.request_repaint_after(Duration::from_millis(550));
         }
         self.run_lifecycle_policy();
+        // F9: collect a pending sign-in harvest answer, if any.
+        self.poll_credential_harvest(&ctx);
         // Idle windows produce no frames (ControlFlow::Wait), so the
         // lifecycle pass would never see thresholds expire. With more
         // than one tab, poll at 1 Hz so discard/auto-archive fire.
