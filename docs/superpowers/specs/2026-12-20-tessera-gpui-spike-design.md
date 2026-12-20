@@ -28,7 +28,8 @@ Test whether Tessera can move from its egui shell to a GPUI Kit shell without lo
 
 - Tessera remains CEF-only; WebView2 is not an acceptable substitute.
 - The existing CEF engine uses a windowed ALLOY child HWND. GPUI windows are native top-level windows, so the spike must prove that the child can be parented, positioned, shown/hidden, focused, and destroyed safely.
-- Tessera's Pure Black neutral palette, Geist fonts, Lucide-style icons, honest copy, density, UI zoom, and high-contrast behavior remain product constraints.
+- The spike follows Orbit's glass visual language (translucent surfaces, light/dark system appearance, Space-tinted backdrop). Tessera's Pure Black palette is not carried into the GPUI spike; the final cutover may revisit palette policy separately.
+- Honest copy, density, UI zoom, and high-contrast behavior remain product constraints.
 - Orbit is GPL-3.0-only in the supplied snapshot. Do not copy Orbit code or assets. Reimplement the observed layout pattern independently using GPUI Kit components and Tessera code.
 - Dependencies must be checked with Cargo before adding. The intended GPUI stack is `gpui-kit = 1.0.0` with its default component/assets features unless the build proves a narrower feature set is required.
 

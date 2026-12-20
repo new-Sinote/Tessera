@@ -16,7 +16,7 @@
 - Do not copy Orbit source code or assets; reimplement only the observed layout/interaction pattern.
 - Keep the current egui shell buildable and unchanged until the spike exit criteria pass.
 - Use semantic GPUI Kit theme tokens; raw colors only in the Tessera theme definition.
-- Preserve Pure Black identity: no accent hues, gradients, glows, or decorative motion.
+- Visual identity for the spike follows Orbit's glass language (translucent surfaces, system light/dark, Space-tinted backdrop). Do not carry Tessera's Pure Black palette into the GPUI spike.
 - Preserve CEF invariants: API pin before CEF calls, helper preflight before window/event-loop creation, UI-thread task posting, one child HWND per visible pane, physical-pixel bounds, and the existing shutdown sequence.
 - Use stable domain IDs for repeated GPUI elements; never use list indexes as identity.
 
@@ -87,9 +87,9 @@ Expected: `gpui-kit 1.0.0` and GPUI `0.3.0` are available; record the exact vers
 
 Create the crate with `gpui-kit` default component/assets features. `main.rs` must call Tessera's existing helper preflight before creating any GPUI window, then call `gpui_kit::init(cx)` before opening the window. Register Geist font bytes from the existing Tessera assets if GPUI exposes a font-registration API in the pinned version; otherwise record the fallback in code comments and continue with the default font for the spike.
 
-- [ ] **Step 3: Define the Pure Black GPUI theme**
+- [ ] **Step 3: Define the Orbit-style glass GPUI theme**
 
-Map the ten existing Tessera tokens from `theme.rs` into the GPUI Kit theme: background `#000000`, surface `#090909`, elevated `#101010`, hover `#171717`, border `#1C1C1C`, border_strong `#2E2E2E`, foreground `#EEEEEE`, muted foreground `#858585`, disabled `#484848`, selection `#2A2A2A`. Keep raw values only in `theme.rs`.
+Define light and dark GPUI Kit themes from the observed Orbit palette roles (translucent glass surfaces, near-opaque menu ground, hairline stroke, top-edge highlight, restrained shadow, dim/faint text tiers, neutral selection wash, Space-tinted backdrop where cheap to wire). Keep raw color values only in `theme.rs`. Do not port Tessera's Pure Black token ramp.
 
 - [ ] **Step 4: Verify the empty shell builds**
 
