@@ -51,11 +51,12 @@ use super::cef_state::ModalOwner;
 use super::focus::FocusState;
 use super::geometry::ViewportGeometry;
 use super::ActiveViewState;
-use super::{same_url, JsDialogEvent, JsDialogKind, ProtocolConsentEvent, ShellShortcut, UiWaker};
+use super::{same_url, ProtocolConsentEvent, ShellShortcut, UiWaker};
 
 mod context_menu;
 mod dialogs;
 mod downloads;
+mod handlers;
 mod network;
 mod permission;
 mod popup;
@@ -78,9 +79,7 @@ use self::context_menu::{
     take_context_menus_for_tab,
 };
 pub(super) use self::dialogs::NEXT_JS_DIALOG_REQUEST;
-use self::dialogs::{
-    begin_js_dialog, dialog_probe_enabled, lock_js_dialog_callbacks, take_js_dialogs_for_tab,
-};
+use self::dialogs::{lock_js_dialog_callbacks, take_js_dialogs_for_tab, CefJsDialogHandler};
 pub use self::downloads::{
     active_downloads, download_action, take_download_records, ActiveDownload, DownloadAction,
 };
@@ -93,6 +92,7 @@ use self::downloads::{
     lock_download_active, lock_download_finals, remove_zero_byte_reserved,
     take_download_reserved_for_tab, CefDownloadHandler,
 };
+use self::handlers::{CefAudioHandler, CefDialogHandler, CefFindHandler, CefPrintHandler};
 use self::permission::{
     lock_permission_callbacks, refresh_tab_suspension, take_permissions_for_tab,
     CefPermissionHandler, PermissionCallback,
@@ -1028,269 +1028,6 @@ wrap_resource_request_handler! {
                 return ReturnValue::CANCEL;
             }
             ReturnValue::CONTINUE
-        }
-    }
-}
-
-wrap_jsdialog_handler! {
-    struct CefJsDialogHandler {
-        tab_id: u64,
-        shared: Arc<Mutex<SharedState>>,
-        waker: UiWaker,
-    }
-
-    impl JsdialogHandler {
-        fn on_jsdialog(
-            &self,
-            _browser: Option<&mut Browser>,
-            origin_url: Option<&CefString>,
-            dialog_type: JsdialogType,
-            message_text: Option<&CefString>,
-            default_prompt_text: Option<&CefString>,
-            callback: Option<&mut JsdialogCallback>,
-            suppress_message: Option<&mut ::std::os::raw::c_int>,
-        ) -> ::std::os::raw::c_int {
-            let message = message_text.map(CefString::to_string).unwrap_or_default();
-            let default_text = default_prompt_text
-                .map(CefString::to_string)
-                .unwrap_or_default();
-            let origin = origin_url.map(CefString::to_string).unwrap_or_default();
-            if dialog_probe_enabled() {
-                eprintln!(
-                    "DIALOG_PROBE jsdialog tab={} origin={} type={:?} message={} default={}",
-                    self.tab_id, origin, dialog_type, message, default_text,
-                );
-            }
-            // Custom dialog: register the callback and hand the request to
-            // the shell (return 1); the shell answers later and the CEF
-            // continuation runs from a posted UI-thread task — this handler
-            // never blocks waiting for the user. A second dialog for the
-            // same tab while one is pending is suppressed (the documented
-            // anti-spam path) instead of executed immediately.
-            let kind = match dialog_type.get_raw() {
-                1 => JsDialogKind::Confirm,
-                2 => JsDialogKind::Prompt,
-                _ => JsDialogKind::Alert,
-            };
-            if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire)
-                || !begin_js_dialog(
-                    self.tab_id,
-                    &self.shared,
-                    &self.waker,
-                    JsDialogEvent {
-                        request_id: 0,
-                        tab_id: self.tab_id,
-                        kind,
-                        message,
-                        default_text,
-                        origin,
-                    },
-                    callback,
-                )
-            {
-                if let Some(slot) = suppress_message {
-                    *slot = 1;
-                }
-                return 0;
-            }
-            1
-        }
-
-        fn on_before_unload_dialog(
-            &self,
-            _browser: Option<&mut Browser>,
-            message_text: Option<&CefString>,
-            is_reload: ::std::os::raw::c_int,
-            callback: Option<&mut JsdialogCallback>,
-        ) -> ::std::os::raw::c_int {
-            let message = message_text.map(CefString::to_string).unwrap_or_default();
-            if dialog_probe_enabled() {
-                eprintln!(
-                    "DIALOG_PROBE before_unload tab={} is_reload={is_reload} message={}",
-                    self.tab_id, message,
-                );
-            }
-            if ENGINE_SHUTTING_DOWN.load(Ordering::Acquire) {
-                // Stay, via our own continuation — never the native
-                // default window (it can stall shutdown teardown).
-                if let Some(callback) = callback {
-                    callback.cont(0, None);
-                }
-                return 1;
-            }
-            let kind = JsDialogKind::BeforeUnload {
-                is_reload: is_reload != 0,
-            };
-            // Clone for the fallback cont below; begin_js_dialog consumes
-            // the borrow. Cloning only bumps the CEF refcount.
-            let fallback = callback.as_deref().cloned();
-            if begin_js_dialog(
-                self.tab_id,
-                &self.shared,
-                &self.waker,
-                JsDialogEvent {
-                    request_id: 0,
-                    tab_id: self.tab_id,
-                    kind,
-                    message,
-                    default_text: String::new(),
-                    origin: String::new(),
-                },
-                callback,
-            ) {
-                1
-            } else {
-                // Never leak to CEF's native "Leave site?" default window:
-                // stay deliberately and controllably instead.
-                if let Some(callback) = fallback {
-                    callback.cont(0, None);
-                }
-                1
-            }
-        }
-
-        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
-            if dialog_probe_enabled() {
-                eprintln!("DIALOG_PROBE reset_dialog_state tab={}", self.tab_id);
-            }
-            // CEF cancels pending dialogs here (e.g. on navigation). The
-            // bindings do not say whether a stored custom callback must be
-            // executed; completing it with success=0 is the safe choice —
-            // the page JS unblocks as if the user cancelled (alert returns,
-            // confirm=false, prompt=null, unload stayed) instead of hanging
-            // the renderer on a callback nobody will ever answer.
-            let pending = take_js_dialogs_for_tab(self.tab_id);
-            refresh_tab_suspension(self.tab_id, &self.shared);
-            for (request_id, callback) in pending {
-                callback.cont(0, None);
-                self.waker.js_dialog_cancelled(request_id);
-            }
-        }
-
-        fn on_dialog_closed(&self, _browser: Option<&mut Browser>) {
-            if dialog_probe_enabled() {
-                eprintln!("DIALOG_PROBE dialog_closed tab={}", self.tab_id);
-            }
-            // Normally this follows our own cont (registry already empty).
-            // If a callback is still pending, CEF closed the dialog itself:
-            // drop it without cont and let the shell dismiss its prompt.
-            let pending = take_js_dialogs_for_tab(self.tab_id);
-            if !pending.is_empty() {
-                refresh_tab_suspension(self.tab_id, &self.shared);
-                for (request_id, _) in pending {
-                    self.waker.js_dialog_cancelled(request_id);
-                }
-            }
-        }
-    }
-}
-
-// File chooser policy (probed): CEF's default implementation shows the
-// native Windows picker, selection and cancel both behaved correctly in
-// live testing, and a custom egui picker would be strictly worse. The
-// handler therefore explicitly returns 0 (use default) — an accepted
-// default, logged behind `TESSERA_DIALOG_PROBE`, not an unwired gap.
-wrap_dialog_handler! {
-    struct CefDialogHandler {
-        tab_id: u64,
-    }
-
-    impl DialogHandler {
-        fn on_file_dialog(
-            &self,
-            _browser: Option<&mut Browser>,
-            mode: FileDialogMode,
-            title: Option<&CefString>,
-            default_file_path: Option<&CefString>,
-            accept_filters: Option<&mut CefStringList>,
-            _accept_extensions: Option<&mut CefStringList>,
-            _accept_descriptions: Option<&mut CefStringList>,
-            _callback: Option<&mut FileDialogCallback>,
-        ) -> ::std::os::raw::c_int {
-            if dialog_probe_enabled() {
-                eprintln!(
-                    "DIALOG_PROBE file_dialog tab={} mode={:?} title={} default_path={} filters_present={}",
-                    self.tab_id,
-                    mode,
-                    title.map(CefString::to_string).unwrap_or_default(),
-                    default_file_path
-                        .map(CefString::to_string)
-                        .unwrap_or_default(),
-                    accept_filters.is_some(),
-                );
-            }
-            0
-        }
-    }
-}
-
-wrap_find_handler! {
-    struct CefFindHandler {
-        shared: Arc<Mutex<SharedState>>,
-        waker: UiWaker,
-    }
-
-    impl FindHandler {
-        fn on_find_result(
-            &self,
-            _browser: Option<&mut Browser>,
-            _identifier: ::std::os::raw::c_int,
-            count: ::std::os::raw::c_int,
-            _selection_rect: Option<&Rect>,
-            active_match_ordinal: ::std::os::raw::c_int,
-            _final_update: ::std::os::raw::c_int,
-        ) {
-            {
-                let mut state = lock_state(&self.shared);
-                state.find_count = count;
-                state.find_active_ordinal = active_match_ordinal;
-            }
-            self.waker.engine_wake();
-        }
-    }
-}
-
-wrap_print_handler! {
-    struct CefPrintHandler {
-    }
-
-    impl PrintHandler {
-        // All defaults. The pinned header scopes this handler to
-        // Linux; on Windows Alloy the print dialog/job flow bypasses
-        // it entirely (live-verified: native dialog appears). Kept
-        // minimal so no custom dialog behavior can interfere.
-    }
-}
-
-wrap_audio_handler! {
-    struct CefAudioHandler {
-        tab_id: u64,
-        shared: Arc<Mutex<SharedState>>,
-        waker: UiWaker,
-    }
-
-    impl AudioHandler {
-        fn on_audio_stream_started(
-            &self,
-            _browser: Option<&mut Browser>,
-            _audio_parameters: Option<&AudioParameters>,
-            _channels: ::std::os::raw::c_int,
-        ) {
-            let mut state = lock_state(&self.shared);
-            if !state.audible {
-                state.audible = true;
-                drop(state);
-                self.waker.engine_wake();
-            }
-        }
-
-        fn on_audio_stream_stopped(&self, _browser: Option<&mut Browser>) {
-            let mut state = lock_state(&self.shared);
-            if state.audible {
-                state.audible = false;
-                drop(state);
-                self.waker.engine_wake();
-            }
         }
     }
 }
