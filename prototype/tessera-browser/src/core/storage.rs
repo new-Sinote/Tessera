@@ -15,7 +15,7 @@ use std::path::Path;
 use rusqlite::{params, Connection};
 
 /// Current schema version written by this build.
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// Maximum archived-tab rows kept (`archive` prunes oldest beyond this;
 /// Magnetite's model, adopted).
@@ -120,16 +120,22 @@ impl ProfileStore {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             SCHEMA_VERSION => Ok(()),
-            3 => self.migrate_3_to_4(),
+            4 => self.migrate_4_to_5(),
+            3 => {
+                self.migrate_3_to_4()?;
+                self.migrate_4_to_5()
+            }
             2 => {
                 self.migrate_2_to_3()?;
-                self.migrate_3_to_4()
+                self.migrate_3_to_4()?;
+                self.migrate_4_to_5()
             }
             1 => {
-                // v1 -> v2 -> v3 -> v4, one transaction per step.
+                // v1 -> v2 -> v3 -> v4 -> v5, one transaction per step.
                 self.migrate_1_to_2()?;
                 self.migrate_2_to_3()?;
-                self.migrate_3_to_4()
+                self.migrate_3_to_4()?;
+                self.migrate_4_to_5()
             }
             0 => {
                 let tx = self.conn.transaction()?;
@@ -284,9 +290,91 @@ impl ProfileStore {
             );
             ",
         )?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// v4 -> v5 (F1): marker step for stable Space ids. The session
+    /// blob rewrite (v2 -> v3 blob with per-Space ids) happens in
+    /// `core::restore_session` (ids are allocated/preserved there);
+    /// permission hosts are rewritten by
+    /// `migrate_permission_hosts_to_ids` once the restored session's
+    /// ids are known. This step only bumps the version so the pair
+    /// cannot run twice.
+    fn migrate_4_to_5(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// One-time permission-host migration (F1): rewrite legacy
+    /// name-keyed hosts (`<name>␟<origin>`) to stable id keys
+    /// (`id:<n>␟<origin>`) using the restored session's Space ids.
+    /// The legacy Space (name "Studio") keeps plain hosts — its rows
+    /// are already plain and stay untouched. Idempotent: rows already
+    /// in id form are left alone; a pre-existing id-keyed row wins
+    /// over a migrated legacy row for the same (host, kind).
+    pub fn migrate_permission_hosts_to_ids(&mut self, spaces: &[(u64, String)]) -> Result<u64> {
+        // (legacy name, space id) for every non-legacy Space.
+        let pairs: Vec<(String, u64)> = spaces
+            .iter()
+            .filter(|(_, name)| name != crate::core::LEGACY_SPACE_NAME)
+            .map(|(id, name)| (name.clone(), *id))
+            .collect();
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut migrated: u64 = 0;
+        for (name, space_id) in &pairs {
+            let legacy_prefix = format!("{name}\u{1f}");
+            let id_prefix = crate::core::space_isolation_key(*space_id) + "\u{1f}";
+            // Snapshot matching hosts first (cannot update while iterating).
+            let hosts: Vec<(String, i64)> = {
+                let mut stmt = tx
+                    .prepare("SELECT host, kind FROM permissions WHERE host LIKE ?1 ESCAPE '\\'")?;
+                // Escape LIKE wildcards in the literal prefix.
+                let escaped_prefix = legacy_prefix
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pattern = format!("{escaped_prefix}%");
+                let rows = stmt.query_map(params![pattern], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                collect(rows)?
+            };
+            for (host, kind) in hosts {
+                let Some(origin) = host.strip_prefix(&legacy_prefix) else {
+                    continue;
+                };
+                let new_host = format!("{id_prefix}{origin}");
+                // Id-keyed row already exists: it wins; drop the legacy row.
+                let existing: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM permissions WHERE host = ?1 AND kind = ?2",
+                        params![new_host, kind],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                if existing.is_some() {
+                    tx.execute(
+                        "DELETE FROM permissions WHERE host = ?1 AND kind = ?2",
+                        params![host, kind],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE permissions SET host = ?1 WHERE host = ?2 AND kind = ?3",
+                        params![new_host, host, kind],
+                    )?;
+                }
+                migrated = migrated.saturating_add(1);
+            }
+        }
+        tx.commit()?;
+        Ok(migrated)
     }
 
     /// Record one committed navigation. Internal pages and blank URLs
@@ -830,11 +918,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_4() -> Result<()> {
-        assert_eq!(SCHEMA_VERSION, 4);
+    fn schema_version_is_5() -> Result<()> {
+        assert_eq!(SCHEMA_VERSION, 5);
         assert_eq!(SESSION_BACKUP_LIMIT, 5);
         let store = ProfileStore::open_in_memory()?;
-        assert_eq!(store.schema_version()?, 4);
+        assert_eq!(store.schema_version()?, 5);
         assert!(store.load_session_backups()?.is_empty());
         Ok(())
     }
@@ -862,7 +950,7 @@ mod tests {
         }
         let mut store = ProfileStore::open(&path)?;
         assert_eq!(store.schema_version()?, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
         let recent = store.recent_visits(10)?;
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].url, "https://example.org/");
@@ -923,6 +1011,54 @@ mod tests {
             vec!["legacy-backup".to_owned()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn permission_hosts_migrate_from_names_to_ids() -> Result<()> {
+        // F1: legacy name-keyed rows rewrite to id keys; the legacy
+        // Space (Studio) keeps plain hosts; existing id rows win.
+        let mut store = ProfileStore::open_in_memory()?;
+        // Seed legacy rows the way pre-F1 code wrote them.
+        store.record_permission("Research\u{1f}https://example.com", 0, 0b1, true, 1)?;
+        store.record_permission("Personal\u{1f}https://example.com", 0, 0b10, false, 1)?;
+        store.record_permission("https://example.com", 0, 0b100, true, 1)?;
+        // An id-keyed row already exists for Research/example: it wins.
+        store.record_permission("id:7\u{1f}https://example.com", 0, 0b1000, false, 2)?;
+        let spaces = vec![
+            (3_u64, "Studio".to_owned()),
+            (7_u64, "Research".to_owned()),
+            (9_u64, "Personal".to_owned()),
+        ];
+        let migrated = store.migrate_permission_hosts_to_ids(&spaces)?;
+        // Research legacy row loses to the existing id row (deleted),
+        // Personal migrates: 2 rows touched.
+        assert_eq!(migrated, 2);
+        // Studio plain row untouched.
+        assert_eq!(
+            store.permission_decision("https://example.com", 0, 0b100)?,
+            Some(true)
+        );
+        // Research: id row (denied bit) survived, legacy (allowed) gone.
+        assert_eq!(
+            store.permission_decision("id:7\u{1f}https://example.com", 0, 0b1000)?,
+            Some(false)
+        );
+        assert_eq!(
+            store.permission_decision("id:7\u{1f}https://example.com", 0, 0b1)?,
+            None
+        );
+        // Personal migrated.
+        assert_eq!(
+            store.permission_decision("id:9\u{1f}https://example.com", 0, 0b10)?,
+            Some(false)
+        );
+        assert_eq!(
+            store.permission_decision("Personal\u{1f}https://example.com", 0, 0b10)?,
+            None
+        );
+        // Idempotent second run.
+        assert_eq!(store.migrate_permission_hosts_to_ids(&spaces)?, 0);
         Ok(())
     }
 

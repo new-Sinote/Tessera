@@ -17,6 +17,8 @@ enum SidebarAction {
     Engine,
     Extensions,
     About,
+    /// F1: begin renaming this Space (inline text field in the row).
+    RenameSpace(usize),
 }
 
 fn hairline(ui: &mut Ui, p: &crate::theme::Palette) {
@@ -119,6 +121,39 @@ impl TesseraApp {
                 ui.add_space(6.0);
 
                 for (index, space) in spaces.iter().enumerate() {
+                    // F1 inline rename: replaces the row with a text field.
+                    if matches!(self.renaming_space, Some((i, _)) if i == index) {
+                        let mut draft = self
+                            .renaming_space
+                            .take()
+                            .map(|(_, t)| t)
+                            .unwrap_or_default();
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut draft)
+                                .id(egui::Id::unique(("space_rename", index)))
+                                .desired_width(width - 8.0)
+                                .hint_text("Space name"),
+                        );
+                        response.request_focus();
+                        let submit = response.lost_focus()
+                            && ui.ctx().input(|input| input.key_pressed(egui::Key::Enter));
+                        let cancel_edit = response.lost_focus()
+                            && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
+                        if submit {
+                            if self.session.rename_space(index, &draft) {
+                                self.save_profile_session();
+                                self.show_toast(
+                                    ui.ctx(),
+                                    format!("Renamed Space to {}", draft.trim()),
+                                    super::ToastKind::Info,
+                                );
+                            }
+                        } else if !cancel_edit {
+                            self.renaming_space = Some((index, draft));
+                        }
+                        ui.add_space(2.0);
+                        continue;
+                    }
                     let (row, resp) =
                         ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
                     let is_active = index == active_space;
@@ -180,6 +215,9 @@ impl TesseraApp {
                     }
                     if resp.clicked() {
                         action = Some(SidebarAction::Space(index));
+                    }
+                    if resp.secondary_clicked() {
+                        action = Some(SidebarAction::RenameSpace(index));
                     }
                     ui.add_space(2.0);
                 }
@@ -344,6 +382,15 @@ impl TesseraApp {
         if let Some(action) = action {
             match action {
                 SidebarAction::Space(index) => self.select_space(index),
+                SidebarAction::RenameSpace(index) => {
+                    let current = self
+                        .session
+                        .spaces
+                        .get(index)
+                        .map(|space| space.name.clone())
+                        .unwrap_or_default();
+                    self.renaming_space = Some((index, current));
+                }
                 SidebarAction::Page(url) => self.open_internal_page(url),
                 SidebarAction::Engine => self.open_settings_page(Some(SettingsSection::Engine)),
                 SidebarAction::Extensions => {

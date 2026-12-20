@@ -4196,16 +4196,19 @@ fn private_request_context() -> Option<RequestContext> {
 
 /// Per-Space request contexts (R4d): each non-legacy Space gets its own
 /// persistent context under `cef-cache/spaces/<slug>-<hash8>/` (identity
-/// is the cache path — CEF has no context name). The legacy Space keeps
-/// the global context so pre-R4d cookies/storage stay valid. Created
-/// lazily on the CEF UI thread; `None` results are cached too (fail
-/// closed at the call site, never silently global).
+/// is the cache path — CEF has no context name). F1: keyed by stable
+/// Space id (`id:<n>`); the slug segment is cosmetic (hash kept only
+/// for on-disk continuity of pre-F1 dirs — new dirs use the id form
+/// via `space_cache_dir_for_key`). The legacy Space keeps the global
+/// context so pre-R4d cookies/storage stay valid. Created lazily on
+/// the CEF UI thread; `None` results are cached too (fail closed).
 static SPACE_CONTEXTS: OnceLock<Mutex<std::collections::HashMap<String, Option<RequestContext>>>> =
     OnceLock::new();
 
 fn space_cache_dir(space_name: &str) -> std::path::PathBuf {
-    // FNV-1a (stable across runs/builds, unlike SipHash): disambiguates
-    // slugs that collide after sanitizing ("My Space" vs "my-space").
+    // Legacy (pre-F1) name-keyed dir: FNV-1a hash + slug. Kept only so
+    // existing on-disk contexts are found after migration; new keys
+    // use `space_cache_dir_for_key`.
     let mut hash: u32 = 0x811c_9dc5;
     for byte in space_name.bytes() {
         hash ^= u32::from(byte);
@@ -4227,16 +4230,27 @@ fn space_cache_dir(space_name: &str) -> std::path::PathBuf {
         .join(format!("{slug}-{hash:08x}"))
 }
 
-fn space_request_context(space_name: &str) -> Option<RequestContext> {
+/// F1 id-keyed cache dir for a stable Space isolation key (`id:<n>`).
+/// Falls back to the legacy name dir when the key is not in id form.
+fn space_cache_dir_for_key(space_key: &str) -> std::path::PathBuf {
+    match space_key.strip_prefix("id:") {
+        Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
+            cef_cache_dir().join("spaces").join(format!("space-{id}"))
+        }
+        _ => space_cache_dir(space_key),
+    }
+}
+
+fn space_request_context(space_key: &str) -> Option<RequestContext> {
     let contexts = SPACE_CONTEXTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut guard = match contexts.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some(cached) = guard.get(space_name) {
+    if let Some(cached) = guard.get(space_key) {
         return cached.clone();
     }
-    let cache_dir = space_cache_dir(space_name);
+    let cache_dir = space_cache_dir_for_key(space_key);
     let _ = std::fs::create_dir_all(&cache_dir);
     let cache_path_string = cache_dir.to_string_lossy().into_owned();
     let settings = RequestContextSettings {
@@ -4245,7 +4259,7 @@ fn space_request_context(space_name: &str) -> Option<RequestContext> {
         ..Default::default()
     };
     let created = request_context_create_context(Some(&settings), None);
-    guard.insert(space_name.to_owned(), created.clone());
+    guard.insert(space_key.to_owned(), created.clone());
     created
 }
 
@@ -4292,16 +4306,16 @@ fn create_browser(
     );
     let url_string = CefString::from(url);
     let browser_settings = BrowserSettings::default();
-    // R4d context choice: private overrides everything (ephemeral);
-    // a non-legacy Space gets its persistent per-Space context; the
-    // legacy Space (and unknown) uses the global context (None). Both
-    // non-global paths fail closed — never silently fall back to global.
+    // F1/R4d context choice: private overrides everything (ephemeral);
+    // a non-legacy Space gets its persistent per-Space context keyed by
+    // stable Space id; the legacy Space (id 0 sentinel / unknown) uses
+    // the global context (None). Both non-global paths fail closed.
     let space_context_name = if is_private {
         None
     } else {
         space_key
             .as_deref()
-            .filter(|name| !name.is_empty() && *name != crate::core::LEGACY_SPACE_NAME)
+            .filter(|key| !key.is_empty() && *key != "id:0")
     };
     let mut private_context = if is_private {
         match private_request_context() {

@@ -23,6 +23,33 @@ pub fn allocate_tab_id() -> u64 {
     NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Process-wide Space id source (F1). Space ids are **persisted** in the
+/// session blob (unlike tab ids), so a rename never orphans the Space's
+/// request context or permission keys. Restored ids are kept; new Spaces
+/// draw from this counter (seeded above any restored id at restore time).
+pub static NEXT_SPACE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn allocate_space_id() -> u64 {
+    NEXT_SPACE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Raise the Space-id counter above `max` (called on restore so freshly
+/// allocated ids can never collide with persisted ones).
+pub fn observe_space_id(id: u64) {
+    let mut current = NEXT_SPACE_ID.load(Ordering::Relaxed);
+    while id >= current {
+        match NEXT_SPACE_ID.compare_exchange_weak(
+            current,
+            id.saturating_add(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 pub const NEWTAB_URL: &str = "tessera://newtab";
 pub const SETTINGS_URL: &str = "tessera://settings";
 pub const ENGINE_URL: &str = "tessera://engine";
@@ -460,12 +487,34 @@ pub struct Tab {
 
 /// The Space that keeps the legacy (pre-R4d) global request context and
 /// plain permission keys, so existing cookies/decisions stay valid.
+/// F1: keyed by stable Space id now; the name constant is only the
+/// migration seed for pre-F1 blobs (the Space named "Studio" at restore
+/// time is marked legacy and keeps the plain/global treatment).
 pub const LEGACY_SPACE_NAME: &str = "Studio";
 
-/// Effective permission-store host for R4d per-Space scoping: the legacy
-/// Space (and unknown/empty) keeps the plain origin; other Spaces are
-/// prefixed so a grant in one Space never auto-answers in another.
-pub fn permission_db_host(space_name: &str, origin: &str) -> String {
+/// Stable isolation key for a Space (F1): `id:<n>`. The engine's
+/// per-Space request-context cache and permission scoping both key on
+/// this, so renames never orphan storage.
+pub fn space_isolation_key(space_id: u64) -> String {
+    format!("id:{space_id}")
+}
+
+/// Effective permission-store host for per-Space scoping (F1: id-keyed).
+/// The legacy Space (id 0 sentinel = unknown/legacy) keeps the plain
+/// origin so pre-F1 decisions stay valid; other Spaces are prefixed
+/// with their stable isolation key.
+pub fn permission_db_host(space_key: &str, origin: &str) -> String {
+    if space_key.is_empty() || space_key == "id:0" {
+        origin.to_owned()
+    } else {
+        format!("{space_key}\u{1f}{origin}")
+    }
+}
+
+/// Legacy (pre-F1, name-keyed) permission host, kept for migration:
+/// the Space named "Studio" maps to the plain origin, others to
+/// `<name>\u{1f}<origin>`. Used only to migrate stored rows once.
+pub fn legacy_permission_db_host(space_name: &str, origin: &str) -> String {
     if space_name.is_empty() || space_name == LEGACY_SPACE_NAME {
         origin.to_owned()
     } else {
@@ -617,6 +666,10 @@ impl Tab {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Space {
+    /// Stable identity (F1): persisted in the session blob, survives
+    /// renames. 0 = legacy/unknown (pre-F1 starter spaces before
+    /// allocation in tests); real sessions always allocate ≥ 1.
+    pub id: u64,
     pub name: String,
     pub color: SpaceColor,
     pub description: String,
@@ -689,6 +742,7 @@ impl Session {
             tabs.push(Tab::new(id, url.clone(), self.engine_name));
         }
         self.spaces.push(Space {
+            id: allocate_space_id(),
             name: name.to_owned(),
             color,
             description: description.to_owned(),
@@ -913,11 +967,34 @@ impl Session {
             .position(|space| space.tabs.iter().any(|tab| tab.id == id))
     }
 
-    /// Name of the Space containing `id` (the R4d isolation key: Spaces
-    /// have no id field, the name is the only stable identity today).
+    /// Name of the Space containing `id` (display/archive use).
     pub fn space_name_of_tab(&self, id: u64) -> Option<String> {
         self.space_index_of_tab(id)
             .map(|index| self.spaces[index].name.clone())
+    }
+
+    /// Stable isolation key of the Space containing `tab_id` (F1):
+    /// `id:<n>` for real Spaces, empty for unknown tabs.
+    pub fn space_key_of_tab(&self, tab_id: u64) -> String {
+        match self.space_index_of_tab(tab_id) {
+            Some(index) => space_isolation_key(self.spaces[index].id),
+            None => String::new(),
+        }
+    }
+
+    /// Rename a Space by index (F1). Renames are free: isolation keys
+    /// on the stable id, so cookies/permissions/contexts are untouched.
+    /// Empty/whitespace-only names are rejected (returns false).
+    pub fn rename_space(&mut self, index: usize, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let Some(space) = self.spaces.get_mut(index) else {
+            return false;
+        };
+        space.name = name.to_owned();
+        true
     }
 
     /// Drop `tab_id` from the split tree (R4b): a tree reduced to one
@@ -1140,6 +1217,7 @@ pub fn serialize_session(session: &Session) -> String {
                 .and_then(|active| kept.iter().position(|tab| tab.id == active.id))
                 .unwrap_or(0);
             Some(serde_json::json!({
+                "id": space.id,
                 "name": space.name,
                 "color": color,
                 "description": space.description,
@@ -1157,9 +1235,10 @@ pub fn serialize_session(session: &Session) -> String {
         })
         .collect();
     serde_json::json!({
-        // v2 (R4c): adds split/split_focus + per-tab ids. The reader
-        // accepts v1 and v2 (v1 blobs simply have no split to restore).
-        "v": 2,
+        // v2 (R4c): adds split/split_focus + per-tab ids.
+        // v3 (F1): adds stable per-Space `id`. The reader accepts
+        // v1 | v2 | v3 (older blobs simply lack the new fields).
+        "v": 3,
         "active_space": active_space_out,
         "spaces": spaces,
         "split": session.split.as_ref().map(split_to_json),
@@ -1235,9 +1314,9 @@ pub fn restore_session(blob: &str) -> Option<Session> {
         return None;
     }
     let root: serde_json::Value = serde_json::from_str(blob).ok()?;
-    // v1 and v2 share the parser (split fields are optional); any
+    // v1..v3 share the parser (newer fields are optional); any
     // other version rejects the whole blob (never partial-restore).
-    if !matches!(root.get("v")?.as_u64()?, 1 | 2) {
+    if !(1..=3).contains(&root.get("v")?.as_u64()?) {
         return None;
     }
     let spaces_json = root.get("spaces")?.as_array()?;
@@ -1322,7 +1401,18 @@ pub fn restore_session(blob: &str) -> Option<Session> {
             .map(|value| value as usize)
             .unwrap_or(0)
             .min(tabs.len() - 1);
+        // F1: persisted Space ids are kept verbatim (isolation keys
+        // must survive restarts); pre-F1 blobs allocate fresh ids
+        // (their name-keyed contexts/permissions migrate by the
+        // caller's one-time storage migration, see storage.rs).
+        let space_id = space_json
+            .get("id")
+            .and_then(|value| value.as_u64())
+            .filter(|id| *id != 0)
+            .unwrap_or_else(allocate_space_id);
+        observe_space_id(space_id);
         spaces.push(Space {
+            id: space_id,
             name: space_json
                 .get("name")
                 .and_then(|value| value.as_str())
@@ -1506,24 +1596,65 @@ mod tests {
             session.space_name_of_tab(research_tab).as_deref(),
             Some("Research")
         );
-        // Legacy Space keeps plain (pre-R4d) permission hosts; other
-        // Spaces are prefixed so decisions never leak across Spaces.
-        assert_eq!(
-            permission_db_host("Studio", "https://example.com"),
-            "https://example.com"
-        );
+        // F1: isolation keys are id-based and stable across renames.
+        let studio_key = session.space_key_of_tab(studio_tab);
+        let research_key = session.space_key_of_tab(research_tab);
+        assert!(studio_key.starts_with("id:") && studio_key != "id:0");
+        assert_ne!(studio_key, research_key);
+        assert_eq!(session.space_key_of_tab(u64::MAX), "");
+        // Legacy/unknown keys keep plain (pre-F1) permission hosts.
         assert_eq!(
             permission_db_host("", "https://example.com"),
             "https://example.com"
         );
         assert_eq!(
-            permission_db_host("Research", "https://example.com"),
+            permission_db_host("id:0", "https://example.com"),
+            "https://example.com"
+        );
+        assert_eq!(
+            permission_db_host(&research_key, "https://example.com"),
+            format!("{research_key}\u{1f}https://example.com")
+        );
+        // Legacy name-keyed helper retained for one-time migration.
+        assert_eq!(
+            legacy_permission_db_host("Studio", "https://example.com"),
+            "https://example.com"
+        );
+        assert_eq!(
+            legacy_permission_db_host("Research", "https://example.com"),
             "Research\u{1f}https://example.com"
         );
-        assert_ne!(
-            permission_db_host("Research", "https://example.com"),
-            permission_db_host("Personal", "https://example.com")
-        );
+    }
+
+    #[test]
+    fn space_ids_survive_round_trip_and_rename_keeps_key() {
+        let session = Session::starter();
+        let ids_before: Vec<u64> = session.spaces.iter().map(|s| s.id).collect();
+        assert!(ids_before.iter().all(|id| *id != 0));
+        assert!(ids_before.windows(2).all(|w| w[0] != w[1]));
+        let blob = serialize_session(&session);
+        let restored = restore_session(&blob).expect("restores");
+        let ids_after: Vec<u64> = restored.spaces.iter().map(|s| s.id).collect();
+        assert_eq!(ids_before, ids_after, "persisted ids kept verbatim");
+        // Rename: name changes, id (and therefore isolation key) does not.
+        let mut renamed = restored;
+        let key_before = renamed.spaces[1].id;
+        assert!(renamed.rename_space(1, "Deep Work"));
+        assert_eq!(renamed.spaces[1].name, "Deep Work");
+        assert_eq!(renamed.spaces[1].id, key_before);
+        assert!(!renamed.rename_space(1, "   "), "blank names rejected");
+        assert!(!renamed.rename_space(99, "Nope"), "missing space rejected");
+        assert_eq!(renamed.spaces[1].name, "Deep Work");
+    }
+
+    #[test]
+    fn pre_f1_blob_gets_fresh_space_ids() {
+        // Hand-built v2 blob (no per-space id): restore must allocate
+        // fresh nonzero ids instead of failing.
+        let blob = r#"{"v":2,"active_space":0,"spaces":[{"name":"Studio","color":"amber","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]}]}"#;
+        let restored = restore_session(blob).expect("v2 blob restores");
+        assert_eq!(restored.spaces.len(), 1);
+        assert_ne!(restored.spaces[0].id, 0);
     }
 
     #[test]

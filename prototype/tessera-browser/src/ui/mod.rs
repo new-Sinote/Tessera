@@ -270,6 +270,8 @@ pub struct TesseraApp {
     /// legacy Space's key is its name, DB hosts stay plain there).
     pub(super) permission_decisions: HashMap<(String, String, bool, u32), bool>,
     pub(super) toast: Option<Toast>,
+    /// F1 inline Space rename: (space index, draft text) while editing.
+    pub(super) renaming_space: Option<(usize, String)>,
     pub(super) save_state: SaveState,
     pub(super) save_error: Option<String>,
     pub(super) maximized: bool,
@@ -365,6 +367,36 @@ impl TesseraApp {
                         if let Some(restored_session) = restored {
                             session = restored_session;
                         }
+                        // F1 one-time migration: rewrite legacy
+                        // name-keyed permission hosts to stable id
+                        // keys using the restored (or starter) Space
+                        // ids, gated by a meta flag so it runs once.
+                        let migrated = store
+                            .get_meta("space_id_permissions_migrated")
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some("1");
+                        if !migrated {
+                            let space_ids: Vec<(u64, String)> = session
+                                .spaces
+                                .iter()
+                                .map(|space| (space.id, space.name.clone()))
+                                .collect();
+                            match store.migrate_permission_hosts_to_ids(&space_ids) {
+                                Ok(count) => {
+                                    if count > 0 {
+                                        eprintln!(
+                                            "tessera: migrated {count} permission rows to Space ids"
+                                        );
+                                    }
+                                    let _ = store.set_meta("space_id_permissions_migrated", "1");
+                                }
+                                Err(err) => {
+                                    eprintln!("tessera: permission host migration failed: {err}");
+                                }
+                            }
+                        }
                         profile = Some(store);
                     }
                     Err(err) => {
@@ -415,6 +447,7 @@ impl TesseraApp {
             context_menus: VecDeque::new(),
             permission_decisions: HashMap::new(),
             toast: None,
+            renaming_space: None,
             save_state: SaveState::Idle,
             save_error: None,
             maximized: false,
@@ -521,13 +554,17 @@ impl TesseraApp {
                 }
             }
         }
-        // R4d: keep every tab's owning Space in step engine-side so
-        // browser creation picks the per-Space request context.
+        // F1/R4d: keep every tab's owning Space in step engine-side so
+        // browser creation picks the per-Space request context (keyed
+        // by stable Space id, rename-safe).
         let space_keys: Vec<(u64, String)> = self
             .session
             .spaces
             .iter()
-            .flat_map(|space| space.tabs.iter().map(|tab| (tab.id, space.name.clone())))
+            .flat_map(|space| {
+                let key = crate::core::space_isolation_key(space.id);
+                space.tabs.iter().map(move |tab| (tab.id, key.clone()))
+            })
             .collect();
         self.engine.sync_space_keys(&space_keys);
         self.engine.reconcile(&valid_tabs, active, &panes);
@@ -630,11 +667,17 @@ impl TesseraApp {
         let _ = store.delete_credentials_for_origin(origin);
         let _ = store.delete_visits_with_prefix(origin);
         // Permission hosts: plain (legacy Space) plus every prefixed
-        // Space variant we can derive from current Spaces.
+        // Space variant we can derive from current Spaces (F1 id keys
+        // plus pre-F1 legacy name keys, so old rows clear too).
         let _ = store.delete_permissions_for_host(origin);
         for space in &self.session.spaces {
-            let host = crate::core::permission_db_host(&space.name, origin);
+            let host = crate::core::permission_db_host(
+                &crate::core::space_isolation_key(space.id),
+                origin,
+            );
             let _ = store.delete_permissions_for_host(&host);
+            let legacy = crate::core::legacy_permission_db_host(&space.name, origin);
+            let _ = store.delete_permissions_for_host(&legacy);
         }
         self.permission_decisions.retain(|key, _| key.0 != *origin);
         self.engine.clear_site_data(origin);
@@ -1038,10 +1081,9 @@ impl TesseraApp {
         // DB): an answer given there must not pre-grant later normal
         // tabs, and prior normal decisions must not leak in silently.
         let private = self.tab_is_private(event.tab_id);
-        let space_key = self
-            .session
-            .space_name_of_tab(event.tab_id)
-            .unwrap_or_default();
+        // F1: scope by stable Space id key (rename-safe); legacy
+        // name-keyed rows are migrated at startup (see storage).
+        let space_key = self.session.space_key_of_tab(event.tab_id);
         let db_host = crate::core::permission_db_host(&space_key, &event.origin);
         let key = (
             event.origin.clone(),
