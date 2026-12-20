@@ -11,6 +11,7 @@
 //! backend module with `// SAFETY:` comments.
 
 pub mod cef;
+pub mod cef_state;
 mod focus;
 mod geometry;
 pub mod repaint;
