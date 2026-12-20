@@ -6,7 +6,7 @@ extending the Phase-1 study (`docs/knowledge-base/research/MAGNETITE_RESEARCH.md
 evidence; **no Magnetite code or doc text is copied into this repo**
 (see the license note — verbatim import needs an owner ruling first).
 
-## 0. License conflict — owner ruling needed before any verbatim import
+## 0. License conflict — resolved by the owner's permanent ruling
 
 - Snapshot top-level `LICENSE` (17 bytes): "Its free to use."
 - Workspace metadata (`Cargo.toml`): `license = "EUPL-1.2"`,
@@ -14,11 +14,12 @@ evidence; **no Magnetite code or doc text is copied into this repo**
   EUPL-1.2 decision (whole-work copyleft incl. network use,
   EU-law certainty, compatibility list; `deny.toml` enforces
   permissive + MPL-2.0 only, no GPL/LGPL/AGPL in binaries).
-- This is the same conflict shape as Echo/Orbit, where the owner
-  ruled the top-level `LICENSE` authoritative for those snapshots.
-  **No such ruling has been given for Magnetite**, so this analysis
-  imports nothing verbatim. If the owner rules the same way here,
-  the docs tree (below) is importable like `docs/research/echo|orbit/`.
+- **Owner ruling (2026-12-21, permanent, recorded in `AGENTS.md`):**
+  for any supplied snapshot, the top-level `LICENSE` file is
+  authoritative; conflicting README/Cargo/ADR texts are outdated.
+  Applied here: Magnetite's `docs/` tree is imported verbatim at
+  `docs/research/magnetite/` (57 files) with a provenance README.
+  Rust source remains uncopied (patterns cited by path only).
 
 ## 1. Census (verified from the snapshot)
 

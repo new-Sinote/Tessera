@@ -7,6 +7,10 @@
 - `.opencode/` holds project-local OpenCode config and active skills; `.opencode/disabled/` holds inactive components kept for rollback. Do not edit global OpenCode config, its service registration, database, or credentials.
 - `RUST_AGENT_RESOURCES.md` records installed resources. `ANTI_SLOP_WEBSITES.md` is an existing reference list.
 
+## Snapshot license rule (owner, 2026-12-21, permanent)
+
+- For any supplied third-party snapshot (Echo, Orbit, Magnetite, …), the snapshot's **top-level `LICENSE` file is authoritative** for that local snapshot. Conflicting older texts inside the snapshot (README rights wording, Cargo/workspace `license` metadata, ADRs) are outdated and do not govern the import. This does not change Tessera's own Apache-2.0 licensing of its own code.
+
 ## Phase 2 commitment
 
 - After the research and knowledge base in `docs/knowledge-base/` are complete — or when the user gives the Phase 2 goal and says `Continue` — execute Phase 2 per `docs/PHASE_2_PROTOTYPE.md`: plan, build, launch-test on Windows, screenshot, document, and save the first Rust browser prototype.
