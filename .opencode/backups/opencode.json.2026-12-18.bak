@@ -1,0 +1,54 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "actionbook": {
+        "type": "remote",
+        "url": "https://edge.actionbook.app/mcp",
+        "disabled": true
+      },
+      "beautiful-rust": {
+        "type": "remote",
+        "url": "https://mcp.beautifulrust.dev/mcp"
+      },
+      "ohmyrust": {
+        "type": "local",
+        "command": [
+          "C:\\New folder\\.opencode\\bin\\ohmyrust.exe",
+          "mcp"
+        ],
+        "disabled": true
+      },
+      "rust-anything": {
+        "type": "local",
+        "command": [
+          "C:\\New folder\\.opencode\\bin\\rust-anything.exe",
+          "mcp"
+        ],
+        "disabled": true
+      },
+      "fast-anything": {
+        "type": "local",
+        "command": [
+          "C:\\Program Files\\nodejs\\node.exe",
+          "C:\\New folder\\.opencode\\mcp\\fast-anything\\node_modules\\@el4cteo\\fast-anything\\dist\\cli.js",
+          "mcp"
+        ],
+        "disabled": true
+      },
+      "safe-anything": {
+        "type": "local",
+        "command": [
+          "C:\\New folder\\.opencode\\bin\\safe-anything.exe",
+          "mcp"
+        ],
+        "disabled": true
+      }
+    }
+  },
+  "policies": [
+    { "action": "mcp.use", "resource": "*", "effect": "deny" },
+    { "action": "mcp.use", "resource": "beautiful-rust", "effect": "allow" },
+    { "action": "plugin.use", "resource": "*", "effect": "deny" }
+  ]
+}
