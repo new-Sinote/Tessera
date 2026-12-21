@@ -1,0 +1,6 @@
+- **Status:** READY — setup complete
+- **Commits:** `<none yet — setup only, uncommitted pending owner approval>`
+- **Tests (browser / GPUI):** `<not run in setup>`
+- **Builds (plain / bundle):** `<not run in setup>` · `<not run in setup>`
+- **Decisions made:** `<none — no Slice A–H work started>`
+- **Skipped / Blocked / Next command:** `<awaiting owner instruction>`

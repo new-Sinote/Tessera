@@ -11,11 +11,9 @@
 
 - For any supplied third-party snapshot (Echo, Orbit, Magnetite, …), the snapshot's **top-level `LICENSE` file is authoritative** for that local snapshot. Conflicting older texts inside the snapshot (README rights wording, Cargo/workspace `license` metadata, ADRs) are outdated and do not govern the import. This does not change Tessera's own Apache-2.0 licensing of its own code.
 
-## Phase 2 commitment
+## Current project commitment
 
-- After the research and knowledge base in `docs/knowledge-base/` are complete — or when the user gives the Phase 2 goal and says `Continue` — execute Phase 2 per `docs/PHASE_2_PROTOTYPE.md`: plan, build, launch-test on Windows, screenshot, document, and save the first Rust browser prototype.
-- Do not wait for permission to start Phase 2 once its preconditions are met. Incorporate any additional goal the user provides with `Continue`. Follow the Phase 2 prototype, verification, documentation, and shutdown rules in `docs/PHASE_2_PROTOTYPE.md`.
-- **Engine superseded (2026-12-18):** CEF is now the only web engine; Servo was removed entirely at the user's direction. Where `docs/PHASE_2_PROTOTYPE.md` or the mission below says "never substitute CEF for Servo," that engine clause is superseded — the rest of the Phase 2 rules stand. Read `CONTEXT.md` first for current state.
+- CEF is the only web engine. GPUI is the only shipping shell. Read `CONTEXT.md` first for current state.
 
 ## Skills
 
@@ -37,22 +35,21 @@ Routing table (minimum set; add any other clearly matching skill):
 
 - Any Rust code, Cargo, crates, `.rs`, borrow/lifetime, clippy/rustfmt: `rust-best-practices` + `ponytail`
 - Rust review/audit: `rust-review` (with `rust-best-practices`)
-- Rust tests/property/fuzz coverage: `rust-testing` + `tdd-workflow` (or `test-driven-development`)
+- Rust tests/property/fuzz coverage: `test-driven-development`
 - New feature/bugfix/refactor: `test-driven-development` (write/run failing test first where behavior changes)
 - Bug, failing test, build failure, unexpected behavior: `systematic-debugging` before proposing fixes
 - Before claiming done/committing/pushing: `verification-before-completion`
 - Parallel independent subtasks: `dispatching-parallel-agents`; executing a multi-task plan with per-task agents: `subagent-driven-development`
-- GPUI/gpui-kit GUI code, layout, screenshots, tests: `gpui-kit` + `gpui-kit-design-guides` (and `gpui-*` mechanics skills); reviewing GPUI code: `code-reviewer`/`rust-reviewer`
-- Any Tessera UI screen/dialog/menu/settings/theme/copy change: `tessera-ui-design-system` + `egui-ui-design` (Tessera product rules only — the egui shell was retired 2026-12-21; GPUI mechanics from `gpui-kit-design-guides`)
-- Accessibility, keyboard focus, contrast, zoom, screen readers: `accessibility` + `frontend-a11y`
+- GPUI GUI code, layout, screenshots, tests: reviewing GPUI code: `code-reviewer`/`rust-reviewer`
+- Any Tessera UI screen/dialog/menu/settings/theme/copy change: `tessera-ui-design-system`
 - CEF handler/lifecycle/popup/download/dialog changes in `prototype/tessera-browser`: `tessera-cef-integration`
 - SQLite/profile persistence/history/sessions/bookmarks/downloads/permissions in Tessera: `tessera-browser-storage` + `rusqlite-guide`
 - `unsafe`, FFI, raw pointers, Win32/CEF bindings: `unsafe-checker` (every `unsafe` block needs `// SAFETY:`)
 - Ownership/borrow/lifetime errors: `m01-ownership`; error-handling design: `m06-error-handling`; threads/async/channels/locks/races: `m07-concurrency`; performance work: `m10-performance`; dependency/crate choice: `m11-ecosystem`
-- Security-sensitive code, credentials, auth, input handling, downloads, protocol launches: `security-review` (+ `agent-security-hardening` when agents/untrusted content cross a trust boundary)
+- Security-sensitive code, credentials, auth, input handling, downloads, protocol launches: `security-reviewer`
 - Web/HTTP/API work in Rust: `domain-web`; CLI tools: `domain-cli`; embedded/`no_std`: `domain-embedded`; ML/inference: `domain-ml`; IoT/MQTT/devices: `domain-iot`; fintech/money/ledger: `domain-fintech`; cloud-native/K8s/gRPC: `domain-cloud-native`
-- Research/current facts: use the available research/search skills and tools for the domain (for example `deep-research`, `research-ops`, `docs-lookup`/`documentation-lookup` for library docs) and cite sources; never fabricate benchmarks/APIs.
-- Codebase exploration before new work: prefer the `explore`/`code-explorer` subagent for broad searches; specialist reviewers (`code-reviewer`, `rust-reviewer`, `security-reviewer`, etc.) after writing code.
+- Research/current facts: use `docs-lookup` for library docs and cite sources; never fabricate benchmarks/APIs.
+- Codebase exploration before new work: prefer the `code-explorer` subagent for broad searches; specialist reviewers (`code-reviewer`, `rust-reviewer`, `security-reviewer`, etc.) after writing code.
 
 This routing rule is permanent: apply it at the start of every coding and research task without waiting for the user to name a skill.
 
@@ -83,17 +80,7 @@ Fix everything they report. If a command cannot run, say so and why; never claim
 - Prefer built-in Cargo/rustc tools (`cargo fmt`, `cargo clippy`, `cargo test`, `cargo tree`, `cargo info`, `cargo metadata`) over third-party executables or MCP replacements.
 - Keep configuration project-local; do not modify global tools or configuration without explicit approval.
 
-## Continuous mission (do not forget)
 
-The standing goal for this repository is one continuous mission, preserved verbatim in spirit:
-
-1. **Phase 1 - Knowledge base first.** Complete, verify, and save the sourced, AI-readable knowledge base for the new Servo + Rust Windows browser under `docs/knowledge-base/` (core docs, competitor research, decisions/ADRs). Every important claim must be cited and evidence-labelled; never fabricate benchmarks, APIs, or compatibility.
-2. **Phase 2 - Prototype second.** Immediately after the KB is complete, execute `docs/PHASE_2_PROTOTYPE.md`: review the KB, write the development plan, build the actual Windows Rust browser-shell prototype (custom title bar, tabs, address bar, navigation, sidebar, new-tab page, settings, Servo-ready content area), build and launch it, verify the UI and clean exit, save source/config/executable/screenshot/final report, and document blockers honestly. Never silently substitute Chromium/WebView2/CEF for Servo. *(Engine clause superseded 2026-12-18: CEF is the chosen engine — see `CONTEXT.md`.)*
-3. **Finish.** When both phases are complete and verified, close test processes, confirm all work is saved, and gracefully shut down Windows. Do not stop for permission between phases. If usage runs out, resume the same mission on the next opportunity without repeating finished work. If genuine user intervention is required, notify the user and stop only the affected operation.
-
-This goal persists across turns and sessions until both phases are complete.
-
----
 
 ## Master prompt — Build Tessera (owner-supplied, permanent)
 
@@ -120,9 +107,7 @@ stale docs when they disagree.
 
 ## Non-Negotiable Architecture & Rules
 1. **Official Shell (Final):** **GPUI Kit** (`prototype/tessera-gpui/`, Tarn
-   Solid tokens: dark/light + 10% Space tint, Zen/Arc IA). **egui is legacy
-   and retiring** — keep it only as a behaviour-parity reference until §9.4
-   parity lands, then remove it.
+   Solid tokens: dark/light + 10% Space tint, Zen/Arc IA).
 2. **Engine (Fixed):** **CEF only** (`cef = "=158.1.1"`). Never substitute
    Servo/WebView2/Gecko/WebKit or add another JS engine.
 3. **Platform:** Windows-only desktop (no macOS/Linux/mobile code paths).
@@ -556,3 +541,10 @@ For engine/UI changes, also perform an isolated live check (`$env:LOCALAPPDATA=<
 and never disturb the user's running profile. Report exact test counts and any
 unverified human/hardware gates (`IME`, `150% DPI`, `Hello`, `Narrator/NVDA`,
 `devtools_resources.pak`). Never fabricate results.
+
+---
+
+## Tessera Mandatory Rules Pointer (2026-12-21)
+- **MANDATORY:** Re-read the entire `RULEBOOK.md` before starting every slice or task.
+- Steps, commands, templates, and debug guides live in `PLAYBOOK.md` (follow strictly in order: `A -> B -> C -> D -> E -> F -> G`, stop before H / owner-gated unless requested).
+- Current state lives in `CONTEXT.md` (branch `agent/overnight-2026-12-20`, last green Rust gate `a1f2eaa`: **188 browser / 87 GPUI**, both crates edition `2021`, `rust-version = "1.95"` in `tessera-browser`; `theme.rs` Zen glass + Acrylic `Blurred`).
