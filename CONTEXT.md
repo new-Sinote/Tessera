@@ -11,10 +11,11 @@ disagree, current code and Git win.
 - Working branch: `agent/overnight-2026-12-20`.
 - `main` is at `2354711` (unchanged). The agent branch carries the
   overnight queue slices A–D committed and pushed.
-- Last full Rust gate: browser 211/211, GPUI 100/100 (Slices A–G,
-  2026-12-22), fmt/clippy clean, plain + sandbox release builds and
-  bundle assembly passed; in-repo E2E harness 21/21 live. Rerun the
-  gate before citing counts after the next code change.
+- Last full Rust gate: browser 212/212, GPUI 102/102 (Slices A–G +
+  final-audit fixes, 2026-12-22), fmt/clippy clean, plain + sandbox
+  release builds and bundle assembly passed; in-repo E2E harness
+  21/21 live. Rerun the gate before citing counts after the next
+  code change.
 - Two untracked research files may exist locally
   (`docs/research/GUI_FRAMEWORK_COMPARISON.md`,
   `docs/research/PAINT_PATH_COMPARISON.md`); they are not part of the
