@@ -1,32 +1,36 @@
-//! Tarn Solid theme for the GPUI spike (light + dark), copied
-//! from Tarn's `browser-core` `Tokens` palettes and `ui` metrics
-//! (owner-directed code copy; snapshot top-level LICENSE
-//! authoritative). Raw color values live only in this file.
+//! Zen glass theme for the GPUI shell (light + dark).
 //!
-//! Tarn's Liquid Glass style needs its vendored GPUI's native
-//! backdrop painting (`window.paint_glass`), which gpui-kit does
-//! not expose; this shell uses Tarn's Solid style values verbatim
-//! (the opaque style in Tarn's own screenshots).
-
+//! Palettes are Zen's transparent-glass values (owner screenshots
+//! plus `desktop-dev` tokens): a dark translucent chrome; the
+//! sidebar and window ground are translucent dark tints over the
+//! desktop, the page ground is a deeper tint, and popovers are
+//! near-opaque dark panels. Raw values live only here. gpui-kit
+//! has no backdrop blur, so translucency is layered alpha fills
+//! over the window ground (documented deviation, GPUI_UI_REPLICATION §11).
+//!
+//! Zen metrics: urlbar 36 px pill, workspaces 30 px buttons.
+//! Toolbox padding 5-6 px; tab rows ~32 px; essentials tiles
+//! 32 px icon-only in the tab column.
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{rgba, App, Hsla};
 use tessera_browser::core::SpaceColor;
 
-/// Tarn chrome metrics (`crates/ui/src/theme.rs` +
-/// `crates/app/src/sidebar.rs`): toolbar height, floating
-/// sidebar card width/margin, tab row height, corner radii
-/// (small 6 / row 9 / group 12 / tile 14 / panel 12 / card 16).
-pub const TOOLBAR_HEIGHT: f32 = 46.;
-pub const SIDEBAR_WIDTH: f32 = 256.;
-pub const SIDEBAR_MARGIN: f32 = 6.;
-pub const TAB_ROW_HEIGHT: f32 = 30.;
-pub const RADIUS_ROW: f32 = 9.;
-pub const RADIUS_TILE: f32 = 14.;
+/// Zen chrome metrics.
+pub const TOOLBAR_HEIGHT: f32 = 44.;
+pub const SIDEBAR_WIDTH: f32 = 280.;
+#[allow(dead_code)] // kept for the floating-card geometry option.
+pub const SIDEBAR_MARGIN: f32 = 0.;
+pub const TAB_ROW_HEIGHT: f32 = 32.;
+pub const RADIUS_ROW: f32 = 8.;
+#[allow(dead_code)]
+pub const RADIUS_TILE: f32 = 10.;
 pub const RADIUS_PANEL: f32 = 12.;
-pub const HEADER_HEIGHT: f32 = 40.;
+pub const HEADER_HEIGHT: f32 = 32.;
+pub const URLBAR_HEIGHT: f32 = 36.;
+pub const WORKSPACE_BUTTON: f32 = 30.;
+pub const ESSENTIAL_TILE: f32 = 32.;
 
-/// Tarn profile colours (`PROFILE_COLORS` in `crates/ui/src/theme.rs`),
-/// reduced to Tessera's three Space colours.
+/// Space colours (Zen workspace accent dots; Tessera's three).
 fn profile_color(color: SpaceColor) -> u32 {
     match color {
         SpaceColor::Amber => 0xff9f0a,
@@ -35,39 +39,39 @@ fn profile_color(color: SpaceColor) -> u32 {
     }
 }
 
-/// Space colour dot (Tarn `space_mark`): the profile colour.
+/// Workspace dot colour: full colour when active, desaturated
+/// when inactive (Zen grayscale→colour workspace model is handled
+/// by the shell dimming inactive dots; this stays saturated).
 pub fn space_dot(color: SpaceColor) -> Hsla {
     rgba((profile_color(color) << 8) | 0xff).into()
 }
 
-/// Sidebar tint for a Space (Tarn
-/// `Theme::sidebar_tinted_gradient`): the sidebar ground mixed
-/// toward the Space colour (10% — Tarn's tint is a whisper over
-/// the sidebar gradient, not a wash). Pure; distinct per Space
-/// and per mode.
+/// Sidebar ground wash for a Space: the glass tint mixed toward
+/// the Space colour (Zen's themed toolbox), kept translucent.
 pub fn space_backdrop(color: SpaceColor, dark: bool) -> Hsla {
-    let ground = if dark { 0x131a24 } else { 0xf5f7fa };
+    let ground = if dark { 0x1c1a18 } else { 0xf4f4f6 };
     let tint = profile_color(color);
     let mix = |shift: u32| -> u32 {
         let g = (ground >> shift) & 0xff;
         let t = (tint >> shift) & 0xff;
-        (g * 90 + t * 10) / 100
+        (g * 88 + t * 12) / 100
     };
     let rgb = (mix(16) << 16) | (mix(8) << 8) | mix(0);
-    rgba((rgb << 8) | 0xff).into()
+    let alpha = if dark { 0x99 } else { 0xf2 };
+    rgba((rgb << 8) | alpha).into()
 }
 
-/// Page-area ground (`Tokens.page`).
+/// Page-area ground (deeper glass tint than the sidebar).
 pub fn page(dark: bool) -> Hsla {
-    rgba(if dark { 0x0d1218ff } else { 0xf8f9fbff }).into()
+    rgba(if dark { 0x2a2320b3 } else { 0xffffff }).into()
 }
 
-/// One Tarn palette, mapped onto `ThemeColor` fields by
-/// [`edit_roles`]. Values are Tarn `Tokens` verbatim.
-struct TarnRoles {
+/// One glass palette mapped onto `ThemeColor` fields.
+struct GlassRoles {
     backdrop: Hsla,
     sidebar: Hsla,
     panel: Hsla,
+    #[allow(dead_code)]
     panel_row: Hsla,
     control: Hsla,
     selected: Hsla,
@@ -84,64 +88,63 @@ struct TarnRoles {
     scrim: Hsla,
 }
 
-fn dark_roles() -> TarnRoles {
-    TarnRoles {
-        backdrop: rgba(0x0f141bff).into(),
-        sidebar: rgba(0x131a24ff).into(),
-        panel: rgba(0x121820ff).into(),
-        panel_row: rgba(0x1a222dff).into(),
-        control: rgba(0xb4cdeb17).into(),
-        selected: rgba(0xb4cdeb21).into(),
-        hover: rgba(0xb4cdeb10).into(),
-        pressed: rgba(0xb4cdeb24).into(),
-        hairline: rgba(0xb4cdeb17).into(),
-        sidebar_edge: rgba(0xb4cdeb14).into(),
-        lit: rgba(0xffffff17).into(),
-        text: rgba(0xe8eef5ff).into(),
-        muted: rgba(0xc8d3e0cc).into(),
-        faint: rgba(0xc8d3e0c2).into(),
-        accent: rgba(0x336ccdff).into(),
-        on_accent: rgba(0xffffffff).into(),
-        scrim: rgba(0x00000073).into(),
+fn dark_roles() -> GlassRoles {
+    GlassRoles {
+        backdrop: rgba(0x2a2320b3).into(),
+        sidebar: rgba(0x1c1a1899).into(),
+        panel: rgba(0x1c1b19f2).into(),
+        panel_row: rgba(0x2b2b33ff).into(),
+        control: rgba(0xffffff14).into(),
+        selected: rgba(0xffffff21).into(),
+        hover: rgba(0xffffff10).into(),
+        pressed: rgba(0xffffff24).into(),
+        hairline: rgba(0xffffff1a).into(),
+        sidebar_edge: rgba(0xffffff14).into(),
+        lit: rgba(0xffffff26).into(),
+        text: rgba(0xf2ede8ff).into(),
+        muted: rgba(0xc9bbaecc).into(),
+        faint: rgba(0xc9bbaeb3).into(),
+        accent: rgba(0xff8a5cff).into(),
+        on_accent: rgba(0x1c1a18ff).into(),
+        scrim: rgba(0x00000080).into(),
     }
 }
 
-fn light_roles() -> TarnRoles {
-    TarnRoles {
+fn light_roles() -> GlassRoles {
+    GlassRoles {
         backdrop: rgba(0xf1f4f7ff).into(),
-        sidebar: rgba(0xf5f7faff).into(),
-        panel: rgba(0xf4f6f9ff).into(),
+        sidebar: rgba(0xf4f4f6f2).into(),
+        panel: rgba(0xffffffff).into(),
         panel_row: rgba(0xffffffff).into(),
-        control: rgba(0x1428460d).into(),
-        selected: rgba(0x14284614).into(),
-        hover: rgba(0x1428460d).into(),
-        pressed: rgba(0x1428461f).into(),
-        hairline: rgba(0x1428461a).into(),
-        sidebar_edge: rgba(0x14284617).into(),
-        lit: rgba(0xffffffe6).into(),
-        text: rgba(0x0f1b28ff).into(),
-        muted: rgba(0x17263acc).into(),
-        faint: rgba(0x17263ab3).into(),
+        control: rgba(0x0000000d).into(),
+        selected: rgba(0x00000014).into(),
+        hover: rgba(0x0000000d).into(),
+        pressed: rgba(0x0000001f).into(),
+        hairline: rgba(0x0000001a).into(),
+        sidebar_edge: rgba(0x00000014).into(),
+        lit: rgba(0xffffffff).into(),
+        text: rgba(0x1c1c1eff).into(),
+        muted: rgba(0x3c3c43cc).into(),
+        faint: rgba(0x3c3c43b3).into(),
         accent: rgba(0x2563c4ff).into(),
         on_accent: rgba(0xffffffff).into(),
-        scrim: rgba(0x1428461f).into(),
+        scrim: rgba(0x00000040).into(),
     }
 }
 
-fn roles_for(mode: ThemeMode) -> TarnRoles {
+fn roles_for(mode: ThemeMode) -> GlassRoles {
     match mode {
         ThemeMode::Dark => dark_roles(),
         ThemeMode::Light => light_roles(),
     }
 }
 
-/// Writes one Tarn palette into the global theme. Callers must
-/// already have switched mode (see `Theme::update` docs).
-fn edit_roles(cx: &mut App, roles: TarnRoles) {
+/// Writes one glass palette into the global theme.
+fn edit_roles(cx: &mut App, roles: GlassRoles) {
     Theme::update(cx, |theme| {
         theme.background = roles.backdrop;
         theme.foreground = roles.text;
-        theme.popover = roles.panel_row;
+        theme.popover = roles.panel;
         theme.popover_foreground = roles.text;
         theme.sidebar = roles.sidebar;
         theme.sidebar_foreground = roles.text;
@@ -231,16 +234,15 @@ fn edit_roles(cx: &mut App, roles: TarnRoles) {
     });
 }
 
-/// Switches to `mode`'s registered config, then applies Tarn's
-/// Solid palette for that mode.
-pub fn apply_tarn(cx: &mut App, mode: ThemeMode) {
+/// Switches mode, then applies the Zen glass palette.
+pub fn apply_glass(cx: &mut App, mode: ThemeMode) {
     Theme::change(mode, None, cx);
     edit_roles(cx, roles_for(mode));
 }
 
-/// Applies the Tarn palette matching the system appearance.
-pub fn apply_system_tarn(cx: &mut App) {
+/// Applies the glass palette matching the system appearance.
+pub fn apply_system_glass(cx: &mut App) {
     Theme::sync_system_appearance(None, cx);
     let mode = Theme::global(cx).mode;
-    apply_tarn(cx, mode);
+    apply_glass(cx, mode);
 }

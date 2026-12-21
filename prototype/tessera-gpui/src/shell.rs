@@ -1497,6 +1497,12 @@ impl BrowserShell {
     /// and Today tab rows (30px), live download rows, and a 44px
     /// footer (downloads toggle, space dots, profile avatar).
     /// Space switching lives in the footer dots (Tarn `space_dots`).
+    /// Zen glass sidebar: flush full-height column (no floating
+    /// card, no margins) — window header row, search pill,
+    /// Essentials tiles (pinned apps, icon-only in the strip),
+    /// Space label, pinned separator hairline, tab rows, downloads
+    /// rows, spacer, footer (gear left, download toggle right,
+    /// workspace dots centred).
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         let active_space = self.session.spaces.get(self.session.active_space);
@@ -1507,103 +1513,247 @@ impl BrowserShell {
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .mt(px(crate::theme::SIDEBAR_MARGIN))
-            .mb(px(crate::theme::SIDEBAR_MARGIN))
-            .ml(px(crate::theme::SIDEBAR_MARGIN))
-            .mr(px(crate::theme::SIDEBAR_MARGIN))
+            .px(px(10.0))
+            .pt(px(6.0))
+            .pb(px(8.0))
             .gap_1()
-            .px(px(8.0))
             .text_size(px(13.0))
             .bg(sidebar_bg)
             .text_color(theme.sidebar_foreground)
-            .rounded(px(crate::theme::RADIUS_TILE))
-            .border_1()
+            .border_r_1()
             .border_color(theme.sidebar_border);
 
-        let space_title = active_space.map_or_else(String::new, |s| s.name.clone());
-        column = column.child(
-            h_flex()
-                .h(px(crate::theme::HEADER_HEIGHT))
-                .flex_none()
-                .items_center()
-                .gap_1()
-                .child(Self::toolbar_button(
-                    "sidebar-toggle",
-                    crate::tarn_icon::Icon::Sidebar,
-                    "Toggle sidebar",
-                    false,
-                    cx,
-                    |this, _window, cx| {
-                        this.toggle_sidebar();
-                        cx.notify();
-                    },
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .child(space_title),
-                        ),
-                )
-                .child(Self::toolbar_button(
-                    "sidebar-new-tab",
-                    crate::tarn_icon::Icon::Plus,
-                    "New tab",
-                    false,
-                    cx,
-                    |this, window, cx| {
+        // Header row: menu, workspace dots (grayscale→colour is
+        // the dot alpha: active full, inactive dimmed), nav.
+        let can_back = self.session.can_go_back();
+        let can_forward = self.session.can_go_forward();
+        let mut header = h_flex()
+            .h(px(crate::theme::HEADER_HEIGHT))
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(Self::toolbar_button(
+                "sidebar-menu",
+                crate::tarn_icon::Icon::Ellipsis,
+                "Menu",
+                false,
+                cx,
+                |this, window, cx| {
+                    let was_editing = this.omnibox_editing;
+                    this.session
+                        .navigate_active("tessera://settings".to_owned());
+                    if was_editing {
+                        this.leave_omnibox(window, cx);
+                    }
+                    this.reconcile_engine();
+                    this.sync_omnibox_to_active_tab(window, cx);
+                    this.sync_engine_host_focus();
+                    cx.notify();
+                },
+            ));
+        for (space_index, space) in self.session.spaces.iter().enumerate() {
+            let is_current = space_index == self.session.active_space;
+            let mut dot = crate::theme::space_dot(space.color);
+            if !is_current {
+                dot.a *= 0.45;
+            }
+            header = header.child(
+                div()
+                    .id(format!("space-dot-{}", space.id))
+                    .size(px(crate::theme::WORKSPACE_BUTTON))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(crate::theme::RADIUS_ROW))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
                         let was_editing = this.omnibox_editing;
-                        this.new_tab();
+                        this.switch_space(space_index);
                         this.sync_omnibox_to_active_tab(window, cx);
                         if was_editing {
                             this.leave_omnibox(window, cx);
                         }
                         this.sync_engine_host_focus();
                         cx.notify();
-                    },
-                )),
+                    }))
+                    .child(div().size(px(8.0)).rounded_full().bg(dot)),
+            );
+        }
+        header = header
+            .child(div().flex_1())
+            .child(Self::toolbar_button(
+                "go-back",
+                crate::tarn_icon::Icon::Back,
+                "Back",
+                !can_back,
+                cx,
+                |this, window, cx| {
+                    if this.go_back() {
+                        this.sync_omnibox_to_active_tab(window, cx);
+                    }
+                    cx.notify();
+                },
+            ))
+            .child(Self::toolbar_button(
+                "go-forward",
+                crate::tarn_icon::Icon::Forward,
+                "Forward",
+                !can_forward,
+                cx,
+                |this, window, cx| {
+                    if this.go_forward() {
+                        this.sync_omnibox_to_active_tab(window, cx);
+                    }
+                    cx.notify();
+                },
+            ))
+            .child(Self::toolbar_button(
+                "reload-tab",
+                crate::tarn_icon::Icon::Reload,
+                "Reload",
+                false,
+                cx,
+                |this, _window, cx| {
+                    this.reload_active();
+                    cx.notify();
+                },
+            ));
+        column = column.child(header);
+
+        // Search pill (Zen urlbar in the sidebar column).
+        column = column.child(
+            div()
+                .id("sidebar-search-pill")
+                .h(px(crate::theme::URLBAR_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(12.0))
+                .rounded(px(10.0))
+                .bg(theme.muted)
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.border_color(theme.ring))
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.focus_omnibox(window, cx);
+                }))
+                .child(crate::tarn_icon::icon(
+                    crate::tarn_icon::Icon::Search,
+                    crate::tarn_icon::ICON,
+                    theme.muted_foreground.into(),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            if self.dark_mode {
+                                "Search with Google or enter address"
+                            } else {
+                                "Search or enter address"
+                            }
+                            .to_owned(),
+                        ),
+                ),
         );
 
         if let Some(space) = active_space {
             let (pinned_ids, today_ids) = sidebar_sections(space);
             let has_pinned = !pinned_ids.is_empty();
-            if has_pinned {
-                column = column.child(
-                    div()
-                        .px_2()
-                        .pt_2()
-                        .text_size(px(11.0))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme.muted_foreground)
-                        .child("Pinned"),
-                );
-            }
-            let mut seen_today_header = false;
             let space_color = space.color;
+
+            // Essentials tiles: pinned tabs as icon-only tiles in a
+            // 32px strip (Zen `zen-tabs-essential-glance`).
+            if has_pinned {
+                let mut tiles = h_flex()
+                    .h(px(crate::theme::ESSENTIAL_TILE))
+                    .flex_none()
+                    .gap_1();
+                for tab_id in &pinned_ids {
+                    if let Some(tab) = space.tabs.iter().find(|t| t.id == *tab_id) {
+                        let tid = tab.id;
+                        let is_active = Some(tid) == space.active_tab().map(|a| a.id);
+                        let mut tile_bg = crate::theme::space_dot(space_color);
+                        tile_bg.a = 0.25;
+                        let initial = tab
+                            .title
+                            .trim()
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().collect::<String>())
+                            .unwrap_or_default();
+                        tiles = tiles.child(
+                            div()
+                                .id(format!("ess-{tid}"))
+                                .size(px(crate::theme::ESSENTIAL_TILE))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(crate::theme::RADIUS_ROW))
+                                .cursor_pointer()
+                                .when(is_active, |this| {
+                                    this.bg(tile_bg).border_1().border_color(theme.border)
+                                })
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    let was_editing = this.omnibox_editing;
+                                    if this.activate_tab_by_id(tid) {
+                                        this.sync_omnibox_to_active_tab(window, cx);
+                                        if was_editing {
+                                            this.leave_omnibox(window, cx);
+                                        }
+                                        this.sync_engine_host_focus();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(crate::theme::space_dot(space_color))
+                                        .child(initial),
+                                ),
+                        );
+                    }
+                }
+                column = column.child(tiles);
+            }
+
+            // Space label (Zen workspace name above its tabs).
+            column = column.child(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .child(space.name.clone()),
+            );
+
+            // Pinned rows + hairline separator + Today rows.
+            let mut seen_separator = !has_pinned;
             let ordered_tabs: Vec<&tessera_browser::core::Tab> = pinned_ids
                 .iter()
                 .chain(today_ids.iter())
                 .filter_map(|id| space.tabs.iter().find(|tab| tab.id == *id))
                 .collect();
             for tab in ordered_tabs {
-                if tab.pinned && has_pinned {
-                } else if !seen_today_header {
-                    seen_today_header = true;
+                if !tab.pinned && !seen_separator {
+                    seen_separator = true;
                     column = column.child(
                         div()
-                            .px_2()
-                            .pt_2()
-                            .text_size(px(11.0))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("Today"),
+                            .h(px(1.0))
+                            .mx(px(10.0))
+                            .my(px(4.0))
+                            .flex_none()
+                            .bg(theme.border),
                     );
                 }
                 let is_active = Some(tab.id) == space.active_tab().map(|active| active.id);
@@ -1625,14 +1775,14 @@ impl BrowserShell {
                         .flex_none()
                         .items_center()
                         .gap_2()
-                        .px(px(6.0))
+                        .px(px(8.0))
                         .rounded(px(crate::theme::RADIUS_ROW))
                         .cursor_pointer()
                         .when(is_active, |this| {
                             this.bg(theme.sidebar_primary)
                                 .text_color(theme.sidebar_primary_foreground)
                                 .border_1()
-                                .border_color(theme.list_active_border)
+                                .border_color(theme.border)
                         })
                         .hover(|style| style.bg(theme.sidebar_accent))
                         .on_click(cx.listener(move |this, _event, window, cx| {
@@ -1793,122 +1943,51 @@ impl BrowserShell {
 
         column = column.child(div().flex_1());
 
-        let mut footer = h_flex()
-            .h(px(44.0))
-            .flex_none()
-            .items_center()
-            .px_1()
-            .child(Self::toolbar_button(
-                "footer-downloads",
-                crate::tarn_icon::Icon::FileDown,
-                "Downloads",
-                false,
-                cx,
-                |this, _window, cx| {
-                    this.downloads_visible = !this.downloads_visible;
-                    cx.notify();
-                },
-            ));
-        let mut dots = h_flex().items_center().gap_1();
-        for (space_index, space) in self.session.spaces.iter().enumerate() {
-            let is_current = space_index == self.session.active_space;
-            let dot_color = if is_current {
-                crate::theme::space_dot(space.color)
-            } else {
-                theme.muted_foreground
-            };
-            dots = dots.child(
-                div()
-                    .id(format!("space-dot-{}", space.id))
-                    .h(px(20.0))
-                    .px(px(3.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(crate::theme::RADIUS_ROW))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.sidebar_accent))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
+        // Zen footer: settings gear left, downloads toggle right.
+        column.child(
+            h_flex()
+                .h(px(32.0))
+                .flex_none()
+                .items_center()
+                .child(Self::toolbar_button(
+                    "footer-settings",
+                    crate::tarn_icon::Icon::Gear,
+                    "Settings",
+                    false,
+                    cx,
+                    |this, window, cx| {
                         let was_editing = this.omnibox_editing;
-                        this.switch_space(space_index);
-                        this.sync_omnibox_to_active_tab(window, cx);
+                        this.session
+                            .navigate_active("tessera://settings".to_owned());
                         if was_editing {
                             this.leave_omnibox(window, cx);
                         }
+                        this.reconcile_engine();
+                        this.sync_omnibox_to_active_tab(window, cx);
                         this.sync_engine_host_focus();
                         cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(if is_current { 16.0 } else { 6.0 }))
-                            .h(px(6.0))
-                            .rounded(px(3.0))
-                            .bg(dot_color),
-                    ),
-            );
-        }
-        footer = footer.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(dots),
-        );
-        let avatar_initial = active_space.map_or_else(String::new, |s| {
-            s.name
-                .trim()
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().collect::<String>())
-                .unwrap_or_default()
-        });
-        let avatar_color =
-            active_space.map_or(theme.muted_foreground, |s| crate::theme::space_dot(s.color));
-        footer = footer.child(
-            div()
-                .id("footer-profile")
-                .flex_shrink_0()
-                .size(px(30.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    let was_editing = this.omnibox_editing;
-                    this.session
-                        .navigate_active("tessera://settings".to_owned());
-                    if was_editing {
-                        this.leave_omnibox(window, cx);
-                    }
-                    this.reconcile_engine();
-                    this.sync_omnibox_to_active_tab(window, cx);
-                    this.sync_engine_host_focus();
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .size(px(22.0))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.0))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(avatar_color)
-                        .border_1()
-                        .border_color(avatar_color)
-                        .child(avatar_initial),
-                ),
-        );
-        column.child(footer)
+                    },
+                ))
+                .child(div().flex_1())
+                .child(Self::toolbar_button(
+                    "footer-downloads",
+                    crate::tarn_icon::Icon::FileDown,
+                    "Downloads",
+                    false,
+                    cx,
+                    |this, _window, cx| {
+                        this.downloads_visible = !this.downloads_visible;
+                        cx.notify();
+                    },
+                )),
+        )
     }
 
-    /// Tarn origin chip (`toolbar::origin_chip` + `render_classic`):
-    /// a pill field — shield button, centred host, star button —
-    /// max 560pt wide. Editing swaps the host for the input and
-    /// lists ranked suggestions below it; clicking a suggestion
-    /// navigates exactly like Enter on that text.
+    /// Zen urlbar surface: editing shows the shared input with
+    /// ranked suggestions below; the idle pill is the Zen
+    /// single-toolbar chip. (M2 replaces this with the floating
+    /// command bar; kept live so suggestions stay testable.)
+    #[allow(dead_code)]
     fn render_omnibox(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         if self.omnibox_editing {
@@ -2372,7 +2451,6 @@ impl BrowserShell {
         };
         div()
             .flex_1()
-            .m(px(crate::theme::SIDEBAR_MARGIN))
             .rounded(px(crate::theme::RADIUS_PANEL))
             .border_1()
             .border_color(theme.border)
@@ -2472,9 +2550,6 @@ impl Render for BrowserShell {
             // Space tint lives on the sidebar card only.
             (theme.background, theme.foreground)
         };
-        let can_back = self.session.can_go_back();
-        let can_forward = self.session.can_go_forward();
-
         let mut body = h_flex().flex_1().min_h_0();
         if self.sidebar_visible {
             body = body.child(self.render_sidebar(cx).into_any_element());
@@ -2553,118 +2628,65 @@ impl Render for BrowserShell {
             .bg(background)
             .text_color(foreground)
             .child(
-                // Tarn `render_classic`: 46px bar over the backdrop,
-                // nav buttons left in a flex_1 side, origin chip
-                // centred (max 560), actions right in a flex_1 side.
+                // Zen single-toolbar strip: the sidebar owns
+                // search (M2 command bar), so this strip only
+                // carries the sidebar toggle when hidden plus
+                // find/settings actions.
                 h_flex()
-                    // min_h, not h: while editing, the centred
-                    // column is chip + suggestion panel (taller
-                    // than 46px); a fixed height centred it and
-                    // clipped the input at the window top. Growing
-                    // pushes the page down, like the prompt strip.
                     .min_h(px(crate::theme::TOOLBAR_HEIGHT))
                     .flex_none()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .px_2()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .items_center()
-                            .gap_1()
-                            .child(Self::toolbar_button(
-                                "go-back",
-                                crate::tarn_icon::Icon::Back,
-                                "Back",
-                                !can_back,
-                                cx,
-                                |this, window, cx| {
-                                    if this.go_back() {
-                                        this.sync_omnibox_to_active_tab(window, cx);
-                                    }
-                                    cx.notify();
-                                },
-                            ))
-                            .child(Self::toolbar_button(
-                                "go-forward",
-                                crate::tarn_icon::Icon::Forward,
-                                "Forward",
-                                !can_forward,
-                                cx,
-                                |this, window, cx| {
-                                    if this.go_forward() {
-                                        this.sync_omnibox_to_active_tab(window, cx);
-                                    }
-                                    cx.notify();
-                                },
-                            ))
-                            .child(Self::toolbar_button(
-                                "reload-tab",
-                                crate::tarn_icon::Icon::Reload,
-                                "Reload",
-                                false,
-                                cx,
-                                |this, _window, cx| {
-                                    this.reload_active();
-                                    cx.notify();
-                                },
-                            )),
-                    )
+                    .when(!self.sidebar_visible, |this| {
+                        this.child(Self::toolbar_button(
+                            "toggle-sidebar",
+                            crate::tarn_icon::Icon::Sidebar,
+                            "Toggle sidebar",
+                            false,
+                            cx,
+                            |this, _window, cx| {
+                                this.toggle_sidebar();
+                                cx.notify();
+                            },
+                        ))
+                    })
                     .child(
                         div()
                             .w(px(560.0))
                             .flex_none()
                             .child(self.render_omnibox(cx)),
                     )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .items_center()
-                            .justify_end()
-                            .gap_1()
-                            .when(!self.sidebar_visible, |this| {
-                                this.child(Self::toolbar_button(
-                                    "toggle-sidebar",
-                                    crate::tarn_icon::Icon::Sidebar,
-                                    "Toggle sidebar",
-                                    false,
-                                    cx,
-                                    |this, _window, cx| {
-                                        this.toggle_sidebar();
-                                        cx.notify();
-                                    },
-                                ))
-                            })
-                            .child(Self::toolbar_button(
-                                "toggle-find",
-                                crate::tarn_icon::Icon::Search,
-                                "Find",
-                                false,
-                                cx,
-                                |this, window, cx| {
-                                    this.toggle_find(window, cx);
-                                },
-                            ))
-                            .child(Self::toolbar_button(
-                                "open-settings",
-                                crate::tarn_icon::Icon::Gear,
-                                "Settings",
-                                false,
-                                cx,
-                                |this, window, cx| {
-                                    let was_editing = this.omnibox_editing;
-                                    this.session
-                                        .navigate_active("tessera://settings".to_owned());
-                                    if was_editing {
-                                        this.leave_omnibox(window, cx);
-                                    }
-                                    this.reconcile_engine();
-                                    this.sync_omnibox_to_active_tab(window, cx);
-                                    this.sync_engine_host_focus();
-                                    cx.notify();
-                                },
-                            )),
-                    ),
+                    .child(div().flex_1())
+                    .child(Self::toolbar_button(
+                        "toggle-find",
+                        crate::tarn_icon::Icon::Search,
+                        "Find",
+                        false,
+                        cx,
+                        |this, window, cx| {
+                            this.toggle_find(window, cx);
+                        },
+                    ))
+                    .child(Self::toolbar_button(
+                        "open-settings",
+                        crate::tarn_icon::Icon::Gear,
+                        "Settings",
+                        false,
+                        cx,
+                        |this, window, cx| {
+                            let was_editing = this.omnibox_editing;
+                            this.session
+                                .navigate_active("tessera://settings".to_owned());
+                            if was_editing {
+                                this.leave_omnibox(window, cx);
+                            }
+                            this.reconcile_engine();
+                            this.sync_omnibox_to_active_tab(window, cx);
+                            this.sync_engine_host_focus();
+                            cx.notify();
+                        },
+                    )),
             )
             .child(self.render_prompt_strip(cx).into_any_element())
             .child(self.render_find_bar(cx).into_any_element())
