@@ -1582,6 +1582,7 @@ mod tests {
             default_tabs: vec![],
             default_active_tab: 0,
             active_space: 0,
+            closed_tabs: std::collections::VecDeque::new(),
             split: None,
             split_focus: None,
             engine_name: "CEF",

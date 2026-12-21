@@ -15,7 +15,7 @@ pub mod shields;
 pub mod storage;
 pub mod vault;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use settings::Settings;
@@ -808,6 +808,20 @@ impl Space {
     }
 }
 
+/// One closed tab remembered for reopen (Slice C1): the least
+/// needed to restore it — URL, title, home area (area index at
+/// close time), pinned flag. History/scroll are not restored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
+    pub area: usize,
+    pub pinned: bool,
+}
+
+/// Cap for the reopen stack (oldest evicted first).
+pub const MAX_CLOSED_TABS: usize = 20;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     /// Named Spaces only (default area is NOT a Space). Area indices:
@@ -823,6 +837,9 @@ pub struct Session {
     /// `spaces[k - 1]`. (Name kept for blob/call-site continuity; the
     /// meaning changed from named index to area index in blob v4.)
     pub active_space: usize,
+    /// Recently closed tabs for Ctrl+Shift+T reopen (Slice C1).
+    /// Memory-only: never serialized, private tabs never recorded.
+    pub closed_tabs: VecDeque<ClosedTab>,
     /// Split view for the active space (R4b). None when not splitting.
     pub split: Option<SplitTree>,
     /// Tab with keyboard focus inside a split (first leaf when unset).
@@ -839,6 +856,7 @@ impl Session {
             default_tabs: vec![Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), "CEF")],
             default_active_tab: 0,
             active_space: 0,
+            closed_tabs: VecDeque::new(),
             split: None,
             split_focus: None,
             engine_name: "CEF",
@@ -1358,6 +1376,9 @@ impl Session {
             let tab = tabs.get(index)?;
             (tab.id, tabs.len() == 1)
         };
+        if let Some(tab) = self.tab_by_id(closed_id) {
+            Self::record_closed_tab(&mut self.closed_tabs, &tab, area);
+        }
         self.remove_from_split(closed_id);
         if only {
             let engine_name = self.engine_name;
@@ -1389,12 +1410,38 @@ impl Session {
         Some(title)
     }
 
+    /// Remember a just-closed tab for reopen (memory-only).
+    /// Private tabs and untouched New Tab pages are never recorded
+    /// (F21: a private tab must not resurface via Ctrl+Shift+T; an
+    /// empty newtab dupe would just reopen noise).
+    fn record_closed_tab(closed: &mut VecDeque<ClosedTab>, tab: &Tab, area: usize) {
+        if tab.private || tab.url.is_empty() {
+            return;
+        }
+        if tab.url == NEWTAB_URL && tab.history.len() <= 1 {
+            return;
+        }
+        closed.push_back(ClosedTab {
+            url: tab.url.clone(),
+            title: tab.title.clone(),
+            area,
+            pinned: tab.pinned,
+        });
+        while closed.len() > MAX_CLOSED_TABS {
+            closed.pop_front();
+        }
+    }
+
     /// Closes a tab by id in any area (page-initiated `window.close()`).
     /// Closing an area's only tab replaces it with a fresh New Tab,
     /// mirroring `close_tab`. Returns the closed tab's title.
     pub fn close_tab_by_id(&mut self, id: u64) -> Option<String> {
         self.remove_from_split(id);
-        if self.default_tabs.iter().any(|tab| tab.id == id) {
+        let area = self.area_index_of_tab(id)?;
+        if let Some(tab) = self.tab_by_id(id) {
+            Self::record_closed_tab(&mut self.closed_tabs, &tab, area);
+        }
+        if area == 0 {
             return Self::close_tab_in(
                 &mut self.default_tabs,
                 &mut self.default_active_tab,
@@ -1402,12 +1449,83 @@ impl Session {
                 self.engine_name,
             );
         }
-        let named = self
-            .spaces
-            .iter()
-            .position(|space| space.tabs.iter().any(|tab| tab.id == id))?;
-        let space = &mut self.spaces[named];
+        let space = &mut self.spaces[area - 1];
         Self::close_tab_in(&mut space.tabs, &mut space.active_tab, id, self.engine_name)
+    }
+
+    /// Reopen the most recently closed tab (Ctrl+Shift+T): pops the
+    /// stack, restores URL/title/pin, and selects the tab in its
+    /// home area — falling back to the default area (or the first
+    /// named area on legacy profiles) when that area was deleted.
+    /// Returns the new tab id (`None` when the stack is empty).
+    pub fn reopen_closed_tab(&mut self) -> Option<u64> {
+        let closed = self.closed_tabs.pop_back()?;
+        let target = if self.area_tabs(closed.area).is_some() {
+            closed.area
+        } else if self.default_area_enabled() {
+            0
+        } else {
+            1
+        };
+        let id = self.open_tab_in_area(closed.url.clone(), target, false)?;
+        if let Some(tab) = self.tab_mut_by_id(id) {
+            tab.pinned = closed.pinned;
+            if !closed.title.is_empty() {
+                tab.title = closed.title.clone();
+            }
+        }
+        self.active_space = target;
+        if let Some(tabs) = self.area_tabs(target) {
+            if let Some(index) = tabs.iter().position(|tab| tab.id == id) {
+                self.set_active_tab_idx_for_area(target, index);
+            }
+        }
+        Some(id)
+    }
+
+    /// Duplicates a tab in its own area (Slice C2): same URL,
+    /// title, pin, and privacy as the source. The copy is selected
+    /// (same-area duplicate semantics via `open_tab_in_area`).
+    pub fn duplicate_tab(&mut self, tab_id: u64) -> Option<u64> {
+        let tab = self.tab_by_id(tab_id)?;
+        let area = self.area_index_of_tab(tab_id)?;
+        let id = self.open_tab_in_area(tab.url.clone(), area, tab.private)?;
+        if let Some(copy) = self.tab_mut_by_id(id) {
+            copy.pinned = tab.pinned;
+            copy.title = tab.title.clone();
+        }
+        Some(id)
+    }
+
+    /// Closes every other tab in `area` except `keep_tab_id` and
+    /// public tabs that are pinned or in the split tree. Private
+    /// tabs are never closed implicitly (only an explicit close of
+    /// that tab destroys a private tab). Closed tabs enter the
+    /// reopen stack via `close_tab_by_id`. Returns the close count.
+    pub fn close_other_tabs(&mut self, area: usize, keep_tab_id: u64) -> usize {
+        let tabs = self.area_tabs(area).unwrap_or_default();
+        if !tabs.iter().any(|tab| tab.id == keep_tab_id) {
+            return 0;
+        }
+        let split_leaves: std::collections::HashSet<u64> = self
+            .split
+            .as_ref()
+            .map(|tree| tree.leaves().into_iter().collect())
+            .unwrap_or_default();
+        let candidates: Vec<u64> = tabs
+            .iter()
+            .filter(|tab| {
+                tab.id != keep_tab_id
+                    && !tab.pinned
+                    && !tab.private
+                    && !split_leaves.contains(&tab.id)
+            })
+            .map(|tab| tab.id)
+            .collect();
+        candidates
+            .iter()
+            .filter(|&&id| self.close_tab_by_id(id).is_some())
+            .count()
     }
 
     pub fn cycle_tab(&mut self, forward: bool) {
@@ -2062,6 +2180,7 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
         default_tabs,
         default_active_tab,
         active_space: active_area,
+        closed_tabs: VecDeque::new(),
         split,
         split_focus,
         engine_name: "CEF",
@@ -3633,6 +3752,125 @@ mod tests {
         let blob4 = r#"{"v":4,"active_space":18446744073709551615,"default":{"active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]},"spaces":[]}"#;
         let restored4 = restore_session(blob4).expect("huge v4 active restores clamped");
         assert_eq!(restored4.active_area(), 0);
+    }
+
+    #[test]
+    fn reopen_restores_url_title_pin_and_area() {
+        let mut session = Session::starter();
+        let id = session.new_tab_with_url("https://example.org/p".to_owned(), false);
+        assert_eq!(session.toggle_pinned(id), Some(true));
+        assert!(session.close_tab_by_id(id).is_some());
+        let reopened = session.reopen_closed_tab().expect("reopens");
+        let tab = session.tab_by_id(reopened).expect("restored tab");
+        assert_eq!(tab.url, "https://example.org/p");
+        assert_eq!(tab.title, "example.org");
+        assert!(tab.pinned, "pin restored");
+        assert!(!tab.private);
+        assert_eq!(session.active_area(), 0);
+        assert_eq!(session.active_tab().map(|t| t.id), Some(reopened));
+        assert_eq!(session.reopen_closed_tab(), None, "stack drained");
+    }
+
+    #[test]
+    fn reopen_never_records_private_or_blank_newtab() {
+        let mut session = Session::starter();
+        let private_id = session.new_private_tab();
+        assert!(session.close_tab_by_id(private_id).is_some());
+        assert!(session.closed_tabs.is_empty(), "private never recorded");
+        // Closing the untouched New Tab (only tab) records nothing.
+        let newtab_id = session.default_tabs[0].id;
+        assert!(session.close_tab_by_id(newtab_id).is_some());
+        assert!(session.closed_tabs.is_empty(), "blank newtab dupe skipped");
+        assert_eq!(session.reopen_closed_tab(), None);
+    }
+
+    #[test]
+    fn reopen_stack_evicts_oldest_beyond_cap() {
+        let mut session = Session::starter();
+        let mut ids = Vec::new();
+        for i in 0..25 {
+            ids.push(session.new_tab_with_url(format!("https://example.com/{i}"), false));
+        }
+        for id in &ids {
+            assert!(session.close_tab_by_id(*id).is_some());
+        }
+        assert_eq!(session.closed_tabs.len(), MAX_CLOSED_TABS);
+        let reopened = session.reopen_closed_tab().expect("reopens newest");
+        assert_eq!(
+            session.tab_by_id(reopened).expect("tab").url,
+            "https://example.com/24",
+            "most recent close reopens first (LIFO)"
+        );
+    }
+
+    #[test]
+    fn reopen_deleted_area_falls_back_to_default() {
+        let mut session = Session::starter();
+        let area = session.create_space("Research").expect("creates");
+        session.switch_space(area);
+        let id = session.new_tab_with_url("https://example.com/gone".to_owned(), false);
+        session.switch_space(0);
+        assert!(session.close_tab_by_id(id).is_some());
+        assert!(session.delete_space(area), "named area deletable");
+        let reopened = session.reopen_closed_tab().expect("reopens in default");
+        assert_eq!(session.active_area(), 0);
+        assert_eq!(session.area_index_of_tab(reopened), Some(0));
+        assert_eq!(
+            session.tab_by_id(reopened).expect("tab").url,
+            "https://example.com/gone"
+        );
+    }
+
+    #[test]
+    fn close_other_tabs_protects_pinned_private_and_split() {
+        let mut session = Session::starter();
+        let keep = session.new_tab_with_url("https://example.com/keep".to_owned(), false);
+        let closable = session.new_tab_with_url("https://example.com/a".to_owned(), false);
+        let pinned = session.new_tab_with_url("https://example.com/b".to_owned(), false);
+        assert_eq!(session.toggle_pinned(pinned), Some(true));
+        let split_tab = session.new_tab_with_url("https://example.com/c".to_owned(), false);
+        let private_id = session.new_private_tab();
+        let mut tree = SplitTree::new(keep);
+        assert!(tree.add_right(keep, split_tab));
+        session.split = Some(tree);
+        // The starter New Tab also closes (plain, unpinned) but is
+        // not recorded (blank-newtab rule) — count is 2, stack is 1.
+        assert_eq!(
+            session.close_other_tabs(0, keep),
+            2,
+            "only plain tabs close"
+        );
+        assert!(session.tab_by_id(closable).is_none());
+        assert!(session.tab_by_id(pinned).is_some(), "pinned protected");
+        assert!(
+            session.tab_by_id(split_tab).is_some(),
+            "split leaf protected"
+        );
+        assert!(session.tab_by_id(private_id).is_some(), "private protected");
+        assert_eq!(session.closed_tabs.len(), 1, "closed tab is reopenable");
+        // Unknown keep id / area: nothing closes.
+        assert_eq!(session.close_other_tabs(0, u64::MAX), 0);
+        assert_eq!(session.close_other_tabs(99, keep), 0);
+    }
+
+    #[test]
+    fn duplicate_tab_keeps_url_title_pin_and_privacy() {
+        let mut session = Session::starter();
+        let id = session.new_tab_with_url("https://example.com/dup".to_owned(), false);
+        assert_eq!(session.toggle_pinned(id), Some(true));
+        let copy = session.duplicate_tab(id).expect("duplicates");
+        assert_ne!(copy, id);
+        let tab = session.tab_by_id(copy).expect("copy");
+        assert_eq!(tab.url, "https://example.com/dup");
+        assert!(tab.pinned);
+        assert!(!tab.private);
+        assert_eq!(session.area_index_of_tab(copy), Some(0));
+        assert_eq!(session.active_tab().map(|t| t.id), Some(copy));
+        // Private source duplicates stay private.
+        let private_id = session.new_private_tab();
+        let private_copy = session.duplicate_tab(private_id).expect("duplicates");
+        assert!(session.tab_by_id(private_copy).expect("copy").private);
+        assert_eq!(session.duplicate_tab(u64::MAX), None);
     }
 
     #[test]

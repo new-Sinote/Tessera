@@ -6,8 +6,8 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext, Context, InteractiveElement, ParentElement, StatefulInteractiveElement,
-    Styled, WindowControlArea,
+    div, px, AppContext, Context, InteractiveElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, WindowControlArea,
 };
 use tessera_browser::engine::Engine;
 
@@ -467,6 +467,7 @@ impl BrowserShell {
                     .pr(px(4.0))
                     .rounded(px(crate::theme::RADIUS_ROW))
                     .cursor_pointer()
+                    .when(tab.discarded, |this| this.opacity(0.55))
                     .when(is_active, |this| {
                         this.bg(gpui_kit::rgba(crate::theme::SURFACE_TAB_ACTIVE))
                             .text_color(theme.sidebar_primary_foreground)
@@ -545,6 +546,21 @@ impl BrowserShell {
                         },
                     );
                 }
+                // Middle-click closes the tab (Slice C2).
+                tab_row = tab_row.on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        let was_editing = this.omnibox_editing;
+                        this.close_tab_by_id(tab_id);
+                        this.sync_omnibox_to_active_tab(window, cx);
+                        if was_editing {
+                            this.leave_omnibox(window, cx);
+                        }
+                        this.sync_engine_host_focus();
+                        cx.notify();
+                    }),
+                );
                 column = column.child(tab_row);
             }
 

@@ -396,6 +396,7 @@ pub enum ShellShortcut {
     Print,
     CloseFind,
     NewPrivateTab,
+    ReopenClosedTab,
 }
 
 impl ShellShortcut {
@@ -426,6 +427,7 @@ impl ShellShortcut {
                 VK_TAB if shift => Some(Self::PrevTab),
                 VK_TAB => Some(Self::NextTab),
                 VK_N if shift => Some(Self::NewPrivateTab),
+                VK_T if shift => Some(Self::ReopenClosedTab),
                 VK_L => Some(Self::FocusOmnibox),
                 VK_T => Some(Self::NewTab),
                 VK_W => Some(Self::CloseTab),
@@ -828,6 +830,15 @@ mod tests {
         assert_eq!(
             ShellShortcut::from_virtual_key(true, false, false, 0x50),
             Some(ShellShortcut::Print)
+        );
+        // Ctrl+Shift+T reopens; plain Ctrl+T still opens a new tab.
+        assert_eq!(
+            ShellShortcut::from_virtual_key(true, false, true, 0x54),
+            Some(ShellShortcut::ReopenClosedTab)
+        );
+        assert_eq!(
+            ShellShortcut::from_virtual_key(true, false, false, 0x54),
+            Some(ShellShortcut::NewTab)
         );
         assert_eq!(
             ShellShortcut::from_virtual_key(true, false, false, 0x30),

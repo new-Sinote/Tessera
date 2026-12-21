@@ -101,6 +101,8 @@ actions!(
         CyclePane,
         /// Close find (Esc while find is open).
         CloseFindAction,
+        /// Reopen the most recently closed tab (Ctrl+Shift+T).
+        ReopenClosedTab,
     ]
 );
 
@@ -207,6 +209,8 @@ pub(crate) enum ContextMenuChoice {
     ToggleSplit,
     MoveTabToArea(usize),
     OpenLinkInArea(usize),
+    DuplicateTab,
+    CloseOtherTabs,
     FillSaved,
     GenerateFill,
     SaveSignIn,
@@ -228,6 +232,8 @@ impl ContextMenuChoice {
             Self::ToggleSplit => "Open in split view",
             Self::MoveTabToArea(_) => "Move tab to workspace",
             Self::OpenLinkInArea(_) => "Open link in workspace",
+            Self::DuplicateTab => "Duplicate Tab",
+            Self::CloseOtherTabs => "Close Other Tabs",
             Self::FillSaved => "Fill saved sign-in",
             Self::GenerateFill => "Generate password & fill",
             Self::SaveSignIn => "Save sign-in",
@@ -259,6 +265,8 @@ fn context_menu_rows(
         ContextMenuChoice::Reload,
         ContextMenuChoice::TogglePin,
         ContextMenuChoice::ToggleSplit,
+        ContextMenuChoice::DuplicateTab,
+        ContextMenuChoice::CloseOtherTabs,
     ];
     if has_link {
         rows.push(ContextMenuChoice::OpenLink);
@@ -1064,6 +1072,7 @@ impl BrowserShell {
             KeyBinding::new("ctrl-0", ZoomReset, Some("BrowserShell")),
             KeyBinding::new("ctrl-p", PrintPage, Some("BrowserShell")),
             KeyBinding::new("ctrl-shift-n", NewPrivateWindow, Some("BrowserShell")),
+            KeyBinding::new("ctrl-shift-t", ReopenClosedTab, Some("BrowserShell")),
             KeyBinding::new("f6", CyclePane, Some("BrowserShell")),
             KeyBinding::new("alt-left", GoBack, Some("BrowserShell")),
             KeyBinding::new("alt-right", GoForward, Some("BrowserShell")),
@@ -2368,6 +2377,9 @@ impl BrowserShell {
             ShellShortcut::Print => {
                 self.print_active();
             }
+            ShellShortcut::ReopenClosedTab => {
+                self.reopen_closed_tab(window, cx);
+            }
         }
         cx.notify();
     }
@@ -2610,6 +2622,20 @@ impl BrowserShell {
                 }
                 None
             }
+            ContextMenuChoice::DuplicateTab => {
+                if self.duplicate_tab(tab_id).is_some() {
+                    // Duplicate lands selected in its own area.
+                    self.sync_omnibox_to_active_tab(window, cx);
+                    self.sync_engine_host_focus();
+                }
+                None
+            }
+            ContextMenuChoice::CloseOtherTabs => {
+                self.close_other_tabs_for(tab_id);
+                self.sync_omnibox_to_active_tab(window, cx);
+                self.sync_engine_host_focus();
+                None
+            }
             ContextMenuChoice::OpenImage => None,
             ContextMenuChoice::CopyLink | ContextMenuChoice::CopyImage => None,
             ContextMenuChoice::ViewSource => None,
@@ -2746,6 +2772,61 @@ impl BrowserShell {
         let now = now_ms();
         self.mark_session_dirty(now);
         self.reconcile_engine();
+    }
+
+    /// Reopen the most recently closed tab (Slice C1).
+    ///
+    /// Session pop + dirty/reconcile + omnibox resync; silent no-op
+    /// when the stack is empty. Returns whether a tab reopened.
+    pub(crate) fn reopen_closed_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let was_editing = self.omnibox_editing;
+        if self.session.reopen_closed_tab().is_none() {
+            return false;
+        }
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.reconcile_engine();
+        self.sync_omnibox_to_active_tab(window, cx);
+        if was_editing {
+            self.leave_omnibox(window, cx);
+        }
+        self.sync_engine_host_focus();
+        true
+    }
+
+    /// Duplicate a tab in its own area (Slice C2). Private copies
+    /// are marked private engine-side before reconcile.
+    pub(crate) fn duplicate_tab(&mut self, tab_id: u64) -> Option<u64> {
+        let id = self.session.duplicate_tab(tab_id)?;
+        let private = self.session.tab_by_id(id).is_some_and(|tab| tab.private);
+        if private {
+            if let Some(engine) = &mut self.engine {
+                engine.set_tab_private(id);
+            }
+        }
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.reconcile_engine();
+        Some(id)
+    }
+
+    /// Close every closable tab around `tab_id` in its area
+    /// (Slice C2; protections live in core `close_other_tabs`).
+    pub(crate) fn close_other_tabs_for(&mut self, tab_id: u64) -> usize {
+        let Some(area) = self.session.area_index_of_tab(tab_id) else {
+            return 0;
+        };
+        let closed = self.session.close_other_tabs(area, tab_id);
+        if closed > 0 {
+            let now = now_ms();
+            self.mark_session_dirty_forced(now);
+            self.reconcile_engine();
+        }
+        closed
     }
 
     pub fn new_tab(&mut self) -> u64 {
@@ -3733,6 +3814,10 @@ impl Render for BrowserShell {
                     this.leave_omnibox(window, cx);
                 }
                 this.sync_engine_host_focus();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                this.reopen_closed_tab(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CyclePane, window, cx| {
@@ -5346,6 +5431,62 @@ mod tests {
                 .back()
                 .is_some_and(|toast| toast.contains("private")),
             "refusal reason reaches the user as a toast"
+        );
+    }
+
+    #[test]
+    fn shell_duplicate_keeps_pin_and_privacy() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let id = shell
+            .session
+            .new_tab_with_url("https://example.com/d".to_owned(), false);
+        assert_eq!(shell.session.toggle_pinned(id), Some(true));
+        let copy = shell.duplicate_tab(id).expect("duplicates");
+        let tab = shell.session.tab_by_id(copy).expect("copy");
+        assert!(tab.pinned && !tab.private);
+        assert_eq!(tab.url, "https://example.com/d");
+        let private_id = shell.new_private_tab();
+        let base = shell.session.total_tabs();
+        let private_copy = shell.duplicate_tab(private_id).expect("duplicates");
+        assert!(shell
+            .session
+            .tab_by_id(private_copy)
+            .is_some_and(|tab| tab.private));
+        assert_eq!(shell.session.total_tabs(), base + 1);
+    }
+
+    #[test]
+    fn shell_close_other_tabs_respects_protections() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let keep = shell
+            .session
+            .new_tab_with_url("https://example.com/keep".to_owned(), false);
+        let pinned = shell
+            .session
+            .new_tab_with_url("https://example.com/pin".to_owned(), false);
+        assert_eq!(shell.session.toggle_pinned(pinned), Some(true));
+        let plain = shell
+            .session
+            .new_tab_with_url("https://example.com/plain".to_owned(), false);
+        // Starter New Tab + plain close; pinned survives.
+        assert_eq!(shell.close_other_tabs_for(keep), 2);
+        assert!(shell.session.tab_by_id(pinned).is_some());
+        assert!(shell.session.tab_by_id(plain).is_none());
+        assert_eq!(shell.session.closed_tabs.len(), 1, "plain tab reopenable");
+    }
+
+    #[test]
+    fn shell_close_records_reopen_stack() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let id = shell
+            .session
+            .new_tab_with_url("https://example.com/back".to_owned(), false);
+        shell.close_tab_by_id(id);
+        assert_eq!(shell.session.closed_tabs.len(), 1);
+        let reopened = shell.session.reopen_closed_tab().expect("reopens");
+        assert_eq!(
+            shell.session.tab_by_id(reopened).expect("tab").url,
+            "https://example.com/back"
         );
     }
 
