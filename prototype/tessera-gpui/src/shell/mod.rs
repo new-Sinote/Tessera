@@ -103,6 +103,8 @@ actions!(
         CloseFindAction,
         /// Reopen the most recently closed tab (Ctrl+Shift+T).
         ReopenClosedTab,
+        /// Copy the active tab's cleaned URL (Ctrl+Shift+C).
+        CopyCleanUrl,
     ]
 );
 
@@ -1077,6 +1079,7 @@ impl BrowserShell {
             KeyBinding::new("ctrl-p", PrintPage, Some("BrowserShell")),
             KeyBinding::new("ctrl-shift-n", NewPrivateWindow, Some("BrowserShell")),
             KeyBinding::new("ctrl-shift-t", ReopenClosedTab, Some("BrowserShell")),
+            KeyBinding::new("ctrl-shift-c", CopyCleanUrl, Some("BrowserShell")),
             KeyBinding::new("f6", CyclePane, Some("BrowserShell")),
             KeyBinding::new("alt-left", GoBack, Some("BrowserShell")),
             KeyBinding::new("alt-right", GoForward, Some("BrowserShell")),
@@ -2725,7 +2728,38 @@ impl BrowserShell {
                 None
             }
             ContextMenuChoice::OpenImage => None,
-            ContextMenuChoice::CopyLink | ContextMenuChoice::CopyImage => None,
+            ContextMenuChoice::CopyLink => {
+                // F1: clean-copy the link (tracking params stripped
+                // unless private/exempt). Prefer the unfiltered URL
+                // so cleaning sees the original query.
+                let raw = if event.unfiltered_link_url.is_empty() {
+                    &event.link_url
+                } else {
+                    &event.unfiltered_link_url
+                };
+                if !raw.is_empty() {
+                    let cleaned = self.copy_link_url(tab_id, raw);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(cleaned));
+                    self.show_toast("Link copied (cleaned)".to_owned());
+                }
+                None
+            }
+            ContextMenuChoice::CopyImage => {
+                // Image copy needs CEF image bytes (not wired); the
+                // row copies the cleaned image URL text instead —
+                // honest label is "Copy image address" (unchanged).
+                let raw = if event.unfiltered_link_url.is_empty() {
+                    &event.source_url
+                } else {
+                    &event.unfiltered_link_url
+                };
+                if !raw.is_empty() {
+                    let cleaned = self.copy_link_url(tab_id, raw);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(cleaned));
+                    self.show_toast("Image address copied (cleaned)".to_owned());
+                }
+                None
+            }
             ContextMenuChoice::ViewSource => None,
             ContextMenuChoice::FillSaved => {
                 let url = event.page_url.clone();
@@ -3030,27 +3064,28 @@ impl BrowserShell {
         self.clean_url_for(url, private)
     }
 
-    /// Phase 6E: copy-link cleaning (context-menu CopyLink).
+    /// F1: copy-link cleaning (context-menu CopyLink + Ctrl+Shift+C).
     /// Same rules as navigation cleaning, evaluated for the tab
     /// the link belongs to (`tab_id`), falling back to active-tab
     /// privacy when the tab is unknown.
-    /// NOTE: the live context-menu CopyLink currently cancels in
-    /// CEF (`answer_context_menu(None)`); this helper is the tested
-    /// seam for the future clipboard slice — no live copy path
-    /// exists yet, so nothing user-visible copies through here.
-    #[allow(dead_code)] // tested seam for the future clipboard slice (see above)
     pub(crate) fn copy_link_url(&self, tab_id: u64, url: &str) -> String {
-        let private = self
-            .session
-            .spaces
-            .iter()
-            .flat_map(|space| space.tabs.iter())
-            .find(|tab| tab.id == tab_id)
-            .map_or_else(
-                || self.session.active_tab().is_some_and(|tab| tab.private),
-                |tab| tab.private,
-            );
+        let private = self.session.tab_by_id(tab_id).map_or_else(
+            || self.session.active_tab().is_some_and(|tab| tab.private),
+            |tab| tab.private,
+        );
         self.clean_url_for(url, private)
+    }
+
+    /// F1: copy the active tab's cleaned URL (Ctrl+Shift+C).
+    /// Private tabs and non-http(s) pages pass through verbatim
+    /// (cleaning is a no-op there); the toast says what happened.
+    pub(crate) fn copy_clean_active_url(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.session.active_tab().cloned() else {
+            return;
+        };
+        let cleaned = self.copy_link_url(tab.id, &tab.url);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(cleaned));
+        self.show_toast("Page address copied (cleaned)".to_owned());
     }
 
     /// Parses `text` with the shared omnibox parser and navigates the
@@ -3912,6 +3947,10 @@ impl Render for BrowserShell {
             }))
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.reopen_closed_tab(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CopyCleanUrl, _window, cx| {
+                this.copy_clean_active_url(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CyclePane, window, cx| {
@@ -5602,6 +5641,29 @@ mod tests {
         shell.toggle_tab_muted(id);
         assert!(!shell.session.tab_by_id(id).expect("tab").muted);
         shell.toggle_tab_muted(u64::MAX);
+    }
+
+    #[test]
+    fn copy_link_cleans_for_public_and_passes_private() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let id = shell.session.default_tabs[0].id;
+        let raw = "https://example.com/p?utm_source=x&a=1&gclid=9#frag";
+        assert_eq!(
+            shell.copy_link_url(id, raw),
+            "https://example.com/p?a=1#frag",
+            "public tab: tracking params stripped, fragment kept"
+        );
+        let private_id = shell.new_private_tab();
+        assert_eq!(
+            shell.copy_link_url(private_id, raw),
+            raw,
+            "private tab: verbatim (no cleaning)"
+        );
+        assert_eq!(
+            shell.copy_link_url(u64::MAX, "tessera://settings"),
+            "tessera://settings",
+            "non-http(s) passes through"
+        );
     }
 
     #[test]
