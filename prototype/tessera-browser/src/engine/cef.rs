@@ -263,6 +263,22 @@ fn should_create_browser(create_posted: bool, created: bool, has_create_error: b
     !create_posted && !created && !has_create_error
 }
 
+/// Upserts pending Space keys from a shell sync payload and prunes
+/// entries the payload no longer contains. Pure (no engine state)
+/// so the update/prune contract is unit-testable without CEF.
+/// Re-syncing a tab with a corrected key updates in place —
+/// first-write-wins would strand it in the wrong Space context
+/// until registration.
+fn sync_pending_space_keys(pending: &mut Vec<(u64, String)>, keys: &[(u64, String)]) {
+    for (tab_id, key) in keys {
+        match pending.iter_mut().find(|(id, _)| id == tab_id) {
+            Some((_, existing)) => *existing = key.clone(),
+            None => pending.push((*tab_id, key.clone())),
+        }
+    }
+    pending.retain(|(id, _)| keys.iter().any(|(known, _)| known == id));
+}
+
 /// Should reconcile post a navigation to the session URL?
 ///
 /// Only a *shell-initiated* change qualifies: the session URL differs from
@@ -506,13 +522,9 @@ impl CefEngine {
                 if state.space_key.as_deref() != Some(space_name.as_str()) {
                     state.space_key = Some(space_name.clone());
                 }
-            } else if self.pending_space_keys.iter().all(|(id, _)| id != tab_id) {
-                self.pending_space_keys.push((*tab_id, space_name.clone()));
             }
         }
-        // Drop pending entries for tabs no longer known to the shell.
-        self.pending_space_keys
-            .retain(|(id, _)| keys.iter().any(|(known, _)| known == id));
+        sync_pending_space_keys(&mut self.pending_space_keys, keys);
     }
 
     fn take_pending_space_key(&mut self, tab_id: u64) -> Option<String> {
@@ -1424,9 +1436,9 @@ mod tests {
         devtools_gate, download_extension_risky, download_policy, download_scheme_allowed,
         finalize_download_file, host_of_url, open_urlfrom_tab_action, remove_zero_byte_reserved,
         reserve_download_temp, sanitize_download_name, should_create_browser,
-        should_navigate_to_session, temp_download_name, unique_download_path, url_scheme,
-        DownloadPolicy, LoadFailure, ModalKind, ModalOwner, OpenUrlAction,
-        FINGERPRINT_REDUCTION_SCRIPT,
+        should_navigate_to_session, sync_pending_space_keys, temp_download_name,
+        unique_download_path, url_scheme, DownloadPolicy, LoadFailure, ModalKind, ModalOwner,
+        OpenUrlAction, FINGERPRINT_REDUCTION_SCRIPT,
     };
 
     const A: &str = "https://www.youtube.com/";
@@ -2257,5 +2269,34 @@ mod tests {
             Some("https://example.com/"),
             Some("https://example.com"),
         ));
+    }
+
+    #[test]
+    fn pending_space_key_upsert_updates_and_prunes_stale() {
+        // First sync pends the key; a re-sync with a corrected key
+        // must UPDATE it (first-write-wins would strand the tab in
+        // the wrong Space context until registration).
+        let mut pending: Vec<(u64, String)> = Vec::new();
+        sync_pending_space_keys(&mut pending, &[(7, "id:1".to_owned())]);
+        assert_eq!(pending, vec![(7, "id:1".to_owned())]);
+        sync_pending_space_keys(&mut pending, &[(7, "id:2".to_owned())]);
+        assert_eq!(
+            pending,
+            vec![(7, "id:2".to_owned())],
+            "re-sync updates in place"
+        );
+        // New tabs append; tabs absent from the payload prune.
+        sync_pending_space_keys(
+            &mut pending,
+            &[(7, "id:2".to_owned()), (9, "id:3".to_owned())],
+        );
+        assert_eq!(
+            pending,
+            vec![(7, "id:2".to_owned()), (9, "id:3".to_owned())]
+        );
+        sync_pending_space_keys(&mut pending, &[(9, "id:3".to_owned())]);
+        assert_eq!(pending, vec![(9, "id:3".to_owned())], "stale tab pruned");
+        sync_pending_space_keys(&mut pending, &[]);
+        assert!(pending.is_empty(), "empty payload clears pendings");
     }
 }
