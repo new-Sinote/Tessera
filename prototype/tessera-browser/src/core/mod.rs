@@ -622,6 +622,7 @@ pub struct TabLifecycle {
     pub private: bool,
     pub pinned: bool,
     pub audible: bool,
+    pub loading: bool,
     pub discarded: bool,
     pub last_active_ms: i64,
     pub in_split: bool,
@@ -631,7 +632,7 @@ pub struct TabLifecycle {
 /// archive table)? Pure: pinned/active/audible/split tabs and private
 /// tabs never auto-archive.
 pub fn should_auto_archive(tab: TabLifecycle, now_ms: i64, threshold_ms: i64) -> bool {
-    if tab.private || tab.pinned || tab.audible || tab.is_active || tab.in_split {
+    if tab.private || tab.pinned || tab.audible || tab.loading || tab.is_active || tab.in_split {
         return false;
     }
     tab.last_active_ms > 0 && now_ms.saturating_sub(tab.last_active_ms) >= threshold_ms
@@ -824,7 +825,9 @@ impl Space {
 pub struct ClosedTab {
     pub url: String,
     pub title: String,
-    pub area: usize,
+    /// Home area as Space id (0 = default area). Ids survive
+    /// index shifts from earlier-Space deletions (W5).
+    pub space_id: u64,
     pub pinned: bool,
 }
 
@@ -1156,6 +1159,7 @@ impl Session {
                     private: tab.private,
                     pinned: tab.pinned,
                     audible: tab.audible,
+                    loading: tab.loading,
                     discarded: tab.discarded,
                     last_active_ms: tab.last_active_ms,
                     in_split: split_leaves.contains(&tab.id),
@@ -1392,7 +1396,8 @@ impl Session {
             (tab.id, tabs.len() == 1)
         };
         if let Some(tab) = self.tab_by_id(closed_id) {
-            Self::record_closed_tab(&mut self.closed_tabs, &tab, area);
+            let space_id = self.space_id_of_area(area);
+            Self::record_closed_tab(&mut self.closed_tabs, &tab, space_id);
         }
         self.remove_from_split(closed_id);
         if only {
@@ -1429,7 +1434,7 @@ impl Session {
     /// Private tabs and untouched New Tab pages are never recorded
     /// (F21: a private tab must not resurface via Ctrl+Shift+T; an
     /// empty newtab dupe would just reopen noise).
-    fn record_closed_tab(closed: &mut VecDeque<ClosedTab>, tab: &Tab, area: usize) {
+    fn record_closed_tab(closed: &mut VecDeque<ClosedTab>, tab: &Tab, space_id: u64) {
         if tab.private || tab.url.is_empty() {
             return;
         }
@@ -1439,7 +1444,7 @@ impl Session {
         closed.push_back(ClosedTab {
             url: tab.url.clone(),
             title: tab.title.clone(),
-            area,
+            space_id,
             pinned: tab.pinned,
         });
         while closed.len() > MAX_CLOSED_TABS {
@@ -1454,7 +1459,8 @@ impl Session {
         self.remove_from_split(id);
         let area = self.area_index_of_tab(id)?;
         if let Some(tab) = self.tab_by_id(id) {
-            Self::record_closed_tab(&mut self.closed_tabs, &tab, area);
+            let space_id = self.space_id_of_area(area);
+            Self::record_closed_tab(&mut self.closed_tabs, &tab, space_id);
         }
         if area == 0 {
             return Self::close_tab_in(
@@ -1468,6 +1474,15 @@ impl Session {
         Self::close_tab_in(&mut space.tabs, &mut space.active_tab, id, self.engine_name)
     }
 
+    /// Stable Space id of an area (0 = default area).
+    fn space_id_of_area(&self, area: usize) -> u64 {
+        if area == 0 {
+            0
+        } else {
+            self.spaces.get(area - 1).map_or(0, |space| space.id)
+        }
+    }
+
     /// Reopen the most recently closed tab (Ctrl+Shift+T): pops the
     /// stack, restores URL/title/pin, and selects the tab in its
     /// home area — falling back to the default area (or the first
@@ -1475,12 +1490,28 @@ impl Session {
     /// Returns the new tab id (`None` when the stack is empty).
     pub fn reopen_closed_tab(&mut self) -> Option<u64> {
         let closed = self.closed_tabs.pop_back()?;
-        let target = if self.area_tabs(closed.area).is_some() {
-            closed.area
-        } else if self.default_area_enabled() {
-            0
+        // W5: resolve the home area by Space ID (index shifts after
+        // deletions cannot misfile the tab into a neighboring Space).
+        let target = if closed.space_id == 0 {
+            if self.default_area_enabled() {
+                0
+            } else {
+                1.min(self.spaces.len())
+            }
         } else {
-            1
+            self.spaces
+                .iter()
+                .position(|space| space.id == closed.space_id)
+                .map_or_else(
+                    || {
+                        if self.default_area_enabled() {
+                            0
+                        } else {
+                            1.min(self.spaces.len())
+                        }
+                    },
+                    |index| index + 1,
+                )
         };
         let id = self.open_tab_in_area(closed.url.clone(), target, false)?;
         if let Some(tab) = self.tab_mut_by_id(id) {
@@ -2060,7 +2091,7 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
         let persisted_id = space_json
             .get("id")
             .and_then(|value| value.as_u64())
-            .filter(|id| *id != 0);
+            .filter(|id| *id != 0 && *id != u64::MAX);
         if let Some(pid) = persisted_id {
             if !seen_space_ids.insert(pid) {
                 return None;
@@ -2649,6 +2680,7 @@ mod tests {
             private: false,
             pinned: false,
             audible: false,
+            loading: false,
             discarded: false,
             last_active_ms: 1_000,
             in_split: false,

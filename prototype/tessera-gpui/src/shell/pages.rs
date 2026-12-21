@@ -1395,7 +1395,7 @@ impl BrowserShell {
                     .child("Engine"),
             )
             .child(div().child(format!(
-                "CEF 158.1.1 (Chromium 158.0.7) · pinned release 2025-12-03 · {age_days} days old"
+                "CEF 158.1.1 (Chromium 158.0.7) · pinned release 2025-12-02 · {age_days} days old"
             )))
             .child(div().text_size(px(12.0)).text_color(muted).child(format!(
                 "DevTools {} · GPU {} · Sandbox bundled layout",
@@ -1451,8 +1451,28 @@ impl BrowserShell {
     fn shields_panel(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let active_url = self.session.active_url().to_owned();
-        let host_key = tessera_browser::core::shields::shields_host_key(&active_url);
+        // B5 (audit): Settings itself is an internal tab, so the
+        // panel (rendered inside Settings) can never see a web
+        // active_url. Target the most recent WEB tab instead:
+        // last web tab in the active area, else any area.
+        let active_web_url = {
+            let in_area = self
+                .session
+                .active_area_tabs()
+                .iter()
+                .rev()
+                .find(|tab| !tessera_browser::engine::Engine::is_internal(&tab.url));
+            let anywhere = in_area.or_else(|| {
+                self.session
+                    .default_tabs
+                    .iter()
+                    .chain(self.session.spaces.iter().flat_map(|s| s.tabs.iter()))
+                    .rev()
+                    .find(|tab| !tessera_browser::engine::Engine::is_internal(&tab.url))
+            });
+            anywhere.map_or_else(String::new, |tab| tab.url.clone())
+        };
+        let host_key = tessera_browser::core::shields::shields_host_key(&active_web_url);
         let current = host_key
             .as_ref()
             .and_then(|key| self.shields_cache.get(key).copied())

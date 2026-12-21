@@ -23,7 +23,7 @@ use url::Url;
 /// Pinned CEF release date (UTC) for the `tessera://engine`
 /// diagnostics age line: the 158 branch's official build date for
 /// the `158.1.1+158.0.7` crate pin. Update when the pin bumps.
-pub const CEF_RELEASE_UNIX_MS: i64 = 1_764_700_800_000; // 2025-12-03T00:00:00Z
+pub const CEF_RELEASE_UNIX_MS: i64 = 1_764_700_800_000; // 2025-12-02T18:40:00Z
 
 /// Whole days between the pinned CEF release and `now_ms`
 /// (0 when the clock is at/before the release). Pure.

@@ -1013,6 +1013,9 @@ pub struct BrowserShell {
     /// images; memory-only — private-tab icons are dropped on
     /// close like every other private datum, F21).
     tab_icons: HashMap<u64, std::sync::Arc<gpui_kit::RenderImage>>,
+    /// W1 (audit): last raw favicon PNG per tab, so a changed icon
+    /// replaces the stale one instead of sticking for the tab.
+    tab_icon_pngs: HashMap<u64, Vec<u8>>,
 }
 
 impl BrowserShell {
@@ -1252,6 +1255,7 @@ impl BrowserShell {
             archive_cache: Vec::new(),
             download_cache: Vec::new(),
             tab_icons: HashMap::new(),
+            tab_icon_pngs: HashMap::new(),
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -1327,6 +1331,7 @@ impl BrowserShell {
             archive_cache: Vec::new(),
             download_cache: Vec::new(),
             tab_icons: HashMap::new(),
+            tab_icon_pngs: HashMap::new(),
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -2262,6 +2267,9 @@ impl BrowserShell {
             UserEvent::PageClosedTab(tab_id) => {
                 let was_editing = self.omnibox_editing;
                 self.session.close_tab_by_id(tab_id);
+                // W13 (audit): shed the icon on every close path.
+                self.tab_icons.remove(&tab_id);
+                self.tab_icon_pngs.remove(&tab_id);
                 if was_editing {
                     self.leave_omnibox(window, cx);
                 }
@@ -2367,11 +2375,17 @@ impl BrowserShell {
                 changed = true;
             }
             if let Some(png) = &item.icon_png {
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    self.tab_icons.entry(item.tab_id)
-                {
+                // W1 (audit): refresh when the bytes changed (the
+                // previous Vacant-only insert froze the first icon
+                // for the tab's whole life).
+                let stale = self
+                    .tab_icon_pngs
+                    .get(&item.tab_id)
+                    .is_none_or(|prev| prev.as_slice() != png.as_slice());
+                if stale {
                     if let Some(decoded) = Self::decode_favicon(png) {
-                        slot.insert(decoded);
+                        self.tab_icons.insert(item.tab_id, decoded);
+                        self.tab_icon_pngs.insert(item.tab_id, png.clone());
                         changed = true;
                     }
                 }
@@ -2795,6 +2809,17 @@ impl BrowserShell {
     ) -> Result<bool, &'static str> {
         match self.session.move_tab_to_area(tab_id, target_area) {
             Ok(context_changed) => {
+                // B3 (audit): a live browser keeps its creation
+                // context forever; discard it so recreation lands
+                // in the new Space context (the toast is then true).
+                if context_changed {
+                    if let Some(engine) = &mut self.engine {
+                        engine.discard_tab(tab_id);
+                    }
+                    if let Some(tab) = self.session.tab_mut_by_id_for_feedback(tab_id) {
+                        tab.discarded = true;
+                    }
+                }
                 self.show_toast(if context_changed {
                     "Tab moved — page reloads in the new workspace".to_owned()
                 } else {
@@ -2954,14 +2979,10 @@ impl BrowserShell {
                 None
             }
             ContextMenuChoice::CopyImage => {
-                // Image copy needs CEF image bytes (not wired); the
-                // row copies the cleaned image URL text instead —
-                // honest label is "Copy image address" (unchanged).
-                let raw = if event.unfiltered_link_url.is_empty() {
-                    &event.source_url
-                } else {
-                    &event.unfiltered_link_url
-                };
+                // W14 (audit): image rows copy the IMAGE address
+                // (source_url), not the wrapping link href. Image
+                // bytes copy is not wired; the label says address.
+                let raw = &event.source_url;
                 if !raw.is_empty() {
                     let cleaned = self.copy_link_url(tab_id, raw);
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(cleaned));
@@ -3163,7 +3184,15 @@ impl BrowserShell {
         let Some(area) = self.session.area_index_of_tab(tab_id) else {
             return 0;
         };
+        // W13 (audit): shed icons for tabs about to close.
+        let known: Vec<u64> = self.tab_icons.keys().copied().collect();
         let closed = self.session.close_other_tabs(area, tab_id);
+        for id in known {
+            if self.session.tab_by_id(id).is_none() {
+                self.tab_icons.remove(&id);
+                self.tab_icon_pngs.remove(&id);
+            }
+        }
         if closed > 0 {
             let now = now_ms();
             self.mark_session_dirty_forced(now);

@@ -142,11 +142,14 @@ fn shields_override_for(
 pub(super) fn trimmed_referrer(referrer: &str, target: &str) -> Option<String> {
     let (ref_scheme, ref_host) = split_scheme_host(referrer)?;
     let (tgt_scheme, tgt_host) = split_scheme_host(target)?;
-    if ref_host == tgt_host {
-        return Some(referrer.to_owned());
-    }
+    // W11 (audit): downgrade check FIRST (same-host https->http
+    // must still drop), then same-origin full, else origin-only
+    // with port preserved.
     if ref_scheme == "https" && tgt_scheme == "http" {
         return None;
+    }
+    if ref_host == tgt_host {
+        return Some(referrer.to_owned());
     }
     Some(format!("{ref_scheme}://{ref_host}/"))
 }
@@ -155,11 +158,15 @@ fn split_scheme_host(url: &str) -> Option<(&str, String)> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     let hostport = authority.rsplit('@').next()?;
-    let host = if let Some(after) = hostport.strip_prefix('[') {
-        let inner = after.split(']').next()?;
-        format!("[{inner}]")
+    let host = if hostport.starts_with('[') {
+        // Keep "[addr]" plus ":port" when present.
+        match hostport.split(']').nth(1) {
+            Some(rest) if rest.starts_with(':') => hostport.to_owned(),
+            _ => hostport.split(']').next().unwrap_or(hostport).to_owned() + "]",
+        }
     } else {
-        hostport.split(':').next()?.to_owned()
+        // Keep host:port (origins are scheme+host+port).
+        hostport.to_owned()
     };
     let host = host
         .trim_start_matches('.')

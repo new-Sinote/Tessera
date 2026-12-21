@@ -331,26 +331,6 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            // F4/B3 (audit): WebRTC UDP restriction applies to EVERY
-            // frame (subframes have their own RTCPeerConnection);
-            // private tabs ignore Shields relaxations (M3).
-            if let Some(frame) = &frame {
-                let page_url = userfree_to_string(&frame.url());
-                let is_private = lock_state(&self.shared).private;
-                let allow_webrtc = !is_private && {
-                    let key = crate::core::shields::shields_host_key(&page_url);
-                    let guard = crate::engine::cef_state::lock(&self.state.shields);
-                    key.and_then(|k| guard.get(&k).copied())
-                        .is_some_and(|ov| ov.allow_webrtc)
-                };
-                if !allow_webrtc {
-                    frame.execute_java_script(
-                        Some(&CefString::from(super::network::WEBRTC_UDP_RESTRICT_SCRIPT)),
-                        None,
-                        0,
-                    );
-                }
-            }
             let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
             if !is_main {
                 return;
@@ -383,6 +363,30 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _http_status_code: i32,
         ) {
+            // F4/B2 (audit): inject the WebRTC UDP restriction at
+            // load END (the new document exists) for EVERY frame —
+            // subframes own their RTCPeerConnection. CEF offers no
+            // per-frame context-created hook in this binding set,
+            // so load-end is the reliable point; pages creating
+            // RTCPeerConnection before load-end still leak (known
+            // residual, documented in CONTEXT).
+            if let Some(frame) = &frame {
+                let page_url = userfree_to_string(&frame.url());
+                let is_private = lock_state(&self.shared).private;
+                let allow_webrtc = !is_private && {
+                    let key = crate::core::shields::shields_host_key(&page_url);
+                    let guard = crate::engine::cef_state::lock(&self.state.shields);
+                    key.and_then(|k| guard.get(&k).copied())
+                        .is_some_and(|ov| ov.allow_webrtc)
+                };
+                if !allow_webrtc {
+                    frame.execute_java_script(
+                        Some(&CefString::from(super::network::WEBRTC_UDP_RESTRICT_SCRIPT)),
+                        None,
+                        0,
+                    );
+                }
+            }
             // R6 fingerprinting reduction (best-effort, main frame):
             // narrow the most abused signals pages read without consent.
             // Canvas/WebGL *content* is left alone (breaking it breaks
