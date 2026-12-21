@@ -13,7 +13,18 @@ pub mod theme;
 
 use std::borrow::Cow;
 
-use gpui_kit::{AppContext, TaskExt, TitlebarOptions, WindowOptions};
+use gpui_kit::{AppContext, TaskExt, TitlebarOptions, WindowBackgroundAppearance, WindowOptions};
+
+/// Dev switch for comparing backdrops: `TESSERA_BACKDROP=opaque|mica|mica-alt`.
+/// The default is Acrylic (`Blurred`).
+fn backdrop_from_env() -> WindowBackgroundAppearance {
+    match std::env::var("TESSERA_BACKDROP").as_deref() {
+        Ok("opaque") => WindowBackgroundAppearance::Opaque,
+        Ok("mica") => WindowBackgroundAppearance::MicaBackdrop,
+        Ok("mica-alt") => WindowBackgroundAppearance::MicaAltBackdrop,
+        _ => WindowBackgroundAppearance::Blurred,
+    }
+}
 
 /// Bundled Geist weights (SIL OFL 1.1), registered with GPUI's text
 /// system at startup. Bytes are borrowed from the egui shell's assets
@@ -95,6 +106,8 @@ pub fn run(sandbox_info: *mut u8) -> i32 {
                 eprintln!("tessera-gpui: Geist font registration failed: {err}");
             }
 
+            let backdrop = backdrop_from_env();
+            theme::set_glass_active(!matches!(backdrop, WindowBackgroundAppearance::Opaque));
             theme::apply_system_glass(cx);
 
             let options = WindowOptions {
@@ -102,6 +115,7 @@ pub fn run(sandbox_info: *mut u8) -> i32 {
                     title: Some("Tessera".into()),
                     ..Default::default()
                 }),
+                window_background: backdrop,
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

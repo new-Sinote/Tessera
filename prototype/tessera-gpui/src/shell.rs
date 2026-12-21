@@ -438,8 +438,9 @@ fn permission_rows_for(
     rows.iter().filter(|r| r.host == host).cloned().collect()
 }
 
-/// Density-dependent chrome metrics (M7): Comfortable matches the
-/// current Zen values; Compact tightens rows/toolbar/title.
+/// Density-dependent chrome metrics: Comfortable matches the
+/// measured Zen row height; Compact tightens rows/title. There is
+/// no top toolbar strip in either mode (`toolbar` stays zero).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DensityMetrics {
     tab_row: f32,
@@ -450,13 +451,13 @@ struct DensityMetrics {
 fn density_metrics(density: Density) -> DensityMetrics {
     match density {
         Density::Comfortable => DensityMetrics {
-            tab_row: 32.0,
-            toolbar: 44.0,
+            tab_row: crate::theme::TAB_ROW_HEIGHT,
+            toolbar: 0.0,
             sidebar_title: 13.0,
         },
         Density::Compact => DensityMetrics {
-            tab_row: 26.0,
-            toolbar: 38.0,
+            tab_row: 28.0,
+            toolbar: 0.0,
             sidebar_title: 12.0,
         },
     }
@@ -4936,27 +4937,54 @@ impl Render for BrowserShell {
             // Space tint lives on the sidebar card only.
             (theme.background, theme.foreground)
         };
-        let mut body = h_flex().flex_1().min_h_0();
+        let right_column = v_flex()
+            .flex_1()
+            .min_w_0()
+            // gpui-kit flex presets center items; without an
+            // explicit full height + start alignment the page
+            // column collapses to its content height (measured
+            // 83px in the Task 4 live check) instead of filling
+            // the body row, shrinking the CEF pane with it.
+            .h_full()
+            .justify_start()
+            .items_stretch()
+            .pt(px(crate::theme::PAGE_INSET))
+            .pr(px(crate::theme::PAGE_INSET))
+            .pb(px(crate::theme::PAGE_INSET))
+            .pl(px(if self.sidebar_visible {
+                0.0
+            } else {
+                crate::theme::PAGE_INSET
+            }))
+            .when(!self.sidebar_visible, |this| {
+                this.child(
+                    h_flex()
+                        .h(px(32.0))
+                        .flex_none()
+                        .items_center()
+                        .pb(px(4.0))
+                        .child(Self::toolbar_button(
+                            "toggle-sidebar",
+                            crate::tarn_icon::Icon::Sidebar,
+                            "Toggle sidebar",
+                            false,
+                            cx,
+                            |this, _window, cx| {
+                                this.toggle_sidebar();
+                                cx.notify();
+                            },
+                        )),
+                )
+            })
+            .child(self.render_prompt_strip(cx).into_any_element())
+            .child(self.render_find_bar(cx).into_any_element())
+            .child(self.render_toasts(cx).into_any_element())
+            .child(self.render_page_area(cx).into_any_element());
+        let mut body = h_flex().flex_1().min_h_0().w_full().items_stretch();
         if self.sidebar_visible {
             body = body.child(self.render_sidebar(cx).into_any_element());
         }
-        body = body.child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                // gpui-kit flex presets center items; without an
-                // explicit full height + start alignment the page
-                // column collapses to its content height (measured
-                // 83px in the Task 4 live check) instead of filling
-                // the body row, shrinking the CEF pane with it.
-                .h_full()
-                .justify_start()
-                .items_stretch()
-                .pr(px(crate::theme::PAGE_INSET))
-                .pb(px(crate::theme::PAGE_INSET))
-                .pt(px(crate::theme::PAGE_INSET))
-                .child(self.render_page_area(cx).into_any_element()),
-        );
+        body = body.child(right_column);
 
         div()
             .key_context("BrowserShell")
@@ -5085,61 +5113,6 @@ impl Render for BrowserShell {
             .size_full()
             .bg(crate::theme::window_ground(background))
             .text_color(foreground)
-            .child(
-                // Zen single-toolbar strip: the sidebar owns
-                // search (M2 command bar), so this strip only
-                // carries the sidebar toggle when hidden plus
-                // find/settings actions.
-                h_flex()
-                    .min_h(px(crate::theme::TOOLBAR_HEIGHT))
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .when(!self.sidebar_visible, |this| {
-                        this.child(Self::toolbar_button(
-                            "toggle-sidebar",
-                            crate::tarn_icon::Icon::Sidebar,
-                            "Toggle sidebar",
-                            false,
-                            cx,
-                            |this, _window, cx| {
-                                this.toggle_sidebar();
-                                cx.notify();
-                            },
-                        ))
-                    })
-                    .child(
-                        div()
-                            .w(px(560.0))
-                            .flex_none()
-                            .child(self.render_omnibox(cx)),
-                    )
-                    .child(div().flex_1())
-                    .child(Self::toolbar_button(
-                        "toggle-find",
-                        crate::tarn_icon::Icon::Search,
-                        "Find",
-                        false,
-                        cx,
-                        |this, window, cx| {
-                            this.toggle_find(window, cx);
-                        },
-                    ))
-                    .child(Self::toolbar_button(
-                        "open-settings",
-                        crate::tarn_icon::Icon::Gear,
-                        "Settings",
-                        false,
-                        cx,
-                        |this, window, cx| {
-                            this.open_internal_page("tessera://settings", window, cx);
-                        },
-                    )),
-            )
-            .child(self.render_prompt_strip(cx).into_any_element())
-            .child(self.render_find_bar(cx).into_any_element())
-            .child(self.render_toasts(cx).into_any_element())
             .child(body)
     }
 }
@@ -6059,7 +6032,8 @@ mod tests {
         let cozy = density_metrics(Density::Comfortable);
         let compact = density_metrics(Density::Compact);
         assert!(compact.tab_row < cozy.tab_row, "compact rows are tighter");
-        assert!(compact.toolbar < cozy.toolbar);
+        assert_eq!(cozy.toolbar, 0.0, "Zen single-chrome: no top strip");
+        assert_eq!(compact.toolbar, 0.0, "Zen single-chrome: no top strip");
         assert!(compact.sidebar_title < cozy.sidebar_title);
     }
 
