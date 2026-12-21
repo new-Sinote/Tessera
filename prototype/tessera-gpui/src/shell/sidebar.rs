@@ -163,9 +163,22 @@ impl BrowserShell {
                                 .cursor_pointer()
                                 .hover(|style| style.bg(theme.sidebar_accent))
                                 .on_click(cx.listener(move |this, _event, window, cx| {
-                                    this.enter_omnibox(&insert);
-                                    this.leave_omnibox(window, cx);
-                                    this.sync_engine_focus(false);
+                                    if suggestion.kind == "enable" {
+                                        // Discovery row: enable the
+                                        // feature, stay on this tab.
+                                        match this.enable_feature_by_id(&insert) {
+                                            Ok(summary) => this.show_toast(summary),
+                                            Err(err) => {
+                                                this.show_toast(format!("Not enabled: {err}"))
+                                            }
+                                        }
+                                        this.leave_omnibox(window, cx);
+                                        this.sync_engine_focus(false);
+                                    } else {
+                                        this.enter_omnibox(&insert);
+                                        this.leave_omnibox(window, cx);
+                                        this.sync_engine_focus(false);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(

@@ -112,6 +112,10 @@ enum CommandKind {
     Bookmark,
     History,
     Search,
+    /// Step 5 slice 7: discoverability row enabling a disabled
+    /// registry feature. Payload is the feature id, which doubles
+    /// as the suggestion `insert` (and thus the GPUI element id).
+    EnableFeature(&'static str),
 }
 
 /// Data for one command-bar row.
@@ -2720,12 +2724,31 @@ impl BrowserShell {
     /// store-backed matches first (bookmarks, then recency — the
     /// shared `omnibox_suggestions` contract), then other open
     /// tabs. Empty while editing nothing or on a private tab.
+    /// One slot of the 6 is reserved for an Enable row when one
+    /// exists, so discovery survives busy queries (slice 7 D1).
     fn current_suggestions(&self, query: &str) -> Vec<tessera_browser::core::OmniboxSuggestion> {
-        self.command_rows(query)
-            .into_iter()
-            .filter_map(|row| match row.kind {
-                CommandKind::Search => None,
-                _ => Some(tessera_browser::core::OmniboxSuggestion {
+        let rows = self.command_rows(query);
+        let has_enable = rows
+            .iter()
+            .any(|row| matches!(row.kind, CommandKind::EnableFeature(_)));
+        let store_limit = if has_enable { 5 } else { 6 };
+        let mut out: Vec<tessera_browser::core::OmniboxSuggestion> = Vec::new();
+        let mut enable_row: Option<tessera_browser::core::OmniboxSuggestion> = None;
+        for row in rows {
+            let suggestion = match row.kind {
+                CommandKind::Search => continue,
+                CommandKind::EnableFeature(_) => {
+                    let s = tessera_browser::core::OmniboxSuggestion {
+                        insert: row.url.clone(),
+                        title: row.title.clone(),
+                        kind: "enable",
+                    };
+                    if enable_row.is_none() {
+                        enable_row = Some(s);
+                    }
+                    continue;
+                }
+                _ => tessera_browser::core::OmniboxSuggestion {
                     insert: row.url.clone(),
                     title: row.title.clone(),
                     kind: match row.kind {
@@ -2733,11 +2756,18 @@ impl BrowserShell {
                         CommandKind::Bookmark => "bookmark",
                         CommandKind::History => "history",
                         CommandKind::Search => "search",
+                        CommandKind::EnableFeature(_) => "enable",
                     },
-                }),
-            })
-            .take(6)
-            .collect()
+                },
+            };
+            if out.len() < store_limit {
+                out.push(suggestion);
+            }
+        }
+        if let Some(enable) = enable_row {
+            out.push(enable);
+        }
+        out
     }
 
     /// Zen command-bar ranking for `query`: open tabs first
@@ -2792,7 +2822,30 @@ impl BrowserShell {
                 });
             }
         }
-        // 4. Search fallback.
+        // 4. Step 5 discovery: disabled toggleable features matching
+        // the query ("Enable <title>"). Suppressed on private tabs
+        // (settings state must not surface in private omnibox, F21).
+        if !private {
+            for def in tessera_browser::core::settings::enableable_disabled_features(
+                &self.settings,
+                query.trim(),
+            ) {
+                // `seen` guard: a tab/bookmark URL literally equal
+                // to a feature id must not collide on the sidebar
+                // element id ("suggestion-<insert>").
+                if !seen.insert(def.id.to_owned()) {
+                    continue;
+                }
+                rows.push(CommandRow {
+                    kind: CommandKind::EnableFeature(def.id),
+                    title: format!("Enable {}", def.title),
+                    detail: def.category.to_owned(),
+                    url: def.id.to_owned(),
+                    tab_id: None,
+                });
+            }
+        }
+        // 5. Search fallback (filtered out of suggestions downstream).
         rows.push(CommandRow {
             kind: CommandKind::Search,
             title: format!("Search for \"{}\"", query.trim()),
@@ -2801,6 +2854,13 @@ impl BrowserShell {
             tab_id: None,
         });
         rows
+    }
+
+    /// Step 5 slice 7: command-bar discovery click. Enables one
+    /// disabled registry feature through the catalog single-writer
+    /// path. Never navigates. Forbidden ids error without mutation.
+    pub(crate) fn enable_feature_by_id(&mut self, id: &str) -> Result<String, String> {
+        self.set_catalog_feature(id, true)
     }
 
     /// Ctrl+=/- on web tabs (egui `adjust_zoom` parity): steps the
@@ -4371,6 +4431,115 @@ mod tests {
                 .all(|r| r.kind != CommandKind::History && r.kind != CommandKind::Bookmark),
             "private queries never touch stored data: {rows:?}"
         );
+    }
+
+    // ---- Step 5 slice 7: omnibox Enable-feature rows ----
+
+    #[test]
+    fn enable_rows_surface_only_for_disabled_toggleable_features() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        // Default: https_first is ON -> no Enable row for it.
+        let rows = shell.command_rows("https");
+        assert!(
+            !rows
+                .iter()
+                .any(|r| matches!(r.kind, CommandKind::EnableFeature(_))),
+            "already-on feature gets no Enable row: {rows:?}"
+        );
+        // Turn it off -> Enable row appears keyed by feature id.
+        shell.settings.privacy.https_first = false;
+        let rows = shell.command_rows("https");
+        let enable: Vec<&CommandRow> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, CommandKind::EnableFeature(_)))
+            .collect();
+        assert_eq!(enable.len(), 1, "{rows:?}");
+        assert_eq!(
+            enable[0].url, "https_first",
+            "insert carries the feature id"
+        );
+        assert!(
+            enable[0].title.contains("HTTPS-first"),
+            "{}",
+            enable[0].title
+        );
+        // Suggestions surface it with kind "enable" (sidebar branch).
+        let suggestions = shell.current_suggestions("https");
+        assert!(
+            suggestions
+                .iter()
+                .any(|s| s.kind == "enable" && s.insert == "https_first"),
+            "{suggestions:?}"
+        );
+        // Empty query never produces Enable rows.
+        assert!(shell
+            .command_rows("")
+            .iter()
+            .all(|r| !matches!(r.kind, CommandKind::EnableFeature(_))));
+        // Unimplemented/security rows never surface.
+        assert!(shell
+            .command_rows("devtools")
+            .iter()
+            .all(|r| !matches!(r.kind, CommandKind::EnableFeature(_))));
+        assert!(shell
+            .command_rows("boosts")
+            .iter()
+            .all(|r| !matches!(r.kind, CommandKind::EnableFeature(_))));
+    }
+
+    #[test]
+    fn enable_rows_survive_busy_queries_via_reserved_slot() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.settings.privacy.https_first = false;
+        // Six matching bookmarks would starve a naive take(6).
+        shell.suggestion_bookmarks = (0..6)
+            .map(|i| Bookmark {
+                url: format!("https://example{i}.com/https-guide"),
+                title: format!("HTTPS Guide {i}"),
+                created_at_ms: i,
+                folder_id: None,
+            })
+            .collect();
+        let suggestions = shell.current_suggestions("https");
+        assert_eq!(suggestions.len(), 6, "{suggestions:?}");
+        assert!(
+            suggestions
+                .iter()
+                .any(|s| s.kind == "enable" && s.insert == "https_first"),
+            "Enable row reserved a slot: {suggestions:?}"
+        );
+        assert_eq!(suggestions.iter().filter(|s| s.kind == "enable").count(), 1);
+    }
+
+    #[test]
+    fn enable_rows_suppressed_on_private_tabs() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.settings.privacy.https_first = false;
+        shell.new_private_tab();
+        let rows = shell.command_rows("https");
+        assert!(
+            rows.iter()
+                .all(|r| !matches!(r.kind, CommandKind::EnableFeature(_))),
+            "private omnibox must not surface stored-settings rows: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn enable_feature_by_id_enables_without_navigation() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.settings.privacy.block_fingerprinting = false;
+        let url_before = shell.session.active_url().to_owned();
+        let result = shell.enable_feature_by_id("block_fingerprinting");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(shell.settings.privacy.block_fingerprinting);
+        assert_eq!(shell.session.active_url(), url_before, "no navigation");
+        // Already-on re-enable is a successful no-op; forbidden ids error.
+        assert!(shell.enable_feature_by_id("block_fingerprinting").is_ok());
+        let before = shell.settings.clone();
+        assert!(shell.enable_feature_by_id("sandbox").is_err());
+        assert!(shell.enable_feature_by_id("density").is_err());
+        assert!(shell.enable_feature_by_id("nope").is_err());
+        assert_eq!(shell.settings, before);
     }
 
     #[test]
