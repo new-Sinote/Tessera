@@ -13,10 +13,10 @@ disagree, current code and Git win.
   Slice A plan, and Slice B plan (`96b5fde`, `bbd02a5`); those are documents,
   not implemented features. This CONTEXT rewrite is the next commit on the
   agent branch and is not fast-forwarded to `main` unless separately pushed.
-- Last full Rust gate: `a1f2eaa` — browser 188/188, GPUI 87/87, fmt/clippy
-  clean, both release builds passed. Commits after that gate through
-  `bbd02a5` changed README, assets, and docs only; no Rust source changed.
-  Rerun the gate before citing counts after the next code change.
+- Last full Rust gate: browser 188/188, GPUI 88/88 (Slice A A1–A3 +
+  review fixes, 2026-12-22), fmt/clippy clean, plain + sandbox release
+  builds and bundle assembly (17/17) passed. Rerun the gate before citing
+  counts after the next code change.
 - Two untracked research files may exist locally
   (`docs/research/GUI_FRAMEWORK_COMPARISON.md`,
   `docs/research/PAINT_PATH_COMPARISON.md`); they are not part of the
@@ -47,9 +47,14 @@ Build a calm, fast, private Windows desktop browser in Rust:
 
 - GPUI shell in `prototype/tessera-gpui`; shared core/engine/platform library
   in `prototype/tessera-browser`.
-- The GPUI window still uses the native Windows title bar with the window
-  title "Tessera" and OS Minimize/Maximize/Close controls. Borderless custom
-  controls are planned in Slice A, not implemented yet.
+- The GPUI window is borderless (Slice A): the native Windows title bar is
+  hidden (`TitlebarOptions { appears_transparent: true }`) while the window
+  text stays "Tessera" for the taskbar/Alt-Tab label. Custom Min/Max/Close
+  controls (OS `WindowControlArea` handling; Close posts WM_CLOSE into the
+  clean-shutdown path) live in the sidebar header and in the
+  sidebar-hidden top strip, both with a Drag region. The plain binary
+  embeds `assets/app.ico`; the sandbox bundle exe is CEF `bootstrap.exe`
+  and keeps CEF's icon (honest limit — do not binary-patch).
 - Acrylic `Blurred` is the default window backdrop. `TESSERA_BACKDROP` can
   select `opaque`, `mica`, or `mica-alt` for comparison.
 - Sidebar-first tabs and Spaces, pinned tabs/Essentials, Library pages,
@@ -122,9 +127,10 @@ Build a calm, fast, private Windows desktop browser in Rust:
 
 ### Not built / not wired yet
 
-- Borderless window with custom Min/Max/Close and drag region (Slice A).
-- Embedded executable app icon. `assets/app.ico` exists, but no `build.rs`
-  embeds it yet, so the native title bar/taskbar uses the placeholder icon.
+- Drag/double-click/snap-layout live interaction and taskbar icon visuals
+  for the borderless window were screenshot-verified once (opaque backdrop,
+  sidebar visible); sidebar-hidden strip, maximized clipping, snap popup,
+  and mica/mica-alt contrast remain follow-up live checks.
 - Zero-workspace fresh-profile model and default area (Slice B).
 - Move existing tab or link into a workspace by menu/drag.
 - Live copy-clean-link clipboard path; the cleaning helper is tested, but
@@ -242,8 +248,9 @@ The 21-check E2E harness currently lives outside the repo at
 
 ## Known limits and blockers
 
-- Native title bar still appears; custom borderless controls and embedded
-  app icon are Slice A.
+- Borderless window follow-ups: sidebar-hidden CEF top-Y offset, maximized
+  clipping, snap-popup behavior, and mica/mica-alt contrast need live
+  checks; bundle exe icon remains CEF bootstrap's.
 - Fresh profiles still seed named Spaces; the zero-workspace/default-area
   model is Slice B.
 - Cookie/storage contexts are Space-separated, but permission rows are not
@@ -270,11 +277,7 @@ The 21-check E2E harness currently lives outside the repo at
 
 ## Next slices
 
-1. **Slice A — Borderless window**: hide the native bar while preserving the
-   "Tessera" taskbar title, add custom Min/Max/Close and drag region, embed
-   `app.ico`, and verify snap/drag/maximize/minimize/close in isolated
-   profiles.
-2. **Slice B — Zero-workspace model**: fresh profiles start with no named
+1. **Slice B — Zero-workspace model**: fresh profiles start with no named
    workspaces and a default area; `+` creates/names workspaces on demand;
    existing profiles keep their current groups and logins; add menu/drag tab
    and link filing.

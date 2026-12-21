@@ -46,7 +46,7 @@ These are Phase 2 verification captures (2026-12); the current GPUI Zen chrome i
 
 | Area | What works today | Evidence |
 | --- | --- | --- |
-| Window and chrome | Undecorated GPUI window (OS titlebar buttons; Acrylic `Blurred` backdrop by default — `TESSERA_BACKDROP=opaque\|mica\|mica-alt` for comparison; Phase 2 captures were 1440×920) | Verified live |
+| Window and chrome | Borderless GPUI window with custom Min/Max/Close + drag region (native bar hidden, "Tessera" taskbar title preserved; plain exe embeds the T icon, bundle exe keeps CEF bootstrap's icon); Acrylic `Blurred` backdrop by default — `TESSERA_BACKDROP=opaque\|mica\|mica-alt` for comparison | Verified live (opaque) + unit tests |
 | Tabs and Spaces | Studio (legacy global context), Research, Personal plus user-created Spaces; create/rename/delete (Settings → Spaces or sidebar), switch/close (`+`, `X`, `Ctrl+T/W`, `Ctrl+Tab` cycle); pinned tabs; isolated CEF request contexts for non-legacy Spaces (IDs survive rename/reorder) via pre-reconcile `sync_space_keys`; split view (up to 4 panes, divider drag, persists) | Verified live + unit tests |
 | Sidebar | Collapsible (`Ctrl+B`); Spaces with live tab counts + footer add; Library (bookmarks/history/downloads); engine row; Local profile footer; Essentials/Glance per Zen IA | Verified live |
 | Navigation | Omnibox with select-all replacement, paste-and-go, `Esc` restore, ranked suggestions, and disabled-feature discovery; Back/Forward/Reload; per-tab history stacks; scheme allowlist (`http/https/file/data/blob/about`); HTTPS-first upgrade of `http://` main-frame navigations; tracking parameters stripped before load | Verified live + unit tests |
