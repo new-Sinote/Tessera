@@ -558,6 +558,13 @@ pub struct BrowserShell {
     settings: Settings,
     settings_store: Option<SettingsStore>,
     settings_section: SettingsSection,
+    /// Library caches (M3b): loaded on page open from the writable
+    /// profile store; empty when unavailable.
+    history_cache: Vec<Visit>,
+    bookmark_cache: Vec<Bookmark>,
+    folder_cache: Vec<tessera_browser::core::storage::BookmarkFolder>,
+    archive_cache: Vec<tessera_browser::core::storage::ArchivedTab>,
+    download_cache: Vec<tessera_browser::core::storage::DownloadRecord>,
 }
 
 impl BrowserShell {
@@ -692,6 +699,11 @@ impl BrowserShell {
             settings,
             settings_store,
             settings_section: SettingsSection::Appearance,
+            history_cache: Vec::new(),
+            bookmark_cache: Vec::new(),
+            folder_cache: Vec::new(),
+            archive_cache: Vec::new(),
+            download_cache: Vec::new(),
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -740,6 +752,11 @@ impl BrowserShell {
             settings: Settings::default(),
             settings_store: None,
             settings_section: SettingsSection::Appearance,
+            history_cache: Vec::new(),
+            bookmark_cache: Vec::new(),
+            folder_cache: Vec::new(),
+            archive_cache: Vec::new(),
+            download_cache: Vec::new(),
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -796,6 +813,23 @@ impl BrowserShell {
         let now = now_ms();
         self.mark_session_dirty(now);
         true
+    }
+
+    /// Navigates the active tab to an internal page, refreshing
+    /// library caches first (history/bookmarks/downloads twins).
+    fn open_internal_page(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let was_editing = self.omnibox_editing;
+        self.refresh_library();
+        self.session.navigate_active(url.to_owned());
+        if was_editing {
+            self.leave_omnibox(window, cx);
+        }
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.reconcile_engine();
+        self.sync_omnibox_to_active_tab(window, cx);
+        self.sync_engine_host_focus();
+        cx.notify();
     }
 
     /// Persists settings through the sealed store + change log
@@ -858,6 +892,92 @@ impl BrowserShell {
             .into_iter()
             .map(|(id, _, _)| id)
             .collect()
+    }
+
+    /// Loads library caches from the writable profile store
+    /// (history recent 100, bookmarks + folders, archive 50,
+    /// downloads 100). No-op without a store.
+    fn refresh_library(&mut self) {
+        let Some(store) = self.profile.as_ref() else {
+            return;
+        };
+        if let Ok(v) = store.recent_visits(100) {
+            self.history_cache = v;
+        }
+        if let Ok(b) = store.list_bookmarks() {
+            self.bookmark_cache = b;
+        }
+        if let Ok(f) = store.list_bookmark_folders() {
+            self.folder_cache = f;
+        }
+        if let Ok(a) = store.list_archive(50) {
+            self.archive_cache = a;
+        }
+        if let Ok(d) = store.list_downloads(100) {
+            self.download_cache = d;
+        }
+    }
+
+    /// History rows matching `query` (case-insensitive substring
+    /// over URL + title; empty query = recent list).
+    fn filtered_history(&self, query: &str) -> Vec<Visit> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.history_cache.clone();
+        }
+        self.history_cache
+            .iter()
+            .filter(|v| {
+                v.url.to_ascii_lowercase().contains(&q) || v.title.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Bookmarks grouped by folder name (root last): returns
+    /// `(group name, rows)` pairs filtered by `query`.
+    fn bookmark_groups(&self, query: &str) -> Vec<(String, Vec<Bookmark>)> {
+        let q = query.trim().to_ascii_lowercase();
+        let matches = |b: &Bookmark| {
+            q.is_empty()
+                || b.url.to_ascii_lowercase().contains(&q)
+                || b.title.to_ascii_lowercase().contains(&q)
+        };
+        let mut groups: Vec<(String, Vec<Bookmark>)> = Vec::new();
+        let mut by_folder: std::collections::HashMap<Option<i64>, Vec<Bookmark>> =
+            std::collections::HashMap::new();
+        for b in self.bookmark_cache.iter().filter(|b| matches(b)) {
+            by_folder.entry(b.folder_id).or_default().push(b.clone());
+        }
+        for folder in &self.folder_cache {
+            if let Some(rows) = by_folder.remove(&Some(folder.id)) {
+                groups.push((folder.name.clone(), rows));
+            }
+        }
+        if let Some(rows) = by_folder.remove(&None) {
+            groups.push(("Bookmarks".to_owned(), rows));
+        }
+        for (id, rows) in by_folder {
+            groups.push((
+                id.map_or_else(|| "Bookmarks".to_owned(), |i| i.to_string()),
+                rows,
+            ));
+        }
+        groups
+    }
+
+    /// Opens a web URL in the active tab (library row click).
+    fn open_library_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let was_editing = self.omnibox_editing;
+        self.session.navigate_active(url.to_owned());
+        if was_editing {
+            self.leave_omnibox(window, cx);
+        }
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.reconcile_engine();
+        self.sync_omnibox_to_active_tab(window, cx);
+        self.sync_engine_host_focus();
     }
 
     /// Exit-time save: rotate the previous blob, write the current
@@ -1118,15 +1238,7 @@ impl BrowserShell {
             ShellShortcut::Find => self.open_find(window, cx),
             ShellShortcut::CloseFind => self.close_find(window, cx),
             ShellShortcut::OpenSettings => {
-                let was_editing = self.omnibox_editing;
-                self.session
-                    .navigate_active("tessera://settings".to_owned());
-                if was_editing {
-                    self.leave_omnibox(window, cx);
-                }
-                self.reconcile_engine();
-                self.sync_omnibox_to_active_tab(window, cx);
-                self.sync_engine_host_focus();
+                self.open_internal_page("tessera://settings", window, cx);
             }
             ShellShortcut::PrevTab => {
                 self.session.cycle_tab(false);
@@ -1886,16 +1998,7 @@ impl BrowserShell {
                 false,
                 cx,
                 |this, window, cx| {
-                    let was_editing = this.omnibox_editing;
-                    this.session
-                        .navigate_active("tessera://settings".to_owned());
-                    if was_editing {
-                        this.leave_omnibox(window, cx);
-                    }
-                    this.reconcile_engine();
-                    this.sync_omnibox_to_active_tab(window, cx);
-                    this.sync_engine_host_focus();
-                    cx.notify();
+                    this.open_internal_page("tessera://settings", window, cx);
                 },
             ));
         for (space_index, space) in self.session.spaces.iter().enumerate() {
@@ -2303,16 +2406,7 @@ impl BrowserShell {
                     false,
                     cx,
                     |this, window, cx| {
-                        let was_editing = this.omnibox_editing;
-                        this.session
-                            .navigate_active("tessera://settings".to_owned());
-                        if was_editing {
-                            this.leave_omnibox(window, cx);
-                        }
-                        this.reconcile_engine();
-                        this.sync_omnibox_to_active_tab(window, cx);
-                        this.sync_engine_host_focus();
-                        cx.notify();
+                        this.open_internal_page("tessera://settings", window, cx);
                     },
                 ))
                 .child(div().flex_1())
@@ -2496,16 +2590,7 @@ impl BrowserShell {
                     .hover(|style| style.bg(theme.sidebar_accent))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         cx.stop_propagation();
-                        let was_editing = this.omnibox_editing;
-                        this.session
-                            .navigate_active("tessera://bookmarks".to_owned());
-                        if was_editing {
-                            this.leave_omnibox(window, cx);
-                        }
-                        this.reconcile_engine();
-                        this.sync_omnibox_to_active_tab(window, cx);
-                        this.sync_engine_host_focus();
-                        cx.notify();
+                        this.open_internal_page("tessera://bookmarks", window, cx);
                     }))
                     .child(crate::tarn_icon::icon(
                         crate::tarn_icon::Icon::Star,
@@ -3280,14 +3365,375 @@ impl BrowserShell {
             .child("Reset this section")
     }
 
+    /// New-tab page (M3b): date line, honest search hint, Space
+    /// links, engine footer — the egui `newtab_page` twin.
+    fn render_newtab_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mut links = h_flex().items_center().gap_2().flex_wrap();
+        for (index, space) in self.session.spaces.iter().enumerate() {
+            let label = space.name.clone();
+            links = links.child(
+                div()
+                    .id(format!("newtab-space-{index}"))
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let was_editing = this.omnibox_editing;
+                        this.switch_space(index);
+                        this.sync_omnibox_to_active_tab(window, cx);
+                        if was_editing {
+                            this.leave_omnibox(window, cx);
+                        }
+                        this.sync_engine_host_focus();
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_4()
+            .text_color(fg)
+            .child(
+                div()
+                    .text_size(px(22.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("New Tab"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(muted)
+                    .child("Press Ctrl+L and type an address or search."),
+            )
+            .child(links)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("Engine: CEF · Local profile · No telemetry"),
+            )
+    }
+
+    /// History page (M3b): recent visits + recently-closed archive,
+    /// rows navigate on click; retention + counts in the header.
+    fn render_history_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mut body = v_flex()
+            .size_full()
+            .p_4()
+            .gap_2()
+            .text_color(fg)
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("History"),
+            )
+            .child(div().text_size(px(12.0)).text_color(muted).child(format!(
+                "Retention: {} · stored locally in your profile database",
+                self.settings.privacy.history_retention.label()
+            )));
+        if self.profile.is_none() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("History storage is unavailable (profile database failed to open)."),
+            );
+            return body.into_any_element();
+        }
+        if self.history_cache.is_empty() && self.archive_cache.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("Visited pages will appear here and survive restart."),
+            );
+            return body.into_any_element();
+        }
+        for visit in self.filtered_history("") {
+            let url = visit.url.clone();
+            body = body.child(
+                div()
+                    .id(format!("history-{}", visit.url))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.open_library_url(&url, window, cx);
+                        cx.notify();
+                    }))
+                    .child(div().child(visit.title.clone()))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(visit.url.clone()),
+                    ),
+            );
+        }
+        if !self.archive_cache.is_empty() {
+            body = body.child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("Recently closed"),
+            );
+            for entry in &self.archive_cache {
+                let url = entry.url.clone();
+                body = body.child(
+                    div()
+                        .id(format!("archive-{}", entry.url))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.open_library_url(&url, window, cx);
+                            cx.notify();
+                        }))
+                        .child(div().child(entry.title.clone()))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(muted)
+                                .child(format!("{} · {}", entry.space_name, entry.url)),
+                        ),
+                );
+            }
+        }
+        body.into_any_element()
+    }
+
+    /// Bookmarks page (M3b): folders + grouped rows, click opens.
+    fn render_bookmarks_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mut body = v_flex().size_full().p_4().gap_2().text_color(fg).child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child("Bookmarks"),
+        );
+        if self.profile.is_none() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("Bookmark storage is unavailable (profile database failed to open)."),
+            );
+            return body.into_any_element();
+        }
+        if self.bookmark_cache.is_empty() && self.folder_cache.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("No bookmarks yet. Press Ctrl+D on a page to bookmark it."),
+            );
+            return body.into_any_element();
+        }
+        for (group, rows) in self.bookmark_groups("") {
+            body = body.child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(group),
+            );
+            for bookmark in rows {
+                let url = bookmark.url.clone();
+                body = body.child(
+                    div()
+                        .id(format!("bookmark-{}", bookmark.url))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.open_library_url(&url, window, cx);
+                            cx.notify();
+                        }))
+                        .child(div().child(bookmark.title.clone()))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(muted)
+                                .child(bookmark.url.clone()),
+                        ),
+                );
+            }
+        }
+        body.into_any_element()
+    }
+
+    /// Downloads page (M3b): active rows are in the sidebar;
+    /// finished records list here with remove/clear actions.
+    fn render_downloads_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mut body = v_flex().size_full().p_4().gap_2().text_color(fg).child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child("Downloads"),
+        );
+        if self.profile.is_none() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("Download records are unavailable (profile database failed to open)."),
+            );
+            return body.into_any_element();
+        }
+        if self.download_cache.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("Files downloaded from web pages are saved in your Downloads folder."),
+            );
+            return body.into_any_element();
+        }
+        for record in self.download_cache.clone() {
+            let label = download_label(&record.path, &record.url);
+            let rid = record.id;
+            body = body.child(
+                div()
+                    .id(format!("download-row-{rid}"))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(label))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(record.path.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(record.state.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(format!("download-remove-{rid}"))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_primary))
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if let Some(store) = this.profile.as_mut() {
+                                    if store.delete_download(rid).is_ok() {
+                                        this.refresh_library();
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("Remove"),
+                    ),
+            );
+        }
+        body = body.child(
+            div()
+                .id("downloads-clear")
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.sidebar_accent))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(store) = this.profile.as_mut() {
+                        if store.clear_downloads().is_ok() {
+                            this.refresh_library();
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child("Clear finished downloads"),
+        );
+        body.into_any_element()
+    }
+
+    /// Engine page (M3b): backend/version/switch state, read-only.
+    fn render_engine_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let devtools = self.engine.as_ref().is_some_and(|e| e.devtools_enabled());
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_2()
+            .text_color(fg)
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Engine"),
+            )
+            .child(div().child("CEF engine 158.1.1 (Chromium 158.0.7)"))
+            .child(div().text_size(px(12.0)).text_color(muted).child(format!(
+                "DevTools {} · GPU {} · Sandbox bundled layout",
+                if devtools {
+                    "on (TESSERA_DEVTOOLS=1)"
+                } else {
+                    "off"
+                },
+                if std::env::var("TESSERA_DISABLE_GPU").is_ok() {
+                    "off"
+                } else {
+                    "on"
+                }
+            )))
+            .into_any_element()
+    }
+
     /// Internal-page router: settings renders GPUI content; other
     /// internal pages keep the honest placeholder (M3 continues
     /// with history/bookmarks/downloads twins).
     fn internal_page(&self, url: &str, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        if url == "tessera://settings" {
-            Some(self.render_settings_page(cx).into_any_element())
-        } else {
-            None
+        match url {
+            "tessera://settings" => Some(self.render_settings_page(cx).into_any_element()),
+            "tessera://newtab" => Some(self.render_newtab_page(cx).into_any_element()),
+            "tessera://history" => Some(self.render_history_page(cx).into_any_element()),
+            "tessera://bookmarks" => Some(self.render_bookmarks_page(cx).into_any_element()),
+            "tessera://downloads" => Some(self.render_downloads_page(cx).into_any_element()),
+            "tessera://engine" => Some(self.render_engine_page(cx).into_any_element()),
+            _ => None,
         }
     }
 
@@ -3486,16 +3932,7 @@ impl Render for BrowserShell {
                 this.toggle_find(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettingsAction, window, cx| {
-                let was_editing = this.omnibox_editing;
-                this.session
-                    .navigate_active("tessera://settings".to_owned());
-                if was_editing {
-                    this.leave_omnibox(window, cx);
-                }
-                this.reconcile_engine();
-                this.sync_omnibox_to_active_tab(window, cx);
-                this.sync_engine_host_focus();
-                cx.notify();
+                this.open_internal_page("tessera://settings", window, cx);
             }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
                 this.session.cycle_tab(false);
@@ -3616,16 +4053,7 @@ impl Render for BrowserShell {
                         false,
                         cx,
                         |this, window, cx| {
-                            let was_editing = this.omnibox_editing;
-                            this.session
-                                .navigate_active("tessera://settings".to_owned());
-                            if was_editing {
-                                this.leave_omnibox(window, cx);
-                            }
-                            this.reconcile_engine();
-                            this.sync_omnibox_to_active_tab(window, cx);
-                            this.sync_engine_host_focus();
-                            cx.notify();
+                            this.open_internal_page("tessera://settings", window, cx);
                         },
                     )),
             )
@@ -4251,6 +4679,55 @@ mod tests {
             "search finds the cookie feature: {hits:?}"
         );
         assert!(shell.search_settings("").is_empty());
+    }
+
+    #[test]
+    fn history_query_filters_and_empty_query_lists_recent() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.history_cache = vec![
+            Visit {
+                url: "https://rust-lang.org".to_owned(),
+                title: "Rust".to_owned(),
+                visited_at_ms: 2,
+            },
+            Visit {
+                url: "https://example.com".to_owned(),
+                title: "Example".to_owned(),
+                visited_at_ms: 1,
+            },
+        ];
+        assert_eq!(shell.filtered_history("").len(), 2);
+        let hits = shell.filtered_history("rust");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://rust-lang.org");
+    }
+
+    #[test]
+    fn bookmark_rows_group_by_folder() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.bookmark_cache = vec![
+            Bookmark {
+                url: "https://a.example".to_owned(),
+                title: "A".to_owned(),
+                created_at_ms: 1,
+                folder_id: Some(7),
+            },
+            Bookmark {
+                url: "https://b.example".to_owned(),
+                title: "B".to_owned(),
+                created_at_ms: 2,
+                folder_id: None,
+            },
+        ];
+        shell.folder_cache = vec![tessera_browser::core::storage::BookmarkFolder {
+            id: 7,
+            name: "Work".to_owned(),
+        }];
+        let groups = shell.bookmark_groups("");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "Work");
+        assert_eq!(groups[0].1.len(), 1);
+        assert_eq!(shell.bookmark_groups("zzz").len(), 0);
     }
 
     #[test]
