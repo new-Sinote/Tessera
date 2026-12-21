@@ -1,5 +1,5 @@
-- **Status:** COMPLETE — queue A→G done; security + quality audit fixes landed, rust-reviewer verdict pending
-- **Commits:** `e6a3815` RULEBOOK · `b7869b2`/`e7b3b30`/`37fc199`/`067b1ae` Slice A · `4a3ce4a`/`af91a2a`/`395677f`/`f9bfdba`/`3b87ea5` Slice B · `c426da1` Slice C · `059b595` Slice D · `67218af` Slice E · `6a87868` F1 · `88428a4` F2 · `f1f0b05` F3 · `c72b81d` F4 · `964960b` Slice G · `da8ba72` docs · `5af319f` security fixes B1-B4/M1-M3/L1 · `23b012d` quality fixes B2/B3/B5+W1/W2/W4/W5/W10/W11/W13/W14 (all pushed)
+- **Status:** COMPLETE — queue A→G done; all three final audits addressed (security `5af319f`, quality `23b012d`, rust `95cb72c`); final gate green; shutting down per RULEBOOK §6.6
+- **Commits:** `e6a3815` RULEBOOK · `b7869b2`/`e7b3b30`/`37fc199`/`067b1ae` Slice A · `4a3ce4a`/`af91a2a`/`395677f`/`f9bfdba`/`3b87ea5` Slice B · `c426da1` Slice C · `059b595` Slice D · `67218af` Slice E · `6a87868` F1 · `88428a4` F2 · `f1f0b05` F3 · `c72b81d` F4 · `964960b` Slice G · `da8ba72` docs · `5af319f` security fixes B1-B4/M1-M3/L1 · `23b012d` quality fixes B2/B3/B5+W1/W2/W4/W5/W10/W11/W13/W14 · `95cb72c` rust-review leftovers (all pushed)
 - **Tests (browser / GPUI):** `212` / `102`
 - **Builds (plain / bundle):** pass · pass (sandbox build + bundle assembly verified at G)
 - **Decisions made:** Blob v4 always; single-global-owner invariant; move returns Result<context_changed, reason>; OS NC handling is sole window-control actor; loopback exempt from HTTPS-first; cosmetic filtering honestly unimplemented (no selector engine, no toggle).
