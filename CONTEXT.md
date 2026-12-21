@@ -13,10 +13,10 @@ disagree, current code and Git win.
   Slice A plan, and Slice B plan (`96b5fde`, `bbd02a5`); those are documents,
   not implemented features. This CONTEXT rewrite is the next commit on the
   agent branch and is not fast-forwarded to `main` unless separately pushed.
-- Last full Rust gate: browser 188/188, GPUI 88/88 (Slice A A1–A3 +
-  review fixes, 2026-12-22), fmt/clippy clean, plain + sandbox release
-  builds and bundle assembly (17/17) passed. Rerun the gate before citing
-  counts after the next code change.
+- Last full Rust gate: browser 201/201, GPUI 91/91 (Slice B complete,
+  2026-12-22), fmt/clippy clean, plain + sandbox release builds and
+  bundle assembly passed. Rerun the gate before citing counts after the
+  next code change.
 - Two untracked research files may exist locally
   (`docs/research/GUI_FRAMEWORK_COMPARISON.md`,
   `docs/research/PAINT_PATH_COMPARISON.md`); they are not part of the
@@ -60,14 +60,19 @@ Build a calm, fast, private Windows desktop browser in Rust:
 - Sidebar-first tabs and Spaces, pinned tabs/Essentials, Library pages,
   downloads, history/bookmarks, find, zoom, print, split view up to four
   panes, and internal `tessera://` pages.
-- Current starter profiles still seed Studio, Research, and Personal.
-  Studio is the persisted `legacy_global` Space and remains on the global CEF
-  context. Research, Personal, and user-created Spaces use stable
-  `id:<n>` CEF request contexts. The zero-workspace/default-area model is
-  planned in Slice B, not implemented yet.
-- Spaces can be created, renamed, and deleted. Creation currently requires a
-  name through the existing editor. There is no move-existing-tab-to-Space
-  operation or drag-tab-onto-Space filing yet.
+- Fresh profiles start at zero named workspaces (Slice B): a built-in
+  unnamed default tabs area owns the global CEF context (`""`), and named
+  Spaces are created on demand via `+` (name editor). Existing profiles are
+  untouched: their named Spaces (including a persisted `legacy_global`
+  Studio, which keeps `""`) restore verbatim, and the default area stays
+  disabled while a legacy Space exists (single-global-owner invariant).
+  Named Spaces use stable `id:<n>` CEF request contexts.
+- Spaces can be created, renamed, and deleted (named Spaces down to zero;
+  the default area is undeletable and read-only in Settings → Spaces).
+  Tabs and links file into areas via the page context menu (Move/Open in
+  rows) or by dragging a tab row onto a footer dot; private tabs and sole
+  tabs refuse (toast explains). Cross-context moves reload the page in the
+  new context — the UI says so; zero-reload moves are not claimed.
 - The omnibox supports select-all replacement, paste-and-go, Esc restore,
   ranked suggestions, and disabled-feature discovery rows.
 - Keyboard shortcuts include Ctrl+T/W/L/B/R/`, Ctrl+Tab/Ctrl+Shift+Tab,
@@ -84,8 +89,9 @@ Build a calm, fast, private Windows desktop browser in Rust:
   engine reconciliation. Private tabs never receive a persistent Space key
   and use the ephemeral CEF context.
 - Session persistence uses profile DB schema v8 and settings schema v2.
-  Session blobs currently use the v3 format with stable Space IDs and the
-  persisted `legacy_global` flag.
+  Session blobs use v4 (top-level `default` area; `active_space` is an area
+  index); the reader accepts v1–v4, remapping older named indices. Stable
+  Space IDs and the persisted `legacy_global` flag are unchanged.
 - History, bookmarks, downloads, permissions, archives, session backups,
   crash marker, split state, and sealed credentials persist locally.
 - Split view works and persists. Memory saver discards idle tabs and
@@ -131,8 +137,6 @@ Build a calm, fast, private Windows desktop browser in Rust:
   for the borderless window were screenshot-verified once (opaque backdrop,
   sidebar visible); sidebar-hidden strip, maximized clipping, snap popup,
   and mica/mica-alt contrast remain follow-up live checks.
-- Zero-workspace fresh-profile model and default area (Slice B).
-- Move existing tab or link into a workspace by menu/drag.
 - Live copy-clean-link clipboard path; the cleaning helper is tested, but
   CEF context-menu CopyLink currently cancels.
 - Letterboxed viewport; `engine/geometry.rs` contains the pure helper only.
@@ -251,8 +255,11 @@ The 21-check E2E harness currently lives outside the repo at
 - Borderless window follow-ups: sidebar-hidden CEF top-Y offset, maximized
   clipping, snap-popup behavior, and mica/mica-alt contrast need live
   checks; bundle exe icon remains CEF bootstrap's.
-- Fresh profiles still seed named Spaces; the zero-workspace/default-area
-  model is Slice B.
+- Drag-to-file has no drag-over dot highlight yet (drop still files).
+  Fresh-profile first paint is unit-proven but was not screenshot-verified:
+  the profile DB path resolves via KnownFolder (`BaseDirs`), which ignores
+  `APPDATA` overrides, so env-isolated live launches still open the real
+  profile DB (CEF cache isolation via `LOCALAPPDATA` does apply).
 - Cookie/storage contexts are Space-separated, but permission rows are not
   yet fully Space-scoped in production paths.
 - Shields has persistence and parameter-stripping enforcement only; no UI
@@ -277,20 +284,16 @@ The 21-check E2E harness currently lives outside the repo at
 
 ## Next slices
 
-1. **Slice B — Zero-workspace model**: fresh profiles start with no named
-   workspaces and a default area; `+` creates/names workspaces on demand;
-   existing profiles keep their current groups and logins; add menu/drag tab
-   and link filing.
-3. **Privacy completion**: Shields UI/layer enforcement, live copy-clean
+1. **Privacy completion**: Shields UI/layer enforcement, live copy-clean
    link, letterbox wiring, `tessera://engine` diagnostics, permission-host
    wiring, and `ClearSiteDataTask` cleanup.
-4. **Closure/hygiene**: GPUI live proofs, move the E2E harness into the repo,
+2. **Closure/hygiene**: GPUI live proofs, move the E2E harness into the repo,
    refresh screenshots, and finish repository/doc hygiene.
-5. **Daily-driver gaps**: in-page autofill; WebAuthn/DevTools/CDP only if
+3. **Daily-driver gaps**: in-page autofill; WebAuthn/DevTools/CDP only if
    their CEF blockers are resolved.
-6. **Benchmark gate**: create and run `BENCHMARKS.md` before performance
+4. **Benchmark gate**: create and run `BENCHMARKS.md` before performance
    claims or experimental low-RAM flags.
-7. **R7 production**: reproducible bundle, NSIS/WiX installer, signing,
+5. **R7 production**: reproducible bundle, NSIS/WiX installer, signing,
    signed update rehearsal, CI, SBOM/dependency checks, and winget.
 
 ## Working rules

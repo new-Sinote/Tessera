@@ -1,6 +1,6 @@
-- **Status:** READY — setup complete
-- **Commits:** `<none yet — setup only, uncommitted pending owner approval>`
-- **Tests (browser / GPUI):** `<not run in setup>`
-- **Builds (plain / bundle):** `<not run in setup>` · `<not run in setup>`
-- **Decisions made:** `<none — no Slice A–H work started>`
-- **Skipped / Blocked / Next command:** `<awaiting owner instruction>`
+- **Status:** IN PROGRESS — Slice B complete; Slice C next
+- **Commits:** `e6a3815` RULEBOOK update · `b7869b2` A1-A2 · `e7b3b30` A3 icon · `37fc199` A review fixes · `067b1ae` A4 docs · `4a3ce4a` B1/B2/B5 zero-workspace core+GPUI · `af91a2a` B3 filing core · `395677f` B security hardening · `f9bfdba` B4 filing GPUI
+- **Tests (browser / GPUI):** `201` / `91`
+- **Builds (plain / bundle):** pass · pass (sandbox build + bundle assembly verified at B4)
+- **Decisions made:** Blob v4 always (top-level `default`, area-index active); default area enabled iff no legacy_global Space (single `""` owner); move returns Result<context_changed, reason>; flat filing menu rows (no submenu); drag slots omit private/sole tabs; no drag-over dot highlight yet.
+- **Skipped / Blocked / Next command:** Fresh-profile live screenshot BLOCKED by platform path resolution: profile DB uses KnownFolder (BaseDirs) ignoring APPDATA env, so env-"isolated" launches open the real profile DB (CEF cache isolation works). During the B1 live check the real v3 profile restored and migrated losslessly to v4 (clean_exit=1, v3 backups retained; tabs/ids/names preserved) — no further real-profile launches. Fresh first paint is unit-proven. Next: Slice C (reopen/micro-interactions).
