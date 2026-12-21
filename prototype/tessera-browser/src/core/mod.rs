@@ -565,9 +565,9 @@ pub struct Tab {
 
 /// The Space that keeps the legacy (pre-R4d) global request context and
 /// plain permission keys, so existing cookies/decisions stay valid.
-/// F1: keyed by stable Space id now; the name constant is only the
-/// migration seed for pre-F1 blobs (the Space named "Studio" at restore
-/// time is marked legacy and keeps the plain/global treatment).
+/// F1: durable identity is `Space::legacy_global` (persisted, at most
+/// one Space); the name constant is only the migration seed marking
+/// the legacy Space in pre-F1 blobs at restore time.
 pub const LEGACY_SPACE_NAME: &str = "Studio";
 
 /// Stable isolation key for a Space (F1): `id:<n>`. The engine's
@@ -578,9 +578,9 @@ pub fn space_isolation_key(space_id: u64) -> String {
 }
 
 /// Effective permission-store host for per-Space scoping (F1: id-keyed).
-/// The legacy Space (id 0 sentinel = unknown/legacy) keeps the plain
-/// origin so pre-F1 decisions stay valid; other Spaces are prefixed
-/// with their stable isolation key.
+/// The legacy-global Space (empty key) keeps the plain origin so
+/// pre-F1 decisions stay valid; other Spaces are prefixed with their
+/// stable isolation key.
 pub fn permission_db_host(space_key: &str, origin: &str) -> String {
     if space_key.is_empty() || space_key == "id:0" {
         origin.to_owned()
@@ -778,6 +778,13 @@ pub struct Space {
     /// renames. 0 = legacy/unknown (pre-F1 starter spaces before
     /// allocation in tests); real sessions always allocate ≥ 1.
     pub id: u64,
+    /// Legacy-global Space (pre-R4d): keeps the global CEF request
+    /// context and plain permission hosts. Exactly the first Space
+    /// seeded by `starter()` (or the Space named "Studio" in a
+    /// pre-F1 blob at restore) carries this; persisted in the blob
+    /// so identity survives renames/reordering. Never true for
+    /// user-created Spaces.
+    pub legacy_global: bool,
     pub name: String,
     pub color: SpaceColor,
     pub description: String,
@@ -849,8 +856,13 @@ impl Session {
             let id = allocate_tab_id();
             tabs.push(Tab::new(id, url.clone(), self.engine_name));
         }
+        // Only the FIRST seeded Space (Studio) is legacy-global;
+        // it keeps the pre-R4d global CEF context + plain
+        // permission hosts so existing logins/storage stay valid.
+        let legacy_global = self.spaces.is_empty();
         self.spaces.push(Space {
             id: allocate_space_id(),
+            legacy_global,
             name: name.to_owned(),
             color,
             description: description.to_owned(),
@@ -1082,11 +1094,14 @@ impl Session {
     }
 
     /// Stable isolation key of the Space containing `tab_id` (F1):
-    /// `id:<n>` for real Spaces, empty for unknown tabs.
+    /// `id:<n>` for isolated Spaces, empty for the legacy-global
+    /// Space and for unknown tabs (both mean: global context).
     pub fn space_key_of_tab(&self, tab_id: u64) -> String {
         match self.space_index_of_tab(tab_id) {
-            Some(index) => space_isolation_key(self.spaces[index].id),
-            None => String::new(),
+            Some(index) if !self.spaces[index].legacy_global => {
+                space_isolation_key(self.spaces[index].id)
+            }
+            _ => String::new(),
         }
     }
 
@@ -1123,6 +1138,7 @@ impl Session {
         let tab = Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), self.engine_name);
         self.spaces.push(Space {
             id: allocate_space_id(),
+            legacy_global: false,
             name: name.to_owned(),
             color,
             description: String::new(),
@@ -1382,6 +1398,7 @@ pub fn serialize_session(session: &Session) -> String {
                 .unwrap_or(0);
             Some(serde_json::json!({
                 "id": space.id,
+                "legacy_global": space.legacy_global,
                 "name": space.name,
                 "color": color,
                 "description": space.description,
@@ -1579,19 +1596,37 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
         // must survive restarts); pre-F1 blobs allocate fresh ids
         // (their name-keyed contexts/permissions migrate by the
         // caller's one-time storage migration, see storage.rs).
-        let space_id = space_json
+        let persisted_id = space_json
             .get("id")
             .and_then(|value| value.as_u64())
-            .filter(|id| *id != 0)
-            .unwrap_or_else(allocate_space_id);
+            .filter(|id| *id != 0);
+        let space_id = persisted_id.unwrap_or_else(allocate_space_id);
         observe_space_id(space_id);
+        // Legacy-global identity: explicit flag wins; pre-flag
+        // blobs mark the Space named "Studio" (migration seed).
+        // Only the FIRST such Space may be legacy — a second
+        // flagged/named Studio stays a normal isolated Space so
+        // the invariant "at most one global Space" always holds.
+        // A blob WITH a persisted id but no flag stays isolated:
+        // such blobs postdate F1, and by the wiring commit its
+        // Studio already ran in the id context — continuity with
+        // the latest behavior beats guessing at the older global
+        // one (the 0dedb88..3fdf97e window is indistinguishable).
+        let space_name = space_json
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("Space")
+            .to_owned();
+        let legacy_global = !spaces.iter().any(|existing: &Space| existing.legacy_global)
+            && (space_json
+                .get("legacy_global")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+                || (persisted_id.is_none() && space_name == LEGACY_SPACE_NAME));
         spaces.push(Space {
             id: space_id,
-            name: space_json
-                .get("name")
-                .and_then(|value| value.as_str())
-                .unwrap_or("Space")
-                .to_owned(),
+            legacy_global,
+            name: space_name,
             color: match space_json.get("color").and_then(|value| value.as_str()) {
                 Some("teal") => SpaceColor::Teal,
                 Some("violet") => SpaceColor::Violet,
@@ -1779,10 +1814,13 @@ mod tests {
             session.space_name_of_tab(research_tab).as_deref(),
             Some("Research")
         );
-        // F1: isolation keys are id-based and stable across renames.
+        // F1: isolated Spaces key by stable id across renames; the
+        // legacy-global Studio Space yields an EMPTY key (global
+        // context + plain permission hosts) — never "id:0".
         let studio_key = session.space_key_of_tab(studio_tab);
         let research_key = session.space_key_of_tab(research_tab);
-        assert!(studio_key.starts_with("id:") && studio_key != "id:0");
+        assert_eq!(studio_key, "", "legacy Studio keeps global treatment");
+        assert!(research_key.starts_with("id:") && research_key != "id:0");
         assert_ne!(studio_key, research_key);
         assert_eq!(session.space_key_of_tab(u64::MAX), "");
         // Legacy/unknown keys keep plain (pre-F1) permission hosts.
@@ -1964,6 +2002,98 @@ mod tests {
         let restored = restore_session(blob).expect("v2 blob restores");
         assert_eq!(restored.spaces.len(), 1);
         assert_ne!(restored.spaces[0].id, 0);
+        // Migration seed: the pre-F1 "Studio" Space is legacy-global.
+        assert!(
+            restored.spaces[0].legacy_global,
+            "pre-F1 Studio must restore as legacy-global (global context)"
+        );
+        assert_eq!(
+            restored.space_key_of_tab(restored.spaces[0].tabs[0].id),
+            "",
+            "legacy Space yields no isolation key"
+        );
+    }
+
+    #[test]
+    fn legacy_global_identity_survives_round_trip_and_rename() {
+        let session = Session::starter();
+        assert!(session.spaces[0].legacy_global, "starter Studio is legacy");
+        assert!(
+            !session.spaces[1].legacy_global && !session.spaces[2].legacy_global,
+            "only the first starter Space is legacy"
+        );
+        assert_eq!(session.spaces.iter().filter(|s| s.legacy_global).count(), 1);
+        let blob = serialize_session(&session);
+        let restored = restore_session(&blob).expect("restores");
+        assert!(restored.spaces[0].legacy_global, "flag persisted");
+        assert_eq!(
+            restored.spaces.iter().filter(|s| s.legacy_global).count(),
+            1
+        );
+        // Renaming the legacy Space keeps its global identity (key
+        // stays empty); isolated Spaces keep id:<n> keys.
+        let mut renamed = restored;
+        assert!(renamed.rename_space(0, "Renamed Studio"));
+        assert!(renamed.spaces[0].legacy_global, "rename keeps legacy flag");
+        assert_eq!(
+            renamed.space_key_of_tab(renamed.spaces[0].tabs[0].id),
+            "",
+            "renamed legacy Space still global"
+        );
+        assert_eq!(
+            renamed.space_key_of_tab(renamed.spaces[1].tabs[0].id),
+            space_isolation_key(renamed.spaces[1].id)
+        );
+        // Created Spaces are never legacy.
+        let index = renamed.create_space("Fresh").expect("creates");
+        assert!(!renamed.spaces[index].legacy_global);
+        // Rename survives PERSISTENCE too (re-serialize after rename).
+        let blob2 = serialize_session(&renamed);
+        let restored2 = restore_session(&blob2).expect("restores renamed");
+        assert!(
+            restored2.spaces[0].legacy_global,
+            "flag survives rename+persist"
+        );
+        assert_eq!(restored2.spaces[0].name, "Renamed Studio");
+        assert_eq!(
+            restored2.space_key_of_tab(restored2.spaces[0].tabs[0].id),
+            ""
+        );
+    }
+
+    #[test]
+    fn v3_blob_with_id_but_no_flag_restores_isolated() {
+        // Intentional: id-present Studio without the flag stays
+        // isolated (continuity with latest behavior; see restore).
+        let blob = r#"{"v":3,"active_space":0,"spaces":[{"id":7,"name":"Studio","color":"amber","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]}]}"#;
+        let restored = restore_session(blob).expect("v3 blob restores");
+        assert!(!restored.spaces[0].legacy_global);
+        assert_eq!(
+            restored.space_key_of_tab(restored.spaces[0].tabs[0].id),
+            "id:7"
+        );
+    }
+
+    #[test]
+    fn crafted_double_legacy_blob_keeps_at_most_one_global() {
+        // 1st: pre-F1 Studio (no id) qualifies by name seed.
+        // 2nd: explicit flag — must be dropped (at-most-one).
+        let blob = r#"{"v":3,"active_space":0,"spaces":[{"name":"Studio","color":"amber","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]},{"id":9,"legacy_global":true,"name":"Second","color":"teal","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]}]}"#;
+        let restored = restore_session(blob).expect("crafted blob restores");
+        assert_eq!(
+            restored.spaces.iter().filter(|s| s.legacy_global).count(),
+            1,
+            "at most one legacy Space"
+        );
+        assert!(
+            restored.spaces[0].legacy_global,
+            "first qualifying Space wins"
+        );
+        assert!(!restored.spaces[1].legacy_global);
+        assert_eq!(
+            restored.space_key_of_tab(restored.spaces[1].tabs[0].id),
+            "id:9"
+        );
     }
 
     #[test]

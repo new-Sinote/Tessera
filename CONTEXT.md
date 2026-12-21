@@ -48,11 +48,17 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
 - **Profile DB** (`%APPDATA%\Tessera\profile.db`, schema v8): visits/FTS5,
   bookmarks, downloads, permissions, session blob (+rotated backups,
   archive, meta/crash marker), sealed DPAPI credentials. Spaces carry
-  stable ids (F1); per-Space CEF contexts/permissions are **core-ready**
-  but the GPUI shell does not yet call `Engine::sync_space_keys`, so
-  cookie/permission separation is not live in the GPUI shell today
-  (deferred wiring, see below). Studio keeps the legacy global
-  context. Split view (R4b) works and persists. DevTools/CDP is
+  stable ids (F1) plus a durable `legacy_global` flag (exactly one
+  Space — the seeded Studio — persisted in the session blob).
+  Per-Space CEF contexts are live: GPUI reconcile syncs
+  tab→`id:<n>` keys (`sync_space_keys`) before reconciliation;
+  private tabs never sync a persistent key and always use the
+  ephemeral context; the legacy Space yields an empty key and
+  stays on the global context (existing cookies/storage valid).
+  Permission scoping is **not** yet wired to those keys in the
+  GPUI/CEF paths (`permission_db_host` has no production caller),
+  so claim cookie-context separation only, not permission
+  separation. Split view (R4b) works and persists. DevTools/CDP is
   env-gated (`TESSERA_DEVTOOLS=1`).
 - **Step 5 surfaces (2026-12-21):** first-run welcome overlay
   (existence-only browser detection, preset/origin starting points,
@@ -62,7 +68,7 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
   id-keyed), sidebar footer **+**, omnibox “Enable <feature>”
   discovery rows (reserved suggestion slot, private-tab suppressed).
   Horizontal tab bar is **not built** (Chrome/Edge pack says so
-  honestly). Deferred: `sync_space_keys` wiring, native WS_POPUP
+  honestly). Deferred: permission-host wiring, native WS_POPUP
   command palette (Enable rows live in the sidebar suggestion panel).
 - **Web engine: CEF only.** `cef 158.1.1` crate (CEF 158.0.7 binaries), one
   windowed native child HWND per web tab inside the content rect,
@@ -145,7 +151,7 @@ Gate after any code change, from `prototype/tessera-browser` (VS env loaded):
 ```sh
 cargo fmt --check
 cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline        # 171 browser + 78 GPUI tests (2026-12-21; rerun, don't cite stale)
+cargo test --offline        # 186 browser + 87 GPUI tests (2026-12-21; rerun, don't cite stale)
 cargo build --offline --release
 ```
 
@@ -222,10 +228,11 @@ running user instance). Never claim untested results; never weaken tests.
   no extensions/media yet; no WebAuthn authenticator or in-page form
   autofill (vault reaches HTTP-auth only); DevTools window rendering
   unproven (no `devtools_resources.pak` in the CEF distribution);
-  per-Space CEF contexts not yet wired in GPUI (`sync_space_keys`
-  has no caller — Spaces are separate tab sets today, not yet
-  separate cookie jars); horizontal tab bar not built; settings
-  pointer-only controls lack keyboard focus/roles (app-wide pattern).
+  per-Space permission scoping not yet wired (`permission_db_host`
+  has no production caller — contexts are separated, permission
+  rows are not yet Space-scoped in GPUI/CEF paths); horizontal
+  tab bar not built; settings pointer-only controls lack keyboard
+  focus/roles (app-wide pattern).
 
 ## Repo map
 

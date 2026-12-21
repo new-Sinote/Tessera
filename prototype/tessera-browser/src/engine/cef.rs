@@ -516,6 +516,15 @@ impl CefEngine {
     /// affects future browser creation; a live browser keeps the
     /// context it was created in.
     pub fn sync_space_keys(&mut self, keys: &[(u64, String)]) {
+        // Pending upsert covers ONLY unregistered tabs: registered
+        // tabs update in place below and must never re-enter the
+        // pending table (it would grow to every live tab).
+        let pending_keys: Vec<(u64, String)> = keys
+            .iter()
+            .filter(|(tab_id, _)| !self.tabs.contains_key(tab_id))
+            .cloned()
+            .collect();
+        sync_pending_space_keys(&mut self.pending_space_keys, &pending_keys);
         for (tab_id, space_name) in keys {
             if let Some(tab) = self.tabs.get(tab_id) {
                 let mut state = lock_state(&tab.shared);
@@ -524,7 +533,6 @@ impl CefEngine {
                 }
             }
         }
-        sync_pending_space_keys(&mut self.pending_space_keys, keys);
     }
 
     fn take_pending_space_key(&mut self, tab_id: u64) -> Option<String> {

@@ -3252,8 +3252,11 @@ impl BrowserShell {
     pub fn reconcile_engine(&mut self) {
         let (valid_tabs, active, panes) = self.reconcile_inputs();
         let active_ref = active.as_ref().map(|(id, url)| (*id, url.as_str()));
-        // Derive keys before borrowing the engine mutably; sync
-        // first so pending/new tabs register with the right context.
+        // No engine attached: skip derivation entirely (reconcile
+        // is per-frame; allocating pairs would be pure waste).
+        if self.engine.is_none() {
+            return;
+        }
         let keys = self.space_key_sync_pairs();
         if let Some(engine) = self.engine.as_mut() {
             engine.sync_space_keys(&keys);
@@ -4123,37 +4126,84 @@ mod tests {
     fn space_key_sync_pairs_map_starter_tabs_to_stable_ids() {
         let shell = BrowserShell::new_for_test(Session::starter());
         let pairs = shell.space_key_sync_pairs();
-        assert_eq!(pairs.len(), shell.session.total_tabs(), "{pairs:?}");
+        // Legacy Studio (spaces[0], legacy_global) produces NO pair:
+        // it stays on the global CEF context (creation.rs empty-key
+        // path), preserving pre-isolation cookies/storage. Every
+        // other starter tab keyed by its Space's stable id.
+        let legacy_tabs: Vec<u64> = shell.session.spaces[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .collect();
+        let isolated_tabs = shell.session.total_tabs() - legacy_tabs.len();
+        assert_eq!(pairs.len(), isolated_tabs, "{pairs:?}");
+        for tab_id in &legacy_tabs {
+            assert!(
+                pairs.iter().all(|(id, _)| id != tab_id),
+                "legacy tab {tab_id} must not sync a persistent key"
+            );
+            assert_eq!(
+                shell.session.space_key_of_tab(*tab_id),
+                "",
+                "legacy Space key is empty (global)"
+            );
+        }
         for (tab_id, key) in &pairs {
             let expected = shell.session.space_key_of_tab(*tab_id);
-            assert!(!expected.is_empty(), "real tab {tab_id} must have a key");
+            assert!(
+                !expected.is_empty(),
+                "isolated tab {tab_id} must have a key"
+            );
             assert_eq!(key, &expected, "tab {tab_id} keyed by owning Space id");
             assert!(key.starts_with("id:"), "stable id key: {key}");
+            assert_ne!(*key, "id:0", "no sentinel keys emitted");
         }
         // Keys follow Space identity, not row position: every tab in
-        // one Space shares that Space's key, and Spaces differ.
-        let first_space = &shell.session.spaces[0];
-        let first_key = tessera_browser::core::space_isolation_key(first_space.id);
-        for tab in &first_space.tabs {
+        // an isolated Space shares that Space's key, and Spaces differ.
+        let isolated_space = &shell.session.spaces[1];
+        let isolated_key = tessera_browser::core::space_isolation_key(isolated_space.id);
+        for tab in &isolated_space.tabs {
             assert!(
                 pairs
                     .iter()
-                    .any(|(id, key)| *id == tab.id && *key == first_key),
-                "tab {} in first Space",
+                    .any(|(id, key)| *id == tab.id && *key == isolated_key),
+                "tab {} in isolated Space",
                 tab.id
             );
         }
-        let second_key = tessera_browser::core::space_isolation_key(shell.session.spaces[1].id);
-        assert_ne!(first_key, second_key);
+        let third_key = tessera_browser::core::space_isolation_key(shell.session.spaces[2].id);
+        assert_ne!(isolated_key, third_key);
+    }
+
+    #[test]
+    fn space_key_sync_pairs_stable_under_space_reorder() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let before = shell.space_key_sync_pairs();
+        // Reverse Space order (simulates restored/reordered session):
+        // per-tab keys must be identical — identity follows Space id.
+        shell.session.spaces.reverse();
+        let after = shell.space_key_sync_pairs();
+        let mut before_sorted = before.clone();
+        let mut after_sorted = after.clone();
+        before_sorted.sort();
+        after_sorted.sort();
+        assert_eq!(before_sorted, after_sorted, "keys survive reorder");
     }
 
     #[test]
     fn space_key_sync_pairs_skip_private_tabs() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
-        let total_before = shell.session.total_tabs();
+        let syncable_before = shell.space_key_sync_pairs().len();
+        // Private tab in an ISOLATED Space: only the `tab.private`
+        // filter can exclude it (its Space key is non-empty).
+        shell.session.switch_space(1);
         let private_id = shell.new_private_tab();
         let pairs = shell.space_key_sync_pairs();
-        assert_eq!(pairs.len(), total_before, "private tab excluded: {pairs:?}");
+        assert_eq!(
+            pairs.len(),
+            syncable_before,
+            "private tab excluded: {pairs:?}"
+        );
         assert!(
             pairs.iter().all(|(id, _)| *id != private_id),
             "private id {private_id} must not sync a persistent key"
@@ -4193,7 +4243,11 @@ mod tests {
                 "deleted tab {tab_id} must not remain in sync payload"
             );
         }
-        assert_eq!(pairs.len(), shell.session.total_tabs());
+        assert_eq!(
+            pairs.len(),
+            shell.session.total_tabs() - shell.session.spaces[0].tabs.len(),
+            "only isolated Spaces' tabs remain (index 0 is legacy after delete of index 2)"
+        );
     }
 
     #[test]
