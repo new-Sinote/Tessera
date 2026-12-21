@@ -35,6 +35,9 @@ use gpui_kit::{
     KeyBinding, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Subscription,
     Window,
 };
+use tessera_browser::core::settings::{
+    snap_ui_zoom, Density, MemorySaverMode, Preset, Settings, SettingsStore,
+};
 use tessera_browser::core::storage::{Bookmark, ProfileStore, Visit};
 use tessera_browser::core::{
     omnibox_suggestions, parse_omnibox, protocol, restore_session_policy, serialize_session,
@@ -119,6 +122,39 @@ struct CommandRow {
     url: String,
     /// Tab id for SwitchTab rows.
     tab_id: Option<u64>,
+}
+
+/// Settings page sections (GPUI twin of the egui settings page).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    Appearance,
+    Performance,
+    Privacy,
+    Extensions,
+    Engine,
+    About,
+}
+
+impl SettingsSection {
+    /// Slug used by `Settings::reset_section`.
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Performance => "performance",
+            Self::Privacy => "privacy",
+            Self::Extensions | Self::Engine | Self::About => "",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Performance => "Performance",
+            Self::Privacy => "Privacy",
+            Self::Extensions => "Extensions",
+            Self::Engine => "Engine",
+            Self::About => "About",
+        }
+    }
 }
 
 /// Outcome of a Ctrl+D bookmark toggle (mirrors the egui shell's
@@ -518,6 +554,10 @@ pub struct BrowserShell {
     saver: SessionSaver,
     /// Startup storage notice, shown as a toast once.
     storage_notice: Option<String>,
+    /// Settings state (M3): loaded via the sealed `SettingsStore`.
+    settings: Settings,
+    settings_store: Option<SettingsStore>,
+    settings_section: SettingsSection,
 }
 
 impl BrowserShell {
@@ -525,6 +565,14 @@ impl BrowserShell {
     /// keybindings, and subscribes to input events.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (profile, session, storage_notice) = open_profile();
+        let (settings, settings_store) = match tessera_browser::platform::settings_path() {
+            Ok(path) => {
+                let store = SettingsStore::new(path);
+                let outcome = store.load();
+                (outcome.settings, Some(store))
+            }
+            Err(_) => (Settings::default(), None),
+        };
         let omnibox = cx.new(|cx| InputState::new(window, cx));
         let find_input = cx.new(|cx| InputState::new(window, cx));
         let initial_url = session.active_url().to_owned();
@@ -641,6 +689,9 @@ impl BrowserShell {
             profile,
             saver: SessionSaver::new(),
             storage_notice,
+            settings,
+            settings_store,
+            settings_section: SettingsSection::Appearance,
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -686,6 +737,9 @@ impl BrowserShell {
             profile: None,
             saver: SessionSaver::new(),
             storage_notice: None,
+            settings: Settings::default(),
+            settings_store: None,
+            settings_section: SettingsSection::Appearance,
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -733,6 +787,77 @@ impl BrowserShell {
             eprintln!("tessera-gpui: session save failed: {err}");
         }
         self.saver.clear();
+    }
+
+    /// Opens a settings section and marks the session dirty so the
+    /// exit save persists the last-viewed section context.
+    pub fn open_settings_section(&mut self, section: SettingsSection) -> bool {
+        self.settings_section = section;
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        true
+    }
+
+    /// Persists settings through the sealed store + change log
+    /// (best-effort; failures surface as toasts, never wedge).
+    fn persist_settings(&mut self) {
+        let Some(store) = &self.settings_store else {
+            return;
+        };
+        if let Err(err) = store.save(&self.settings) {
+            eprintln!("tessera-gpui: settings save failed: {err}");
+            self.show_toast(format!("Settings could not be saved: {err}"));
+        }
+    }
+
+    /// Flips Reduce motion (Appearance).
+    pub fn toggle_reduce_motion(&mut self) {
+        self.settings.appearance.reduce_motion = !self.settings.appearance.reduce_motion;
+        self.settings.sanitize();
+        self.persist_settings();
+        let now = now_ms();
+        self.mark_session_dirty(now);
+    }
+
+    /// Sets interface zoom, snapped to the F5 steps.
+    pub fn set_ui_zoom(&mut self, value: f32) {
+        self.settings.appearance.ui_zoom = snap_ui_zoom(value);
+        self.settings.sanitize();
+        self.persist_settings();
+        let now = now_ms();
+        self.mark_session_dirty(now);
+    }
+
+    /// Applies a named preset (sanitize keeps invariants on).
+    pub fn apply_preset(&mut self, preset: Preset) {
+        self.settings = preset.settings();
+        self.settings.sanitize();
+        self.persist_settings();
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.show_toast(format!("Preset applied: {}", preset.name()));
+    }
+
+    /// Resets one section to defaults (others untouched).
+    pub fn reset_settings_section(&mut self, section: SettingsSection) {
+        self.settings.reset_section(section.slug());
+        self.persist_settings();
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.show_toast(format!("{} reset to defaults", section.label()));
+    }
+
+    /// F4 settings search over the feature registry (ids only;
+    /// empty query returns nothing so the page shows sections).
+    #[allow(dead_code)] // consumed by the settings search box (M3 wire-up).
+    pub fn search_settings(&self, query: &str) -> Vec<&'static str> {
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        tessera_browser::core::settings::search_features(query)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect()
     }
 
     /// Exit-time save: rotate the previous blob, write the current
@@ -2651,6 +2776,521 @@ impl BrowserShell {
         column.into_any_element()
     }
 
+    /// GPUI settings page: section nav (left), preset row, and the
+    /// active section body. Mutations go through the sealed
+    /// `SettingsStore` (F3/F4 parity with the egui page).
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let foreground = theme.foreground;
+        let muted = theme.muted_foreground;
+        let current_preset = tessera_browser::core::settings::preset_matching(&self.settings);
+        let mut presets = h_flex().items_center().gap_2();
+        for preset in Preset::all() {
+            let active = current_preset == Some(preset);
+            presets = presets.child(
+                div()
+                    .id(format!("preset-{}", preset.name().to_lowercase()))
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .when(active, |this| this.bg(theme.sidebar_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.apply_preset(preset);
+                        cx.notify();
+                    }))
+                    .child(preset.name()),
+            );
+        }
+        let mut nav = v_flex().w(px(180.0)).flex_none().gap_1();
+        for section in [
+            SettingsSection::Appearance,
+            SettingsSection::Performance,
+            SettingsSection::Privacy,
+            SettingsSection::Extensions,
+            SettingsSection::Engine,
+            SettingsSection::About,
+        ] {
+            let active = self.settings_section == section;
+            nav = nav.child(
+                div()
+                    .id(format!("settings-nav-{}", section.label().to_lowercase()))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(active, |this| {
+                        this.bg(theme.sidebar_primary)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    })
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_settings_section(section);
+                        cx.notify();
+                    }))
+                    .child(section.label()),
+            );
+        }
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_3()
+            .text_color(foreground)
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Settings"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("Presets and sections persist through the sealed settings service."),
+            )
+            .child(presets)
+            .child(
+                h_flex().flex_1().min_h_0().gap_4().child(nav).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.settings_section_body(cx)),
+                ),
+            )
+    }
+
+    fn settings_section_body(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        match self.settings_section {
+            SettingsSection::Appearance => {
+                let density = self.settings.appearance.density;
+                let mut body = v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Appearance"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Density:")
+                            .child(
+                                div()
+                                    .id("density-toggle")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.settings.appearance.density =
+                                            match this.settings.appearance.density {
+                                                Density::Comfortable => Density::Compact,
+                                                Density::Compact => Density::Comfortable,
+                                            };
+                                        this.settings.sanitize();
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(match density {
+                                        Density::Comfortable => "Comfortable",
+                                        Density::Compact => "Compact",
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Reduce motion:")
+                            .child(
+                                div()
+                                    .id("reduce-motion-toggle")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.toggle_reduce_motion();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.settings.appearance.reduce_motion {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    }),
+                            ),
+                    );
+                let mut zoom_row = h_flex().items_center().gap_2().child("Interface zoom:");
+                for (label, value) in [
+                    ("80%", 0.8_f32),
+                    ("90%", 0.9),
+                    ("100%", 1.0),
+                    ("110%", 1.1),
+                    ("125%", 1.25),
+                    ("150%", 1.5),
+                    ("200%", 2.0),
+                ] {
+                    let active = (self.settings.appearance.ui_zoom - value).abs() < 0.01;
+                    zoom_row = zoom_row.child(
+                        div()
+                            .id(format!("ui-zoom-{label}"))
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .when(active, |this| this.bg(theme.sidebar_primary))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.set_ui_zoom(value);
+                                cx.notify();
+                            }))
+                            .child(label),
+                    );
+                }
+                body = body.child(zoom_row.into_any_element());
+                body = body
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Language:")
+                            .child(
+                                div()
+                                    .id("language-toggle")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        let next = if this.settings.appearance.language == "de" {
+                                            "en"
+                                        } else {
+                                            "de"
+                                        };
+                                        this.settings.appearance.language = next.to_owned();
+                                        this.settings.sanitize();
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(self.settings.appearance.language.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(muted)
+                                    .child("Untranslated strings stay in English."),
+                            ),
+                    )
+                    .child(self.settings_reset_button(cx));
+                body.into_any_element()
+            }
+            SettingsSection::Performance => v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Performance"),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child("Memory saver:")
+                        .child(
+                            div()
+                                .id("memory-saver-toggle")
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.settings.performance.memory_saver = match this
+                                        .settings
+                                        .performance
+                                        .memory_saver
+                                    {
+                                        MemorySaverMode::Relaxed => MemorySaverMode::Balanced,
+                                        MemorySaverMode::Balanced => MemorySaverMode::Aggressive,
+                                        MemorySaverMode::Aggressive => MemorySaverMode::Relaxed,
+                                    };
+                                    this.settings.sanitize();
+                                    this.persist_settings();
+                                    cx.notify();
+                                }))
+                                .child(format!("{:?}", self.settings.performance.memory_saver)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child("Never sleep pinned tabs:")
+                        .child(
+                            div()
+                                .id("never-sleep-toggle")
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.settings.performance.never_sleep_pinned =
+                                        !this.settings.performance.never_sleep_pinned;
+                                    this.settings.sanitize();
+                                    this.persist_settings();
+                                    cx.notify();
+                                }))
+                                .child(if self.settings.performance.never_sleep_pinned {
+                                    "On"
+                                } else {
+                                    "Off"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(muted)
+                        .child("Protect active tabs is always on (core invariant)."),
+                )
+                .child(self.settings_reset_button(cx))
+                .into_any_element(),
+            SettingsSection::Privacy => {
+                let mut body = v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Privacy"),
+                    );
+                for (id, label, on) in [
+                    (
+                        "privacy-ads",
+                        "Block ads and trackers",
+                        self.settings.privacy.block_ads_trackers,
+                    ),
+                    (
+                        "privacy-cookies",
+                        "Block third-party cookies",
+                        self.settings.privacy.block_third_party_cookies,
+                    ),
+                    (
+                        "privacy-https",
+                        "HTTPS-first mode",
+                        self.settings.privacy.https_first,
+                    ),
+                    (
+                        "privacy-fingerprint",
+                        "Block fingerprinting",
+                        self.settings.privacy.block_fingerprinting,
+                    ),
+                ] {
+                    body = body.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(label.to_owned())
+                            .child(
+                                div()
+                                    .id(id)
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        match id {
+                                            "privacy-ads" => {
+                                                this.settings.privacy.block_ads_trackers =
+                                                    !this.settings.privacy.block_ads_trackers
+                                            }
+                                            "privacy-cookies" => {
+                                                this.settings
+                                                    .privacy
+                                                    .block_third_party_cookies = !this
+                                                    .settings
+                                                    .privacy
+                                                    .block_third_party_cookies
+                                            }
+                                            "privacy-https" => {
+                                                this.settings.privacy.https_first =
+                                                    !this.settings.privacy.https_first
+                                            }
+                                            _ => {
+                                                this.settings.privacy.block_fingerprinting =
+                                                    !this.settings.privacy.block_fingerprinting
+                                            }
+                                        }
+                                        this.settings.sanitize();
+                                        this.persist_settings();
+                                        if let Some(engine) = &this.engine {
+                                            engine.set_adblock_enabled(
+                                                this.settings.privacy.block_ads_trackers,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if on { "On" } else { "Off" }),
+                            ),
+                    );
+                }
+                body = body
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child("History retention:")
+                            .child(
+                                div()
+                                    .id("history-retention-toggle")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        use tessera_browser::core::settings::HistoryRetention;
+                                        this.settings.privacy.history_retention = match this
+                                            .settings
+                                            .privacy
+                                            .history_retention
+                                        {
+                                            HistoryRetention::Days7 => HistoryRetention::Days30,
+                                            HistoryRetention::Days30 => HistoryRetention::Days90,
+                                            HistoryRetention::Days90 => HistoryRetention::KeepAll,
+                                            HistoryRetention::KeepAll => HistoryRetention::Days7,
+                                        };
+                                        this.settings.sanitize();
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(self.settings.privacy.history_retention.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(
+                                "Crash reports are local only (no upload server). Saved sign-ins and the permissions dashboard live in Privacy — see M6.",
+                            ),
+                    )
+                    .child(self.settings_reset_button(cx));
+                body.into_any_element()
+            }
+            SettingsSection::Extensions => v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Extensions"),
+                )
+                .child(div().child(
+                    "Not implemented — Tessera has no extension runtime. The pinned CEF exposes no loading API (G4 §4).",
+                ))
+                .into_any_element(),
+            SettingsSection::Engine => v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Engine"),
+                )
+                .child(div().child(format!(
+                    "CEF 158.1.1 · DevTools {} · GPU {}",
+                    if self
+                        .engine
+                        .as_ref()
+                        .is_some_and(|e| e.devtools_enabled())
+                    {
+                        "on (TESSERA_DEVTOOLS=1)"
+                    } else {
+                        "off"
+                    },
+                    if std::env::var("TESSERA_DISABLE_GPU").is_ok() {
+                        "off"
+                    } else {
+                        "on"
+                    }
+                )))
+                .into_any_element(),
+            SettingsSection::About => v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("About"),
+                )
+                .child(div().child(format!(
+                    "Tessera {} (GPUI shell) · Apache-2.0",
+                    tessera_browser::platform::APP_VERSION
+                )))
+                .into_any_element(),
+        }
+    }
+
+    fn settings_reset_button(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("settings-reset-section")
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.sidebar_accent))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                let section = this.settings_section;
+                this.reset_settings_section(section);
+                cx.notify();
+            }))
+            .child("Reset this section")
+    }
+
+    /// Internal-page router: settings renders GPUI content; other
+    /// internal pages keep the honest placeholder (M3 continues
+    /// with history/bookmarks/downloads twins).
+    fn internal_page(&self, url: &str, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if url == "tessera://settings" {
+            Some(self.render_settings_page(cx).into_any_element())
+        } else {
+            None
+        }
+    }
+
     fn render_page_area(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         let measured = self.measured_bounds.clone();
@@ -2691,22 +3331,23 @@ impl BrowserShell {
                             });
                         }
                     })
-                    .child(
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .p_4()
-                            .text_color(theme.foreground)
-                            .child(div().text_size(px(15.0)).child(title))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.muted_foreground)
-                                    .child(detail),
-                            ),
-                    ),
+                    .child({
+                        let fg = theme.foreground;
+                        let muted_fg = theme.muted_foreground;
+                        match self.internal_page(self.session.active_url(), cx) {
+                            Some(page) => page,
+                            None => v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .p_4()
+                                .text_color(fg)
+                                .child(div().text_size(px(15.0)).child(title))
+                                .child(div().text_size(px(12.0)).text_color(muted_fg).child(detail))
+                                .into_any_element(),
+                        }
+                    }),
             )
     }
 }
@@ -3551,6 +4192,65 @@ mod tests {
             shell.toggle_bookmark_active(),
             BookmarkToggle::PrivateRefused
         );
+    }
+
+    #[test]
+    fn settings_section_defaults_to_appearance_and_switches() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert_eq!(shell.settings_section, SettingsSection::Appearance);
+        assert!(shell.open_settings_section(SettingsSection::Privacy));
+        assert_eq!(shell.settings_section, SettingsSection::Privacy);
+    }
+
+    #[test]
+    fn toggle_reduce_motion_flips_and_marks_dirty() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(!shell.settings.appearance.reduce_motion);
+        shell.toggle_reduce_motion();
+        assert!(shell.settings.appearance.reduce_motion);
+        assert!(shell.save_due(now_ms() + 500));
+    }
+
+    #[test]
+    fn ui_zoom_snaps_to_steps() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.set_ui_zoom(1.13);
+        assert_eq!(shell.settings.appearance.ui_zoom, 1.1);
+        shell.set_ui_zoom(0.05);
+        assert_eq!(shell.settings.appearance.ui_zoom, 0.8);
+    }
+
+    #[test]
+    fn preset_applies_and_sanitizes() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.apply_preset(tessera_browser::core::settings::Preset::Simple);
+        assert_eq!(
+            shell.settings.appearance.density,
+            tessera_browser::core::settings::Density::Compact
+        );
+        // Mandatory safeguard always forced on by sanitize.
+        assert!(shell.settings.performance.protect_activity);
+    }
+
+    #[test]
+    fn reset_section_restores_only_that_section() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.toggle_reduce_motion();
+        shell.settings.privacy.https_first = false;
+        shell.reset_settings_section(SettingsSection::Appearance);
+        assert!(!shell.settings.appearance.reduce_motion);
+        assert!(!shell.settings.privacy.https_first, "privacy untouched");
+    }
+
+    #[test]
+    fn settings_search_finds_features() {
+        let shell = BrowserShell::new_for_test(Session::starter());
+        let hits = shell.search_settings("cookies");
+        assert!(
+            hits.contains(&"block_third_party_cookies"),
+            "search finds the cookie feature: {hits:?}"
+        );
+        assert!(shell.search_settings("").is_empty());
     }
 
     #[test]
