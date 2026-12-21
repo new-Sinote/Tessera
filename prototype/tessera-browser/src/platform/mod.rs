@@ -2,6 +2,7 @@
 //! the rest of the shell stays portable.
 
 pub mod accessibility;
+pub mod browser_detect;
 pub mod dll_hardening;
 pub mod job_object;
 pub mod profile_acl;
