@@ -84,12 +84,12 @@ Trigger phrases: **"run overnight" / "don't ask questions" / "work unattended"**
 5. **Per-task hygiene:** Commit after each green gate · kill only **your** spawned test processes · delete temp profile dirs · confirm clean `git status` · append 3–5 lines to `OVERNIGHT_LOG.md`.
 6. **Final Audit & Safe Auto-Shutdown *(OVERNIGHT RUN ONLY — never in normal sessions)*:**
    - After the allowed queue finishes, run `rust-reviewer` + `code-reviewer` (`SubQ Savant 1.4 Free`) + `security-reviewer` (`Hy4 flash Free` ZDR) + optional `code-simplifier` (`Muse Ember 1.1 Free`) across the branch for correctness, optimization, and safety. Fix real issues, update `CONTEXT.md` + `OVERNIGHT_LOG.md`, and run the full final gate + sandbox bundle rebuild.
-   - Owner-gated items **do NOT count** against 100% (benchmarks, human/hardware QA, R7 release, Firewall/UAC/Hello popups, known CEF blockers like WebAuthn/DevTools/Widevine). **Any non-owner-gated item marked `SKIPPED (needs human)` prevents auto-shutdown.**
-   - **If and only if** every non-owner-gated item is 100% implemented, tested, saved, committed, pushed to `agent/overnight-2026-12-20` (`git status -sb` shows clean and **not** `[ahead N]`), run:
+   - Owner-gated items **do NOT count** against 100% (benchmarks, human/hardware QA, R7 release, Firewall/UAC/Hello popups, known CEF blockers like WebAuthn/DevTools/Widevine). Any non-owner-gated item marked `SKIPPED (needs human)` must be **clearly documented at the top of `OVERNIGHT_LOG.md`** (with exact error/cause and next step) — it does **not** prevent auto-shutdown.
+   - **If and only if** the final build/tests on all completed work are 100% green, saved, committed, pushed to `agent/overnight-2026-12-20` (`git status -sb` shows no tracked changes and **not** `[ahead N]`), and any skipped items are clearly documented, run:
      ```powershell
      shutdown /s /t 60 /c "Tessera overnight run complete and verified"
      ```
-   - Otherwise, **do NOT shut down** — record the exact blocker at the top of `OVERNIGHT_LOG.md`.
+   - Otherwise (broken build, failing tests, uncommitted work, or unpushed commits), **do NOT shut down** — record the exact blocker at the top of `OVERNIGHT_LOG.md`.
 
 ---
 
