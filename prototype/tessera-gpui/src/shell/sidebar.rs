@@ -33,9 +33,14 @@ impl BrowserShell {
     ) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         let metrics = density_metrics(self.settings.appearance.density);
-        let active_space = self.session.spaces.get(self.session.active_space);
-        let sidebar_bg = active_space.map_or(theme.sidebar, |space| {
+        let active_named = self.session.active_named_space();
+        let sidebar_bg = active_named.map_or(theme.sidebar, |space| {
             crate::theme::space_backdrop(space.color, self.dark_mode)
+        });
+        let active_tabs = self.session.active_area_tabs();
+        let active_tab_id = self.session.active_tab().map(|tab| tab.id);
+        let active_dot = active_named.map_or(theme.muted_foreground, |space| {
+            crate::theme::space_dot(space.color)
         });
         let mut column = v_flex()
             .w(px(SIDEBAR_WIDTH))
@@ -305,10 +310,9 @@ impl BrowserShell {
             );
         }
 
-        if let Some(space) = active_space {
-            let (pinned_ids, today_ids) = sidebar_sections(space);
+        if !active_tabs.is_empty() {
+            let (pinned_ids, today_ids) = sidebar_sections(active_tabs);
             let has_pinned = !pinned_ids.is_empty();
-            let space_color = space.color;
 
             // Essentials tiles: pinned tabs as equal-width flex_1
             // rectangles (37px, 7px gap, 6.5px radius, borderless).
@@ -320,9 +324,9 @@ impl BrowserShell {
                     .flex_none()
                     .gap(px(crate::theme::ESSENTIAL_TILE_GAP));
                 for tab_id in &pinned_ids {
-                    if let Some(tab) = space.tabs.iter().find(|t| t.id == *tab_id) {
+                    if let Some(tab) = active_tabs.iter().find(|t| t.id == *tab_id) {
                         let tid = tab.id;
-                        let is_active = Some(tid) == space.active_tab().map(|a| a.id);
+                        let is_active = Some(tid) == active_tab_id;
                         let initial = tab
                             .title
                             .trim()
@@ -361,7 +365,7 @@ impl BrowserShell {
                                     div()
                                         .text_size(px(12.0))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(crate::theme::space_dot(space_color))
+                                        .text_color(active_dot)
                                         .child(initial),
                                 ),
                         );
@@ -371,19 +375,22 @@ impl BrowserShell {
             }
 
             // Space label (Zen workspace name above its tabs).
-            column = column.child(
-                div()
-                    .mt(px(if has_pinned {
-                        crate::theme::TILES_TO_SPACE_GAP
-                    } else {
-                        crate::theme::URLBAR_TO_SPACE_GAP
-                    }))
-                    .pl(px(9.0))
-                    .text_size(px(12.0))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(gpui_kit::rgba(crate::theme::TEXT_MUTED))
-                    .child(space.name.clone()),
-            );
+            // The default area has no label row (unnamed by design).
+            if let Some(space) = active_named {
+                column = column.child(
+                    div()
+                        .mt(px(if has_pinned {
+                            crate::theme::TILES_TO_SPACE_GAP
+                        } else {
+                            crate::theme::URLBAR_TO_SPACE_GAP
+                        }))
+                        .pl(px(9.0))
+                        .text_size(px(12.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(gpui_kit::rgba(crate::theme::TEXT_MUTED))
+                        .child(space.name.clone()),
+                );
+            }
 
             // Pinned rows + hairline separator + Today rows, then
             // divider + New Tab.
@@ -391,7 +398,7 @@ impl BrowserShell {
             let ordered_tabs: Vec<&tessera_browser::core::Tab> = pinned_ids
                 .iter()
                 .chain(today_ids.iter())
-                .filter_map(|id| space.tabs.iter().find(|tab| tab.id == *id))
+                .filter_map(|id| active_tabs.iter().find(|tab| tab.id == *id))
                 .collect();
             for tab in ordered_tabs {
                 if !tab.pinned && !seen_separator {
@@ -405,9 +412,9 @@ impl BrowserShell {
                             .bg(gpui_kit::rgba(crate::theme::SURFACE_DIVIDER)),
                     );
                 }
-                let is_active = Some(tab.id) == space.active_tab().map(|active| active.id);
+                let is_active = Some(tab.id) == active_tab_id;
                 let tab_id = tab.id;
-                let mut avatar_bg = crate::theme::space_dot(space_color);
+                let mut avatar_bg = active_dot;
                 avatar_bg.a = 0.25;
                 let initial = tab
                     .title
@@ -459,7 +466,7 @@ impl BrowserShell {
                                 .justify_center()
                                 .bg(avatar_bg)
                                 .text_size(px(10.0))
-                                .text_color(crate::theme::space_dot(space_color))
+                                .text_color(active_dot)
                                 .child(initial),
                         )
                         .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
@@ -663,8 +670,43 @@ impl BrowserShell {
                 },
             ));
         let mut dots = h_flex().items_center().gap_1().flex_none();
+        // Default-area home marker (only while enabled): neutral dot
+        // at the unmarked home position, before the named dots.
+        if self.session.default_area_enabled() {
+            let is_current = self.session.active_area() == 0;
+            let mut dot = theme.muted_foreground;
+            if !is_current {
+                dot.a *= 0.45;
+            }
+            dots = dots.child(
+                div()
+                    .id("space-dot-default")
+                    .size(px(crate::theme::WORKSPACE_BUTTON))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(crate::theme::RADIUS_ROW))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let was_editing = this.omnibox_editing;
+                        this.switch_space(0);
+                        this.sync_omnibox_to_active_tab(window, cx);
+                        if was_editing {
+                            this.leave_omnibox(window, cx);
+                        }
+                        this.sync_engine_host_focus();
+                        cx.notify();
+                    }))
+                    .child(div().size(px(8.0)).rounded_full().bg(dot)),
+            );
+        }
         for (space_index, space) in self.session.spaces.iter().enumerate() {
-            let is_current = space_index == self.session.active_space;
+            // Named Space at position `space_index` is area `+1`
+            // (area 0 is the default area).
+            let area = space_index + 1;
+            let is_current = area == self.session.active_area();
             let mut dot = crate::theme::space_dot(space.color);
             if !is_current {
                 dot.a *= 0.45;
@@ -682,7 +724,7 @@ impl BrowserShell {
                     .hover(|style| style.bg(theme.sidebar_accent))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         let was_editing = this.omnibox_editing;
-                        this.switch_space(space_index);
+                        this.switch_space(area);
                         this.sync_omnibox_to_active_tab(window, cx);
                         if was_editing {
                             this.leave_omnibox(window, cx);

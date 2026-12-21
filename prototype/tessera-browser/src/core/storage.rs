@@ -1579,6 +1579,8 @@ mod tests {
         // private-only space: the space is dropped entirely.
         let blob = crate::core::serialize_session(&crate::core::Session {
             spaces: vec![],
+            default_tabs: vec![],
+            default_active_tab: 0,
             active_space: 0,
             split: None,
             split_focus: None,

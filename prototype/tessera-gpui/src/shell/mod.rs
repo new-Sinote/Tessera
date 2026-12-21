@@ -44,7 +44,7 @@ use tessera_browser::core::settings::{snap_ui_zoom, Density, Preset, Settings, S
 use tessera_browser::core::storage::{Bookmark, ProfileStore, Visit};
 use tessera_browser::core::{
     omnibox_suggestions, parse_omnibox, protocol, restore_session_policy, serialize_session,
-    shell_url_for_target, Session, Space,
+    shell_url_for_target, Session, Tab,
 };
 use tessera_browser::engine::cef::PaneSpec;
 use tessera_browser::engine::{
@@ -500,14 +500,14 @@ fn shell_strings_for(code: &str) -> tessera_browser::core::i18n::Strings {
     tessera_browser::core::i18n::Language::from_code(code).strings()
 }
 
-/// Sidebar sections for one Space (Echo/Orbit Pinned + Today
+/// Sidebar sections for one area's tabs (Echo/Orbit Pinned + Today
 /// model): pinned tab ids first-class at the top, every other tab
 /// in the "Today" list. Stored order is preserved in both lists;
 /// identity is by tab id, never by position.
-fn sidebar_sections(space: &Space) -> (Vec<u64>, Vec<u64>) {
+fn sidebar_sections(tabs: &[Tab]) -> (Vec<u64>, Vec<u64>) {
     let mut pinned = Vec::new();
     let mut today = Vec::new();
-    for tab in &space.tabs {
+    for tab in tabs {
         if tab.pinned {
             pinned.push(tab.id);
         } else {
@@ -1489,7 +1489,7 @@ impl BrowserShell {
     }
 
     pub(crate) fn open_space_delete_confirm(&mut self, index: usize) {
-        if self.session.spaces.len() > 1 {
+        if !self.session.spaces.is_empty() {
             if let Some(space) = self.session.spaces.get(index) {
                 self.space_editor_state = SpaceEditor::DeleteConfirm(space.id);
             }
@@ -1589,11 +1589,12 @@ impl BrowserShell {
         true
     }
 
-    /// Deletes a Space (core guards last-space/split/active). The
-    /// editor clears only on success; engine reconcile drops the
-    /// removed tabs' browsers through the valid-tabs diff.
+    /// Deletes a named Space by named index (area = index + 1;
+    /// core guards the default area/split/active). The editor
+    /// clears only on success; engine reconcile drops the removed
+    /// tabs' browsers through the valid-tabs diff.
     pub(crate) fn delete_space_at(&mut self, index: usize) -> bool {
-        if !self.session.delete_space(index) {
+        if !self.session.delete_space(index + 1) {
             return false;
         }
         self.space_editor_state = SpaceEditor::None;
@@ -1792,9 +1793,14 @@ impl BrowserShell {
         let pinned_ids: std::collections::HashSet<u64> =
             if self.settings.performance.never_sleep_pinned {
                 self.session
-                    .spaces
+                    .default_tabs
                     .iter()
-                    .flat_map(|space| space.tabs.iter())
+                    .chain(
+                        self.session
+                            .spaces
+                            .iter()
+                            .flat_map(|space| space.tabs.iter()),
+                    )
                     .filter(|tab| tab.pinned)
                     .map(|tab| tab.id)
                     .collect()
@@ -2568,12 +2574,25 @@ impl BrowserShell {
         self.sidebar_visible = !self.sidebar_visible;
     }
 
-    /// Selects the tab with `id` in whichever Space owns it.
+    /// Selects the tab with `id` in whichever area owns it.
     /// Returns false when the id is unknown.
     pub fn activate_tab_by_id(&mut self, id: u64) -> bool {
+        if let Some(tab_index) = self
+            .session
+            .default_tabs
+            .iter()
+            .position(|tab| tab.id == id)
+        {
+            self.session.active_space = 0;
+            self.session.default_active_tab = tab_index;
+            let now = now_ms();
+            self.mark_session_dirty(now);
+            self.reconcile_engine();
+            return true;
+        }
         for (space_index, space) in self.session.spaces.iter().enumerate() {
             if let Some(tab_index) = space.tabs.iter().position(|tab| tab.id == id) {
-                self.session.active_space = space_index;
+                self.session.active_space = space_index + 1;
                 self.session.spaces[space_index].active_tab = tab_index;
                 let now = now_ms();
                 self.mark_session_dirty(now);
@@ -2871,20 +2890,24 @@ impl BrowserShell {
         let private = self.session.active_tab().is_some_and(|t| t.private);
         let mut rows: Vec<CommandRow> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        // 1. Open tabs (all spaces) — switching beats duplicating.
-        for space in &self.session.spaces {
-            for tab in &space.tabs {
-                let matches = tab.url.to_ascii_lowercase().contains(&needle)
-                    || tab.title.to_ascii_lowercase().contains(&needle);
-                if matches && seen.insert(tab.url.clone()) {
-                    rows.push(CommandRow {
-                        kind: CommandKind::SwitchTab,
-                        title: tab.title.clone(),
-                        detail: tessera_browser::core::host_of(&tab.url),
-                        url: tab.url.clone(),
-                        tab_id: Some(tab.id),
-                    });
-                }
+        // 1. Open tabs (default area + all spaces) — switching
+        // beats duplicating.
+        for tab in self
+            .session
+            .default_tabs
+            .iter()
+            .chain(self.session.spaces.iter().flat_map(|space| &space.tabs))
+        {
+            let matches = tab.url.to_ascii_lowercase().contains(&needle)
+                || tab.title.to_ascii_lowercase().contains(&needle);
+            if matches && seen.insert(tab.url.clone()) {
+                rows.push(CommandRow {
+                    kind: CommandKind::SwitchTab,
+                    title: tab.title.clone(),
+                    detail: tessera_browser::core::host_of(&tab.url),
+                    url: tab.url.clone(),
+                    tab_id: Some(tab.id),
+                });
             }
         }
         if !private {
@@ -3183,9 +3206,15 @@ impl BrowserShell {
     pub fn reconcile_inputs(&self) -> (Vec<u64>, Option<(u64, String)>, Vec<PaneSpec>) {
         let valid_tabs: Vec<u64> = self
             .session
-            .spaces
+            .default_tabs
             .iter()
-            .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+            .map(|tab| tab.id)
+            .chain(
+                self.session
+                    .spaces
+                    .iter()
+                    .flat_map(|space| space.tabs.iter().map(|tab| tab.id)),
+            )
             .collect();
         // Step 5: welcome overlay covers the page area — hide CEF
         // children (no active tab, no panes) while keeping browsers
@@ -3236,9 +3265,14 @@ impl BrowserShell {
     /// emitted (unknown tabs have none).
     pub(crate) fn space_key_sync_pairs(&self) -> Vec<(u64, String)> {
         self.session
-            .spaces
+            .default_tabs
             .iter()
-            .flat_map(|space| space.tabs.iter())
+            .chain(
+                self.session
+                    .spaces
+                    .iter()
+                    .flat_map(|space| space.tabs.iter()),
+            )
             .filter(|tab| !tab.private)
             .filter_map(|tab| {
                 let key = self.session.space_key_of_tab(tab.id);
@@ -3375,11 +3409,14 @@ impl Render for BrowserShell {
                     if let Some(engine) = &mut self.engine {
                         engine.discard_tab(tab_id);
                     }
-                    for space in self.session.spaces.iter_mut() {
-                        for tab in space.tabs.iter_mut() {
-                            if tab.id == tab_id {
-                                tab.discarded = true;
-                            }
+                    for tab in self.session.default_tabs.iter_mut().chain(
+                        self.session
+                            .spaces
+                            .iter_mut()
+                            .flat_map(|space| space.tabs.iter_mut()),
+                    ) {
+                        if tab.id == tab_id {
+                            tab.discarded = true;
                         }
                     }
                 }
@@ -3736,16 +3773,19 @@ mod tests {
         let mut shell = BrowserShell::new_for_test(Session::starter());
         shell.open_space_create();
         assert_eq!(shell.space_editor(), SpaceEditor::Create);
-        assert_eq!(shell.session.spaces.len(), 3);
+        assert_eq!(shell.session.spaces.len(), 0, "fresh starter: zero named");
         assert!(shell.create_space_named("  Deep Work  "));
-        assert_eq!(shell.session.spaces.len(), 4);
+        assert_eq!(shell.session.spaces.len(), 1);
         let created = shell.session.spaces.last().expect("created");
         assert_eq!(created.name, "Deep Work");
         assert_eq!(created.tabs.len(), 1, "seed tab present");
         assert_eq!(
-            shell.session.active_space,
-            shell.session.spaces.len() - 1,
-            "new Space selected"
+            shell.session.active_space, 1,
+            "new Space selected (area 1; 0 is default)"
+        );
+        assert_eq!(
+            shell.session.active_named_space().map(|s| s.name.as_str()),
+            Some("Deep Work")
         );
         assert_eq!(shell.space_editor(), SpaceEditor::None, "editor cleared");
         assert!(shell.save_due(now_ms() + 500), "create marks dirty");
@@ -3758,6 +3798,8 @@ mod tests {
     #[test]
     fn rename_space_at_keeps_id_and_rejects_blank() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.create_space_named("Research"));
+        assert!(shell.create_space_named("Personal"));
         let id_before = shell.session.spaces[1].id;
         shell.open_space_rename(1);
         assert_eq!(shell.space_editor(), SpaceEditor::Rename(id_before));
@@ -3775,6 +3817,9 @@ mod tests {
     #[test]
     fn delete_space_at_guards_last_and_clears_editor() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.create_space_named("One"));
+        assert!(shell.create_space_named("Two"));
+        assert!(shell.create_space_named("Three"));
         let third_id = shell.session.spaces[2].id;
         shell.open_space_delete_confirm(2);
         assert_eq!(shell.space_editor(), SpaceEditor::DeleteConfirm(third_id));
@@ -3783,8 +3828,11 @@ mod tests {
         assert_eq!(shell.space_editor(), SpaceEditor::None);
         assert!(shell.delete_space_at(0));
         assert_eq!(shell.session.spaces.len(), 1);
-        assert!(!shell.delete_space_at(0), "last Space refused");
-        assert_eq!(shell.session.spaces.len(), 1);
+        // Last NAMED Space is deletable now (default area remains).
+        assert!(shell.delete_space_at(0));
+        assert!(shell.session.spaces.is_empty());
+        assert_eq!(shell.session.active_area(), 0, "lands on default area");
+        assert!(!shell.delete_space_at(0), "no named Space left to delete");
         assert!(shell.save_due(now_ms() + 500));
     }
 
@@ -3801,14 +3849,11 @@ mod tests {
     #[test]
     fn failed_delete_keeps_confirm_editor_open() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
-        // Down to one Space, then confirm-delete must stay open on failure.
-        assert!(shell.delete_space_at(2));
-        assert!(shell.delete_space_at(1));
-        assert_eq!(shell.session.spaces.len(), 1);
-        // Direct core-shaped attempt via wrapper on the last Space:
+        assert!(shell.create_space_named("Only"));
         let only_id = shell.session.spaces[0].id;
         shell.space_editor_state = SpaceEditor::DeleteConfirm(only_id);
-        assert!(!shell.delete_space_at(0), "last Space refused");
+        // Out-of-range delete fails; the confirm stays open.
+        assert!(!shell.delete_space_at(99), "missing Space refused");
         assert_eq!(
             shell.space_editor(),
             SpaceEditor::DeleteConfirm(only_id),
@@ -3823,11 +3868,14 @@ mod tests {
         assert_eq!(shell.space_editor(), SpaceEditor::None);
         shell.open_space_delete_confirm(99);
         assert_eq!(shell.space_editor(), SpaceEditor::None);
-        // Single-Space shell: delete confirm never opens.
-        assert!(shell.delete_space_at(2));
-        assert!(shell.delete_space_at(1));
+        // One named Space: delete confirm DOES open (named Spaces
+        // are deletable down to zero; the default area remains).
+        assert!(shell.create_space_named("Only"));
         shell.open_space_delete_confirm(0);
-        assert_eq!(shell.space_editor(), SpaceEditor::None);
+        assert_eq!(
+            shell.space_editor(),
+            SpaceEditor::DeleteConfirm(shell.session.spaces[0].id)
+        );
     }
 
     #[test]
@@ -3835,7 +3883,7 @@ mod tests {
         let mut shell = BrowserShell::new_for_test(Session::starter());
         shell.open_space_create();
         assert!(shell.submit_space_editor("Via Submit"));
-        assert_eq!(shell.session.spaces.len(), 4);
+        assert_eq!(shell.session.spaces.len(), 1);
         assert_eq!(shell.space_editor(), SpaceEditor::None);
         assert_eq!(
             shell.toasts.back().map(String::as_str),
@@ -3875,6 +3923,8 @@ mod tests {
             "private tab path suppresses"
         );
         // ...but Space metadata edits must still persist.
+        shell.session.create_space("Research");
+        shell.session.create_space("Personal");
         assert!(shell.rename_space_at(1, "Still Saved"));
         assert!(shell.save_due(now_ms() + 500), "rename marks dirty forced");
         shell.saver.clear();
@@ -4128,29 +4178,32 @@ mod tests {
     // ---- Isolation wiring: space_key_sync_pairs derivation ----
 
     #[test]
-    fn space_key_sync_pairs_map_starter_tabs_to_stable_ids() {
-        let shell = BrowserShell::new_for_test(Session::starter());
+    fn space_key_sync_pairs_map_tabs_to_stable_ids() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.create_space_named("Research"));
+        assert!(shell.create_space_named("Personal"));
         let pairs = shell.space_key_sync_pairs();
-        // Legacy Studio (spaces[0], legacy_global) produces NO pair:
-        // it stays on the global CEF context (creation.rs empty-key
-        // path), preserving pre-isolation cookies/storage. Every
-        // other starter tab keyed by its Space's stable id.
-        let legacy_tabs: Vec<u64> = shell.session.spaces[0]
-            .tabs
+        // Default-area tabs produce NO pair: they stay on the global
+        // CEF context (empty-key path). Every named-Space tab is
+        // keyed by its Space's stable id.
+        let default_tabs: Vec<u64> = shell
+            .session
+            .default_tabs
             .iter()
             .map(|tab| tab.id)
             .collect();
-        let isolated_tabs = shell.session.total_tabs() - legacy_tabs.len();
+        assert!(!default_tabs.is_empty());
+        let isolated_tabs = shell.session.total_tabs() - default_tabs.len();
         assert_eq!(pairs.len(), isolated_tabs, "{pairs:?}");
-        for tab_id in &legacy_tabs {
+        for tab_id in &default_tabs {
             assert!(
                 pairs.iter().all(|(id, _)| id != tab_id),
-                "legacy tab {tab_id} must not sync a persistent key"
+                "default tab {tab_id} must not sync a persistent key"
             );
             assert_eq!(
                 shell.session.space_key_of_tab(*tab_id),
                 "",
-                "legacy Space key is empty (global)"
+                "default area key is empty (global)"
             );
         }
         for (tab_id, key) in &pairs {
@@ -4165,7 +4218,7 @@ mod tests {
         }
         // Keys follow Space identity, not row position: every tab in
         // an isolated Space shares that Space's key, and Spaces differ.
-        let isolated_space = &shell.session.spaces[1];
+        let isolated_space = &shell.session.spaces[0];
         let isolated_key = tessera_browser::core::space_isolation_key(isolated_space.id);
         for tab in &isolated_space.tabs {
             assert!(
@@ -4176,13 +4229,15 @@ mod tests {
                 tab.id
             );
         }
-        let third_key = tessera_browser::core::space_isolation_key(shell.session.spaces[2].id);
+        let third_key = tessera_browser::core::space_isolation_key(shell.session.spaces[1].id);
         assert_ne!(isolated_key, third_key);
     }
 
     #[test]
     fn space_key_sync_pairs_stable_under_space_reorder() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.create_space_named("Research"));
+        assert!(shell.create_space_named("Personal"));
         let before = shell.space_key_sync_pairs();
         // Reverse Space order (simulates restored/reordered session):
         // per-tab keys must be identical — identity follows Space id.
@@ -4198,10 +4253,11 @@ mod tests {
     #[test]
     fn space_key_sync_pairs_skip_private_tabs() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
-        let syncable_before = shell.space_key_sync_pairs().len();
         // Private tab in an ISOLATED Space: only the `tab.private`
         // filter can exclude it (its Space key is non-empty).
-        shell.session.switch_space(1);
+        let area = shell.session.create_space("Research").expect("creates");
+        shell.session.switch_space(area);
+        let syncable_before = shell.space_key_sync_pairs().len();
         let private_id = shell.new_private_tab();
         let pairs = shell.space_key_sync_pairs();
         assert_eq!(
@@ -4235,6 +4291,9 @@ mod tests {
     #[test]
     fn space_key_sync_pairs_drop_deleted_space_tabs() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.create_space_named("One"));
+        assert!(shell.create_space_named("Two"));
+        assert!(shell.create_space_named("Three"));
         let deleted_tab_ids: Vec<u64> = shell.session.spaces[2]
             .tabs
             .iter()
@@ -4250,16 +4309,16 @@ mod tests {
         }
         assert_eq!(
             pairs.len(),
-            shell.session.total_tabs() - shell.session.spaces[0].tabs.len(),
-            "only isolated Spaces' tabs remain (index 0 is legacy after delete of index 2)"
+            shell.session.total_tabs() - shell.session.default_tabs.len(),
+            "only isolated Spaces' tabs remain"
         );
     }
 
     #[test]
     fn activating_tab_by_id_selects_it() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
-        let space = shell.session.active_space().clone();
-        let target = space.tabs[1].id;
+        shell.new_tab();
+        let target = shell.session.active_area_tabs()[0].id;
         assert_ne!(target, active_id(&shell));
         assert!(shell.activate_tab_by_id(target));
         assert_eq!(active_id(&shell), target);
@@ -4268,11 +4327,12 @@ mod tests {
     #[test]
     fn closing_active_tab_follows_session_semantics() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.new_tab();
         let closing = active_id(&shell);
-        let count_before = shell.session.active_space().tabs.len();
+        let count_before = shell.session.active_area_tabs().len();
         shell.close_tab_by_id(closing);
         assert_eq!(
-            shell.session.active_space().tabs.len(),
+            shell.session.active_area_tabs().len(),
             count_before - 1,
             "tab removed"
         );
@@ -4280,10 +4340,11 @@ mod tests {
 
         // Closing a Space's only tab replaces it with a fresh New Tab.
         let mut solo = BrowserShell::new_for_test(Session::starter());
-        solo.switch_space(2);
+        let area = solo.session.create_space("Solo").expect("creates");
+        solo.switch_space(area);
         let only = active_id(&solo);
         solo.close_tab_by_id(only);
-        assert_eq!(solo.session.active_space().tabs.len(), 1);
+        assert_eq!(solo.session.active_area_tabs().len(), 1);
         assert_eq!(
             solo.session.active_url(),
             tessera_browser::core::NEWTAB_URL,
@@ -4328,13 +4389,30 @@ mod tests {
     #[test]
     fn switching_space_selects_that_space() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
-        shell.switch_space(1);
-        assert_eq!(shell.session.active_space().name, "Research");
+        let area = shell.session.create_space("Research").expect("creates");
+        shell.switch_space(area);
         assert_eq!(
-            shell.session.active_space().active_tab,
-            0,
+            shell.session.active_named_space().map(|s| s.name.as_str()),
+            Some("Research")
+        );
+        assert_eq!(
+            shell.session.active_named_space().map(|s| s.active_tab),
+            Some(0),
             "space keeps its own remembered active tab"
         );
+    }
+
+    #[test]
+    fn switch_to_default_area_selects_default_tab() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let default_id = shell.session.default_tabs[0].id;
+        let area = shell.session.create_space("Research").expect("creates");
+        shell.switch_space(area);
+        assert_ne!(active_id(&shell), default_id);
+        shell.switch_space(0);
+        assert_eq!(shell.session.active_area(), 0);
+        assert_eq!(active_id(&shell), default_id, "default tab reselected");
+        assert!(shell.session.default_area_enabled());
     }
 
     #[test]
@@ -4571,23 +4649,24 @@ mod tests {
     #[test]
     fn sidebar_sections_split_pinned_from_today_without_reordering() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
-        let space = shell.session.active_space_mut().clone();
-        let (pinned_before, _today_before) = sidebar_sections(&space);
+        shell.new_tab();
+        shell.new_tab();
+        let tabs_before: Vec<_> = shell.session.active_area_tabs().to_vec();
+        let (pinned_before, _today_before) = sidebar_sections(&tabs_before);
         assert_eq!(
             pinned_before.len(),
-            space.tabs.iter().filter(|t| t.pinned).count()
+            tabs_before.iter().filter(|t| t.pinned).count()
         );
 
         // Pinning moves exactly that tab into Pinned; every other
         // tab stays in Today in stored order.
-        let target = space.tabs[1].id;
+        let target = tabs_before[1].id;
         shell.session.toggle_pinned(target);
-        let space = shell.session.active_space().clone();
-        let (pinned, today) = sidebar_sections(&space);
+        let tabs: Vec<_> = shell.session.active_area_tabs().to_vec();
+        let (pinned, today) = sidebar_sections(&tabs);
         assert_eq!(pinned, vec![target], "pinned section holds the pin");
         assert!(!today.contains(&target), "pinned tab leaves the Today list");
-        let expected_today: Vec<u64> = space
-            .tabs
+        let expected_today: Vec<u64> = tabs
             .iter()
             .filter(|tab| !tab.pinned)
             .map(|tab| tab.id)
@@ -5033,11 +5112,11 @@ mod tests {
         // a background tab's prompt must not steal focus or hide
         // the active tab's dialog behind it in the FIFO.
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.new_tab();
         let active = active_id(&shell);
         let other = shell
             .session
-            .active_space()
-            .tabs
+            .active_area_tabs()
             .iter()
             .find(|t| t.id != active)
             .expect("second tab")
@@ -5095,18 +5174,16 @@ mod tests {
     fn split_pane_specs_cover_all_leaves_in_order() {
         use tessera_browser::core::SplitTree;
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.new_tab();
         // Web URLs so both leaves produce CEF panes (internal tabs
         // are filtered out of split specs by design).
-        for space in shell.session.spaces.iter_mut() {
-            for tab in space.tabs.iter_mut() {
-                tab.url = "https://example.com".to_owned();
-            }
+        for tab in shell.session.default_tabs.iter_mut() {
+            tab.url = "https://example.com".to_owned();
         }
         let a = active_id(&shell);
         let b = shell
             .session
-            .active_space()
-            .tabs
+            .active_area_tabs()
             .iter()
             .find(|t| t.id != a)
             .expect("second tab")
@@ -5133,11 +5210,11 @@ mod tests {
     #[test]
     fn toggle_split_adds_and_removes_leaf() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.new_tab();
         let a = active_id(&shell);
         let b = shell
             .session
-            .active_space()
-            .tabs
+            .active_area_tabs()
             .iter()
             .find(|t| t.id != a)
             .expect("second tab")
@@ -5157,27 +5234,31 @@ mod tests {
     #[test]
     fn lifecycle_discards_idle_background_tabs_only() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.new_tab();
         let active = active_id(&shell);
-        for tab in shell.session.active_space_mut().tabs.iter_mut() {
+        for tab in shell.session.active_area_tabs_mut().iter_mut() {
             tab.last_active_ms = 0;
         }
         // Background idle tab older than the threshold discards.
         let now = 100_000_000_i64;
         let bg = shell
             .session
-            .active_space()
-            .tabs
+            .active_area_tabs()
             .iter()
             .find(|t| t.id != active)
             .expect("bg tab")
             .id;
         // last_active 0 = unknown -> left alone (egui rule).
         assert_eq!(shell.lifecycle_candidates(now, 60_000), Vec::<u64>::new());
-        for space in shell.session.spaces.iter_mut() {
-            for tab in space.tabs.iter_mut() {
-                if tab.id == bg {
-                    tab.last_active_ms = now - 120_000;
-                }
+        for tab in shell.session.default_tabs.iter_mut().chain(
+            shell
+                .session
+                .spaces
+                .iter_mut()
+                .flat_map(|space| space.tabs.iter_mut()),
+        ) {
+            if tab.id == bg {
+                tab.last_active_ms = now - 120_000;
             }
         }
         assert_eq!(

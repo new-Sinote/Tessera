@@ -779,11 +779,13 @@ pub struct Space {
     /// allocation in tests); real sessions always allocate ≥ 1.
     pub id: u64,
     /// Legacy-global Space (pre-R4d): keeps the global CEF request
-    /// context and plain permission hosts. Exactly the first Space
-    /// seeded by `starter()` (or the Space named "Studio" in a
-    /// pre-F1 blob at restore) carries this; persisted in the blob
-    /// so identity survives renames/reordering. Never true for
-    /// user-created Spaces.
+    /// context and plain permission hosts. Only restored from a
+    /// pre-F1 blob (the Space named "Studio", or an explicit flag);
+    /// persisted in the blob so identity survives
+    /// renames/reordering. Never true for user-created Spaces, and
+    /// fresh profiles have none — the built-in default area occupies
+    /// the global slot there. At most one Space may carry this, and
+    /// only while the default area is disabled.
     pub legacy_global: bool,
     pub name: String,
     pub color: SpaceColor,
@@ -800,7 +802,18 @@ impl Space {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
+    /// Named Spaces only (default area is NOT a Space). Area indices:
+    /// `0` = default area (when enabled), `k >= 1` = `spaces[k - 1]`.
     pub spaces: Vec<Space>,
+    /// Tabs of the built-in default area (the global CEF context slot
+    /// on fresh profiles). Empty while a `legacy_global` Space exists
+    /// (legacy profiles: the legacy Space owns `""` instead).
+    pub default_tabs: Vec<Tab>,
+    /// Selected tab inside the default area.
+    pub default_active_tab: usize,
+    /// Active AREA index: `0` = default area, `k >= 1` = named Space
+    /// `spaces[k - 1]`. (Name kept for blob/call-site continuity; the
+    /// meaning changed from named index to area index in blob v4.)
     pub active_space: usize,
     /// Split view for the active space (R4b). None when not splitting.
     pub split: Option<SplitTree>,
@@ -810,120 +823,194 @@ pub struct Session {
 }
 
 impl Session {
-    /// Builds the designed starter state: three Spaces with 3, 2 and 1 tabs.
+    /// Fresh profile: zero named Spaces; one New Tab in the built-in
+    /// default area (global CEF context), which is active.
     pub fn starter() -> Self {
-        let mut session = Self {
+        Self {
             spaces: Vec::new(),
+            default_tabs: vec![Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), "CEF")],
+            default_active_tab: 0,
             active_space: 0,
             split: None,
             split_focus: None,
             engine_name: "CEF",
-        };
-        session.push_seed_space(
-            "Studio",
-            SpaceColor::Amber,
-            "Daily browsing, active tabs and projects.",
-            &[
-                NEWTAB_URL.to_owned(),
-                ENGINE_URL.to_owned(),
-                SETTINGS_URL.to_owned(),
-            ],
-        );
-        session.push_seed_space(
-            "Research",
-            SpaceColor::Teal,
-            "CEF notes, engine status and reading.",
-            &[NEWTAB_URL.to_owned(), "https://example.com/".to_owned()],
-        );
-        session.push_seed_space(
-            "Personal",
-            SpaceColor::Violet,
-            "A quiet corner for everything else.",
-            &[NEWTAB_URL.to_owned()],
-        );
-        session
-    }
-
-    fn push_seed_space(
-        &mut self,
-        name: &str,
-        color: SpaceColor,
-        description: &str,
-        urls: &[String],
-    ) {
-        let mut tabs = Vec::with_capacity(urls.len());
-        for url in urls {
-            let id = allocate_tab_id();
-            tabs.push(Tab::new(id, url.clone(), self.engine_name));
         }
-        // Only the FIRST seeded Space (Studio) is legacy-global;
-        // it keeps the pre-R4d global CEF context + plain
-        // permission hosts so existing logins/storage stay valid.
-        let legacy_global = self.spaces.is_empty();
-        self.spaces.push(Space {
-            id: allocate_space_id(),
-            legacy_global,
-            name: name.to_owned(),
-            color,
-            description: description.to_owned(),
-            tabs,
-            active_tab: 0,
-        });
     }
 
-    pub fn active_space(&self) -> &Space {
-        self.spaces
-            .get(self.active_space)
-            .unwrap_or(&self.spaces[0])
+    /// The default area owns the global key `""` iff no Space is
+    /// legacy-global (single-global-owner invariant: at most one
+    /// active non-private area may key to `""`).
+    pub fn default_area_enabled(&self) -> bool {
+        !self.spaces.iter().any(|space| space.legacy_global)
     }
 
-    pub fn active_space_mut(&mut self) -> &mut Space {
-        let index = self.active_space.min(self.spaces.len().saturating_sub(1));
-        &mut self.spaces[index]
+    /// Addressable areas: default (when enabled) + named Spaces.
+    pub fn area_count(&self) -> usize {
+        self.spaces.len() + usize::from(self.default_area_enabled())
+    }
+
+    /// Active area index (`0` = default; see `active_space` field).
+    pub fn active_area(&self) -> usize {
+        self.active_space
+    }
+
+    fn effective_area(&self) -> usize {
+        if self.active_space == 0 {
+            if self.default_area_enabled() {
+                0
+            } else {
+                1.min(self.spaces.len())
+            }
+        } else if self.active_space > self.spaces.len() {
+            self.spaces.len()
+        } else {
+            self.active_space
+        }
+    }
+
+    fn area_tabs(&self, area: usize) -> Option<&[Tab]> {
+        if area == 0 {
+            self.default_area_enabled()
+                .then_some(self.default_tabs.as_slice())
+        } else {
+            self.spaces.get(area - 1).map(|space| space.tabs.as_slice())
+        }
+    }
+
+    fn area_tabs_mut(&mut self, area: usize) -> Option<&mut Vec<Tab>> {
+        let enabled = self.default_area_enabled();
+        if area == 0 {
+            enabled.then_some(&mut self.default_tabs)
+        } else {
+            self.spaces.get_mut(area - 1).map(|space| &mut space.tabs)
+        }
+    }
+
+    /// Tabs of the active area (default or named).
+    pub fn active_area_tabs(&self) -> &[Tab] {
+        self.area_tabs(self.effective_area()).unwrap_or_default()
+    }
+
+    /// Mutable tabs of the active area. Degenerate sessions (no named
+    /// Spaces + default disabled) fall back to the default vec.
+    pub fn active_area_tabs_mut(&mut self) -> &mut Vec<Tab> {
+        let area = self.effective_area();
+        if area == 0 {
+            return &mut self.default_tabs;
+        }
+        match self.spaces.get_mut(area - 1) {
+            Some(space) => &mut space.tabs,
+            None => &mut self.default_tabs,
+        }
+    }
+
+    fn active_tab_idx(&self) -> usize {
+        let area = self.effective_area();
+        let stored = if area == 0 {
+            self.default_active_tab
+        } else {
+            self.spaces
+                .get(area - 1)
+                .map_or(0, |space| space.active_tab)
+        };
+        stored.min(self.active_area_tabs().len().saturating_sub(1))
+    }
+
+    fn set_active_tab_idx_for_area(&mut self, area: usize, idx: usize) {
+        if area == 0 {
+            self.default_active_tab = idx;
+        } else if let Some(space) = self.spaces.get_mut(area - 1) {
+            space.active_tab = idx;
+        }
+    }
+
+    fn set_active_tab_idx(&mut self, idx: usize) {
+        let area = self.effective_area();
+        self.set_active_tab_idx_for_area(area, idx);
+    }
+
+    /// The active named Space, when the active area is named.
+    /// `None` while the default area is active.
+    pub fn active_named_space(&self) -> Option<&Space> {
+        let area = self.effective_area();
+        if area == 0 {
+            None
+        } else {
+            self.spaces.get(area - 1)
+        }
+    }
+
+    /// Mutable active named Space (see `active_named_space`).
+    pub fn active_named_space_mut(&mut self) -> Option<&mut Space> {
+        let area = self.effective_area();
+        if area == 0 {
+            None
+        } else {
+            self.spaces.get_mut(area - 1)
+        }
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
-        self.active_space().active_tab()
+        self.active_area_tabs().get(self.active_tab_idx())
     }
 
     pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
-        let space = self.active_space_mut();
-        let index = space.active_tab.min(space.tabs.len().saturating_sub(1));
-        space.tabs.get_mut(index)
+        let idx = self.active_tab_idx();
+        self.active_area_tabs_mut().get_mut(idx)
     }
 
     pub fn total_tabs(&self) -> usize {
-        self.spaces.iter().map(|space| space.tabs.len()).sum()
+        self.default_tabs.len()
+            + self
+                .spaces
+                .iter()
+                .map(|space| space.tabs.len())
+                .sum::<usize>()
     }
 
-    /// Opens a fresh private New Tab in the active Space and selects it.
+    fn tab_mut_by_id(&mut self, tab_id: u64) -> Option<&mut Tab> {
+        if let Some(tab) = self.default_tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            return Some(tab);
+        }
+        self.spaces
+            .iter_mut()
+            .flat_map(|space| space.tabs.iter_mut())
+            .find(|tab| tab.id == tab_id)
+    }
+
+    /// Opens a fresh private New Tab in the active area and selects it.
     pub fn new_private_tab(&mut self) -> u64 {
         let id = allocate_tab_id();
         let engine_name = self.engine_name;
         let mut tab = Tab::new(id, NEWTAB_URL.to_owned(), engine_name);
         tab.private = true;
-        let space = self.active_space_mut();
-        space.tabs.push(tab);
-        space.active_tab = space.tabs.len().saturating_sub(1);
+        let len = {
+            let tabs = self.active_area_tabs_mut();
+            tabs.push(tab);
+            tabs.len()
+        };
+        self.set_active_tab_idx(len.saturating_sub(1));
         id
     }
 
-    /// Opens a fresh New Tab in the active Space and selects it.
+    /// Opens a fresh New Tab in the active area and selects it.
     pub fn new_tab(&mut self) -> u64 {
         let id = allocate_tab_id();
         let engine_name = self.engine_name;
-        let space = self.active_space_mut();
-        space
-            .tabs
-            .push(Tab::new(id, NEWTAB_URL.to_owned(), engine_name));
-        space.active_tab = space.tabs.len().saturating_sub(1);
+        let len = {
+            let tabs = self.active_area_tabs_mut();
+            tabs.push(Tab::new(id, NEWTAB_URL.to_owned(), engine_name));
+            tabs.len()
+        };
+        self.set_active_tab_idx(len.saturating_sub(1));
         id
     }
 
-    /// Adopts a CEF-created popup browser as a tab in the opener tab's Space.
-    /// `id` was allocated engine-side (see `allocate_tab_id`); duplicate ids
-    /// are ignored. The popup tab is selected only when `activate` is set
-    /// (foreground dispositions); background popups stay unselected.
+    /// Adopts a CEF-created popup browser as a tab in the opener tab's
+    /// area. `id` was allocated engine-side (see `allocate_tab_id`);
+    /// duplicate ids are ignored. The popup tab is selected only when
+    /// `activate` is set (foreground dispositions); background popups
+    /// stay unselected.
     pub fn open_popup_tab(
         &mut self,
         id: u64,
@@ -932,34 +1019,29 @@ impl Session {
         activate: bool,
         private: bool,
     ) {
-        if self
-            .spaces
-            .iter()
-            .any(|space| space.tabs.iter().any(|tab| tab.id == id))
-        {
+        if self.tab_by_id(id).is_some() {
             return;
         }
-        let space_index = self
-            .spaces
-            .iter()
-            .position(|space| space.tabs.iter().any(|tab| tab.id == opener_tab_id))
-            .unwrap_or_else(|| self.active_space.min(self.spaces.len().saturating_sub(1)));
+        let area = self
+            .area_index_of_tab(opener_tab_id)
+            .unwrap_or_else(|| self.effective_area());
         let engine_name = self.engine_name;
-        let Some(space) = self.spaces.get_mut(space_index) else {
-            return;
-        };
-        if activate {
-            self.active_space = space_index;
-        }
         let mut tab = Tab::new(id, url, engine_name);
         tab.private = private;
-        space.tabs.push(tab);
+        let len = {
+            let Some(tabs) = self.area_tabs_mut(area) else {
+                return;
+            };
+            tabs.push(tab);
+            tabs.len()
+        };
         if activate {
-            space.active_tab = space.tabs.len().saturating_sub(1);
+            self.active_space = area;
+            self.set_active_tab_idx_for_area(area, len.saturating_sub(1));
         }
     }
 
-    /// Opens a new tab at `url` in the active Space and selects it
+    /// Opens a new tab at `url` in the active area and selects it
     /// (context-menu "Open link in new tab"). `private` inherits the
     /// source tab's privacy (context-menu opens from a private tab
     /// stay private).
@@ -968,29 +1050,33 @@ impl Session {
         let engine_name = self.engine_name;
         let mut tab = Tab::new(id, url, engine_name);
         tab.private = private;
-        let space = self.active_space_mut();
-        space.tabs.push(tab);
-        space.active_tab = space.tabs.len().saturating_sub(1);
+        let len = {
+            let tabs = self.active_area_tabs_mut();
+            tabs.push(tab);
+            tabs.len()
+        };
+        self.set_active_tab_idx(len.saturating_sub(1));
         id
     }
 
     /// Records which engine backend labels the internal `tessera://engine` page.
     pub fn set_engine_name(&mut self, engine_name: &'static str) {
         self.engine_name = engine_name;
-        for space in &mut self.spaces {
-            for tab in &mut space.tabs {
-                tab.engine_name = engine_name;
-                if parse_tessera_url(&tab.url) == Some(InternalPage::Engine) {
-                    tab.title = title_for_url_with_engine(&tab.url, engine_name);
-                }
+        for tab in self.default_tabs.iter_mut().chain(
+            self.spaces
+                .iter_mut()
+                .flat_map(|space| space.tabs.iter_mut()),
+        ) {
+            tab.engine_name = engine_name;
+            if parse_tessera_url(&tab.url) == Some(InternalPage::Engine) {
+                tab.title = title_for_url_with_engine(&tab.url, engine_name);
             }
         }
     }
 
     pub fn select_tab(&mut self, index: usize) {
-        let space = self.active_space_mut();
-        if index < space.tabs.len() {
-            space.active_tab = index;
+        if index < self.active_area_tabs().len() {
+            self.set_active_tab_idx(index);
         }
     }
 
@@ -998,28 +1084,17 @@ impl Session {
     /// its discarded flag (it is being shown again). Active tab only is
     /// the normal caller; any tab works for tests.
     pub fn touch_tab(&mut self, tab_id: u64, now_ms: i64) {
-        for space in &mut self.spaces {
-            for tab in &mut space.tabs {
-                if tab.id == tab_id {
-                    tab.last_active_ms = now_ms;
-                    tab.discarded = false;
-                    return;
-                }
-            }
+        if let Some(tab) = self.tab_mut_by_id(tab_id) {
+            tab.last_active_ms = now_ms;
+            tab.discarded = false;
         }
     }
 
     /// Toggle a tab's pinned flag (R4a). Returns the new value.
     pub fn toggle_pinned(&mut self, tab_id: u64) -> Option<bool> {
-        for space in &mut self.spaces {
-            for tab in &mut space.tabs {
-                if tab.id == tab_id {
-                    tab.pinned = !tab.pinned;
-                    return Some(tab.pinned);
-                }
-            }
-        }
-        None
+        let tab = self.tab_mut_by_id(tab_id)?;
+        tab.pinned = !tab.pinned;
+        Some(tab.pinned)
     }
 
     /// All tabs with their lifecycle inputs + ids (arg names kept
@@ -1030,84 +1105,107 @@ impl Session {
             .as_ref()
             .map(|tree| tree.leaves())
             .unwrap_or_default();
+        let active = self.effective_area();
         let mut out = Vec::new();
+        let push = |tab: &Tab, is_active: bool, out: &mut Vec<(u64, TabLifecycle)>| {
+            out.push((
+                tab.id,
+                TabLifecycle {
+                    is_active,
+                    private: tab.private,
+                    pinned: tab.pinned,
+                    audible: tab.audible,
+                    discarded: tab.discarded,
+                    last_active_ms: tab.last_active_ms,
+                    in_split: split_leaves.contains(&tab.id),
+                },
+            ));
+        };
+        if self.default_area_enabled() {
+            let active_idx = self.active_tab_idx();
+            for (tab_index, tab) in self.default_tabs.iter().enumerate() {
+                push(tab, active == 0 && tab_index == active_idx, &mut out);
+            }
+        }
         for (space_index, space) in self.spaces.iter().enumerate() {
             for (tab_index, tab) in space.tabs.iter().enumerate() {
-                let is_active = space_index == self.active_space
+                let is_active = space_index + 1 == active
                     && tab_index == space.active_tab.min(space.tabs.len().saturating_sub(1));
-                out.push((
-                    tab.id,
-                    TabLifecycle {
-                        is_active,
-                        private: tab.private,
-                        pinned: tab.pinned,
-                        audible: tab.audible,
-                        discarded: tab.discarded,
-                        last_active_ms: tab.last_active_ms,
-                        in_split: split_leaves.contains(&tab.id),
-                    },
-                ));
+                push(tab, is_active, &mut out);
             }
         }
         out
     }
 
-    /// Switches Space and selects a tab index inside it (Space-aware tab
+    /// Switches area and selects a tab index inside it (area-aware tab
     /// selection used by the session tests and future tab-strip features).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn switch_tab_in_space(&mut self, space_index: usize, tab_index: usize) {
-        if let Some(space) = self.spaces.get_mut(space_index) {
-            if tab_index < space.tabs.len() {
-                space.active_tab = tab_index;
-                self.active_space = space_index;
-            }
+    pub fn switch_tab_in_area(&mut self, area: usize, tab_index: usize) {
+        let valid_len = self.area_tabs(area).map_or(0, <[Tab]>::len);
+        if valid_len > 0 && tab_index < valid_len {
+            self.set_active_tab_idx_for_area(area, tab_index);
+            self.active_space = area;
         }
     }
 
-    /// Snapshot of the tab at `index` in the active Space (for the
+    /// Snapshot of the tab at `index` in the active area (for the
     /// archive-on-close path). None when out of range.
     pub fn tab_at(&self, index: usize) -> Option<Tab> {
-        self.active_space().tabs.get(index).cloned()
+        self.active_area_tabs().get(index).cloned()
     }
 
-    /// Snapshot of a tab by id in any Space (archive-on-close for
+    /// Snapshot of a tab by id in any area (archive-on-close for
     /// page-initiated closes). None when absent.
     pub fn tab_by_id(&self, id: u64) -> Option<Tab> {
-        self.spaces
+        self.default_tabs
             .iter()
-            .flat_map(|space| &space.tabs)
+            .chain(self.spaces.iter().flat_map(|space| &space.tabs))
             .find(|tab| tab.id == id)
             .cloned()
     }
 
-    /// Index of the Space containing `id`, if any (R4d isolation keying).
-    pub fn space_index_of_tab(&self, id: u64) -> Option<usize> {
+    /// Area containing `id` (`0` = default, `k >= 1` = `spaces[k - 1]`),
+    /// if any (R4d isolation keying).
+    pub fn area_index_of_tab(&self, id: u64) -> Option<usize> {
+        if self.default_tabs.iter().any(|tab| tab.id == id) {
+            return Some(0);
+        }
         self.spaces
             .iter()
             .position(|space| space.tabs.iter().any(|tab| tab.id == id))
+            .map(|index| index + 1)
     }
 
-    /// Name of the Space containing `id` (display/archive use).
+    /// Name of the named Space containing `id` (display/archive use).
+    /// Default-area and unknown tabs have no name (`None`).
     pub fn space_name_of_tab(&self, id: u64) -> Option<String> {
-        self.space_index_of_tab(id)
-            .map(|index| self.spaces[index].name.clone())
+        match self.area_index_of_tab(id) {
+            Some(area) if area >= 1 => self.spaces.get(area - 1).map(|space| space.name.clone()),
+            _ => None,
+        }
     }
 
-    /// Stable isolation key of the Space containing `tab_id` (F1):
-    /// `id:<n>` for isolated Spaces, empty for the legacy-global
-    /// Space and for unknown tabs (both mean: global context).
+    /// Stable isolation key of the area containing `tab_id` (F1):
+    /// `id:<n>` for isolated Spaces, empty for the default area, the
+    /// legacy-global Space, and unknown tabs (all mean: global context).
     pub fn space_key_of_tab(&self, tab_id: u64) -> String {
-        match self.space_index_of_tab(tab_id) {
-            Some(index) if !self.spaces[index].legacy_global => {
-                space_isolation_key(self.spaces[index].id)
+        match self.area_index_of_tab(tab_id) {
+            Some(area) if area >= 1 => {
+                let space = &self.spaces[area - 1];
+                if space.legacy_global {
+                    String::new()
+                } else {
+                    space_isolation_key(space.id)
+                }
             }
             _ => String::new(),
         }
     }
 
-    /// Rename a Space by index (F1). Renames are free: isolation keys
-    /// on the stable id, so cookies/permissions/contexts are untouched.
-    /// Empty/whitespace-only names are rejected (returns false).
+    /// Rename a named Space by named-Space index (F1; GPUI editor
+    /// indexes `spaces` directly). Renames are free: isolation keys
+    /// sit on the stable id, so cookies/permissions/contexts are
+    /// untouched. Empty/whitespace-only names are rejected (false).
     pub fn rename_space(&mut self, index: usize, name: &str) -> bool {
         let name = name.trim();
         if name.is_empty() {
@@ -1120,12 +1218,13 @@ impl Session {
         true
     }
 
-    /// Creates a Space with one fresh New Tab (step 5). Returns the
-    /// new Space's index; the active Space is unchanged (callers
-    /// select it via `switch_space`). Blank names and the
-    /// restore-safe cap ([`MAX_SPACES`]) are rejected without
-    /// mutating. The seed tab is an invariant: `serialize_session`
-    /// drops tab-less Spaces and restore rejects them.
+    /// Creates a named Space with one fresh New Tab (step 5). Returns
+    /// the new Space's AREA index (`spaces.len()` after push); the
+    /// active area is unchanged (callers select it via `switch_space`).
+    /// Blank names and the restore-safe cap ([`MAX_SPACES`], counting
+    /// named Spaces only) are rejected without mutating. The seed tab
+    /// is an invariant: `serialize_session` drops tab-less named
+    /// Spaces and restore rejects them.
     pub fn create_space(&mut self, name: &str) -> Option<usize> {
         let name = name.trim();
         if name.is_empty() || self.spaces.len() >= MAX_SPACES {
@@ -1145,34 +1244,56 @@ impl Session {
             tabs: vec![tab],
             active_tab: 0,
         });
-        Some(self.spaces.len() - 1)
+        Some(self.spaces.len())
     }
 
-    /// Deletes a Space and its tabs (step 5). Refuses the last Space
-    /// (the session must never be empty) and out-of-range indices.
-    /// Splits referencing the removed Space's tabs (or any split
-    /// when the active Space is deleted) are cleared; the active
-    /// index is adjusted to keep pointing at a live Space.
-    pub fn delete_space(&mut self, index: usize) -> bool {
-        if self.spaces.len() <= 1 || index >= self.spaces.len() {
+    /// Deletes the named Space at `area` (`>= 1`; area `0`, the default
+    /// area, is refused — it is undeletable). Named Spaces may be
+    /// deleted down to zero: deleting the last legacy-global Space
+    /// enables the default area (seeded with one New Tab when empty)
+    /// so the session is never empty. Splits referencing the removed
+    /// Space's tabs (or any split when the active area is deleted)
+    /// are cleared; the active area index is adjusted to a live area.
+    pub fn delete_space(&mut self, area: usize) -> bool {
+        if area == 0 {
+            return false;
+        }
+        let Some(named) = area.checked_sub(1) else {
+            return false;
+        };
+        if named >= self.spaces.len() {
             return false;
         }
         let removed_tab_ids: std::collections::HashSet<u64> =
-            self.spaces[index].tabs.iter().map(|tab| tab.id).collect();
-        let was_active = index == self.active_space;
+            self.spaces[named].tabs.iter().map(|tab| tab.id).collect();
+        let old_active = self.active_space;
+        let was_active = self.effective_area() == area;
         let split_references_removed = self
             .split
             .as_ref()
             .is_some_and(|tree| tree.leaves().iter().any(|id| removed_tab_ids.contains(id)));
-        self.spaces.remove(index);
+        self.spaces.remove(named);
         if was_active || split_references_removed {
             self.split = None;
             self.split_focus = None;
         }
-        if index < self.active_space {
-            self.active_space -= 1;
+        let enabled = self.default_area_enabled();
+        if enabled && self.default_tabs.is_empty() {
+            self.default_tabs.push(Tab::new(
+                allocate_tab_id(),
+                NEWTAB_URL.to_owned(),
+                self.engine_name,
+            ));
+            self.default_active_tab = 0;
+        }
+        if area < old_active {
+            self.active_space = old_active - 1;
         } else if was_active {
-            self.active_space = index.min(self.spaces.len() - 1);
+            self.active_space = if enabled {
+                area.min(self.spaces.len())
+            } else {
+                area.min(self.spaces.len()).max(1)
+            };
         }
         true
     }
@@ -1195,91 +1316,128 @@ impl Session {
         }
     }
 
-    /// Closes a tab. Closing the only tab replaces it with a fresh New Tab so
-    /// the shell never shows an empty window. Returns the closed tab's title.
-    pub fn close_tab(&mut self, index: usize) -> Option<String> {
-        if index >= self.active_space().tabs.len() {
-            return None;
-        }
-        let closed_id = self.active_space().tabs[index].id;
-        self.remove_from_split(closed_id);
-        if self.active_space().tabs.len() == 1 {
-            let id = allocate_tab_id();
-            let engine_name = self.engine_name;
-            let space = self.active_space_mut();
-            let title = space.tabs[0].title.clone();
-            space.tabs[0] = Tab::new(id, NEWTAB_URL.to_owned(), engine_name);
-            space.active_tab = 0;
+    /// Close-by-id inside one tab container (default area or a named
+    /// Space): closing the only tab replaces it with a fresh New Tab.
+    fn close_tab_in(
+        tabs: &mut Vec<Tab>,
+        active: &mut usize,
+        id: u64,
+        engine_name: &'static str,
+    ) -> Option<String> {
+        let index = tabs.iter().position(|tab| tab.id == id)?;
+        let title = tabs[index].title.clone();
+        if tabs.len() == 1 {
+            tabs[0] = Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), engine_name);
+            *active = 0;
             return Some(title);
         }
-        let space = self.active_space_mut();
-        let title = space.tabs[index].title.clone();
-        space.tabs.remove(index);
-        if index < space.active_tab {
-            space.active_tab = space.active_tab.saturating_sub(1);
-        } else if index == space.active_tab {
-            space.active_tab = index.min(space.tabs.len().saturating_sub(1));
+        tabs.remove(index);
+        if index < *active {
+            *active -= 1;
+        } else if index == *active {
+            *active = index.min(tabs.len().saturating_sub(1));
         }
         Some(title)
     }
 
-    /// Closes a tab by id in any Space (page-initiated `window.close()`).
-    /// Closing a Space's only tab replaces it with a fresh New Tab, mirroring
-    /// `close_tab`. Returns the closed tab's title.
+    /// Closes a tab in the active area. Closing the only tab replaces
+    /// it with a fresh New Tab so the shell never shows an empty
+    /// window. Returns the closed tab's title.
+    pub fn close_tab(&mut self, index: usize) -> Option<String> {
+        let area = self.effective_area();
+        let (closed_id, only) = {
+            let tabs = self.area_tabs(area)?;
+            let tab = tabs.get(index)?;
+            (tab.id, tabs.len() == 1)
+        };
+        self.remove_from_split(closed_id);
+        if only {
+            let engine_name = self.engine_name;
+            let fresh = Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), engine_name);
+            let title = {
+                let tabs = self.area_tabs_mut(area)?;
+                let title = tabs[0].title.clone();
+                tabs[0] = fresh;
+                title
+            };
+            self.set_active_tab_idx_for_area(area, 0);
+            return Some(title);
+        }
+        let current = self.active_tab_idx();
+        let title = {
+            let tabs = self.area_tabs_mut(area)?;
+            let title = tabs[index].title.clone();
+            tabs.remove(index);
+            title
+        };
+        let next = if index < current {
+            current.saturating_sub(1)
+        } else if index == current {
+            index.min(self.area_tabs(area)?.len().saturating_sub(1))
+        } else {
+            current
+        };
+        self.set_active_tab_idx_for_area(area, next);
+        Some(title)
+    }
+
+    /// Closes a tab by id in any area (page-initiated `window.close()`).
+    /// Closing an area's only tab replaces it with a fresh New Tab,
+    /// mirroring `close_tab`. Returns the closed tab's title.
     pub fn close_tab_by_id(&mut self, id: u64) -> Option<String> {
         self.remove_from_split(id);
-        let space_index = self
+        if self.default_tabs.iter().any(|tab| tab.id == id) {
+            return Self::close_tab_in(
+                &mut self.default_tabs,
+                &mut self.default_active_tab,
+                id,
+                self.engine_name,
+            );
+        }
+        let named = self
             .spaces
             .iter()
             .position(|space| space.tabs.iter().any(|tab| tab.id == id))?;
-        let (title, replacement) = {
-            let space = &self.spaces[space_index];
-            let index = space.tabs.iter().position(|tab| tab.id == id)?;
-            let title = space.tabs[index].title.clone();
-            let replacement = (space.tabs.len() == 1)
-                .then(|| Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), self.engine_name));
-            (title, replacement)
-        };
-        let space = &mut self.spaces[space_index];
-        if let Some(fresh) = replacement {
-            space.tabs[0] = fresh;
-            space.active_tab = 0;
-            return Some(title);
-        }
-        let index = space.tabs.iter().position(|tab| tab.id == id)?;
-        space.tabs.remove(index);
-        if index < space.active_tab {
-            space.active_tab = space.active_tab.saturating_sub(1);
-        } else if index == space.active_tab {
-            space.active_tab = index.min(space.tabs.len().saturating_sub(1));
-        }
-        Some(title)
+        let space = &mut self.spaces[named];
+        Self::close_tab_in(&mut space.tabs, &mut space.active_tab, id, self.engine_name)
     }
 
     pub fn cycle_tab(&mut self, forward: bool) {
-        let space = self.active_space_mut();
-        let count = space.tabs.len();
+        let count = self.active_area_tabs().len();
         if count <= 1 {
             return;
         }
-        let current = space.active_tab.min(count - 1);
-        space.active_tab = if forward {
+        let current = self.active_tab_idx();
+        let next = if forward {
             (current + 1) % count
         } else {
             (current + count - 1) % count
         };
+        self.set_active_tab_idx(next);
     }
 
-    pub fn switch_space(&mut self, index: usize) {
-        if index < self.spaces.len() {
-            self.active_space = index;
+    /// Activates `area` (`0` = default, valid only while enabled;
+    /// `1..=spaces.len()` = named Spaces). Invalid areas are ignored.
+    pub fn switch_space(&mut self, area: usize) {
+        let valid = if area == 0 {
+            self.default_area_enabled()
+        } else {
+            area <= self.spaces.len()
+        };
+        if valid {
+            self.active_space = area;
         }
     }
 
-    /// Switches to a Space and opens a New Tab there (used by Space cards).
-    pub fn open_space_with_new_tab(&mut self, index: usize) {
-        if index < self.spaces.len() {
-            self.active_space = index;
+    /// Switches to `area` and opens a New Tab there (Space cards).
+    pub fn open_space_with_new_tab(&mut self, area: usize) {
+        let valid = if area == 0 {
+            self.default_area_enabled()
+        } else {
+            area <= self.spaces.len()
+        };
+        if valid {
+            self.active_space = area;
             self.new_tab();
         }
     }
@@ -1365,14 +1523,40 @@ impl Session {
     }
 }
 
-/// Serialize the session (Spaces, tabs, per-tab history, selection) to
-/// the JSON blob stored in the profile DB. Tab ids are process-local
-/// and intentionally not persisted; restore allocates fresh ones.
+fn tab_to_json(tab: &Tab) -> serde_json::Value {
+    serde_json::json!({
+        "id": tab.id,
+        "url": tab.url,
+        "title": tab.title,
+        "history": tab.history,
+        "history_index": tab.history_index,
+        "zoom_level": tab.zoom_level,
+        "pinned": tab.pinned,
+    })
+}
+
+/// Serialize the session (default area + named Spaces, tabs, per-tab
+/// history, selection) to the JSON blob stored in the profile DB.
+/// Tab ids are process-local and intentionally not persisted;
+/// restore allocates fresh ones.
+///
+/// Blob v4: top-level `"default"` object (emitted iff the default
+/// area is enabled, even with zero kept tabs) and `active_space` as
+/// an AREA index. Legacy profiles (a `legacy_global` Space exists)
+/// emit v4 without `"default"` — older binaries reject v4 outright
+/// (no downgrade path exists) rather than silently misreading the
+/// area index as a named index.
 pub fn serialize_session(session: &Session) -> String {
     // Private tabs are session-only: excluded from the blob entirely
-    // (and spaces left empty by the filter are dropped). The stored
-    // active_tab index is recomputed over the kept tabs.
-    let mut active_space_out = 0_usize;
+    // (and named spaces left empty by the filter are dropped). The
+    // stored active_tab index is recomputed over the kept tabs.
+    let default_enabled = session.default_area_enabled();
+    // A legacy Space dropped as all-private leaves no global owner in
+    // the blob; the default area is emitted instead (empty tabs ->
+    // restore synthesizes a New Tab) so the blob stays restorable.
+    let mut kept_legacy = false;
+    let mut active_area_out: Option<usize> =
+        (default_enabled && session.active_space == 0).then_some(0);
     let mut kept_space_count = 0_usize;
     let spaces: Vec<serde_json::Value> = session
         .spaces
@@ -1388,8 +1572,11 @@ pub fn serialize_session(session: &Session) -> String {
             if kept.is_empty() {
                 return None;
             }
-            if space_index == session.active_space {
-                active_space_out = kept_space_count;
+            if space.legacy_global {
+                kept_legacy = true;
+            }
+            if space_index + 1 == session.active_space {
+                active_area_out = Some(kept_space_count + 1);
             }
             kept_space_count += 1;
             let active_tab = space
@@ -1403,29 +1590,42 @@ pub fn serialize_session(session: &Session) -> String {
                 "color": color,
                 "description": space.description,
                 "active_tab": active_tab,
-                "tabs": kept.iter().map(|tab| serde_json::json!({
-                    "id": tab.id,
-                    "url": tab.url,
-                    "title": tab.title,
-                    "history": tab.history,
-                    "history_index": tab.history_index,
-                    "zoom_level": tab.zoom_level,
-                    "pinned": tab.pinned,
-                })).collect::<Vec<_>>(),
+                "tabs": kept.iter().map(|tab| tab_to_json(tab)).collect::<Vec<_>>(),
             }))
         })
         .collect();
-    serde_json::json!({
-        // v2 (R4c): adds split/split_focus + per-tab ids.
-        // v3 (F1): adds stable per-Space `id`. The reader accepts
-        // v1 | v2 | v3 (older blobs simply lack the new fields).
-        "v": 3,
+    let emit_default = default_enabled || !kept_legacy;
+    let active_space_out = active_area_out.unwrap_or(if emit_default { 0 } else { 1 });
+    let mut root = serde_json::json!({
+        // v1..v3: named Spaces only, `active_space` a named index.
+        // v4: adds top-level "default" area; `active_space` is an
+        // area index (0 = default, k = spaces[k-1]).
+        "v": 4,
         "active_space": active_space_out,
         "spaces": spaces,
         "split": session.split.as_ref().map(split_to_json),
         "split_focus": session.split_focus,
-    })
-    .to_string()
+    });
+    if emit_default {
+        let kept: Vec<&Tab> = session
+            .default_tabs
+            .iter()
+            .filter(|tab| !tab.private)
+            .collect();
+        let active_tab = session
+            .default_tabs
+            .get(session.default_active_tab)
+            .and_then(|active| kept.iter().position(|tab| tab.id == active.id))
+            .unwrap_or(0);
+        let default_json = serde_json::json!({
+            "active_tab": active_tab,
+            "tabs": kept.iter().map(|tab| tab_to_json(tab)).collect::<Vec<_>>(),
+        });
+        if let serde_json::Value::Object(map) = &mut root {
+            map.insert("default".to_owned(), default_json);
+        }
+    }
+    root.to_string()
 }
 
 fn split_to_json(tree: &SplitTree) -> serde_json::Value {
@@ -1494,98 +1694,115 @@ pub fn restore_session(blob: &str) -> Option<Session> {
     restore_session_policy(blob, RestorePolicy::ActiveOnly)
 }
 
-/// F13 policy restore: every tab returns discarded (URL+title kept);
-/// tabs that `restore_loads_live` (active tab of active Space, or all
-/// under `All`) come back non-discarded so the shell creates their
-/// browsers at startup. Scroll/form state is never restored.
+/// Parse one blob tab list (named Space or default area) with fresh
+/// ids, feeding `id_map` (old -> fresh) for split remap. `allow_empty`
+/// is for the default area only (a private-only default area emits
+/// zero kept tabs; the caller synthesizes a New Tab).
+fn parse_blob_tabs(
+    tabs_json: &[serde_json::Value],
+    id_map: &mut HashMap<u64, u64>,
+    allow_empty: bool,
+) -> Option<Vec<Tab>> {
+    if tabs_json.is_empty() {
+        return allow_empty.then(Vec::new);
+    }
+    if tabs_json.len() > 256 {
+        return None;
+    }
+    let mut tabs = Vec::with_capacity(tabs_json.len());
+    for tab_json in tabs_json {
+        let url = tab_json.get("url")?.as_str()?.to_owned();
+        if url.is_empty() {
+            return None;
+        }
+        let mut history: Vec<String> = tab_json
+            .get("history")
+            .and_then(|value| value.as_array())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if history.is_empty() {
+            history = vec![url.clone()];
+        }
+        // Keep the most recent 256 entries (the live end) and shift
+        // the index by the same amount so position/URL stay aligned.
+        let dropped = history.len().saturating_sub(256);
+        if dropped > 0 {
+            history.drain(..dropped);
+        }
+        let history_index = tab_json
+            .get("history_index")
+            .and_then(|value| value.as_u64())
+            .map(|value| (value as usize).saturating_sub(dropped))
+            .unwrap_or(history.len() - 1)
+            .min(history.len() - 1);
+        let title = tab_json
+            .get("title")
+            .and_then(|value| value.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| title_for_url_with_engine(&url, "CEF"));
+        let zoom_level = tab_json
+            .get("zoom_level")
+            .and_then(|value| value.as_f64())
+            .map(|level| level.clamp(-4.0, 4.0))
+            .unwrap_or(0.0);
+        let pinned = tab_json
+            .get("pinned")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let fresh_id = allocate_tab_id();
+        if let Some(old_id) = tab_json.get("id").and_then(|v| v.as_u64()) {
+            id_map.insert(old_id, fresh_id);
+        }
+        tabs.push(Tab {
+            id: fresh_id,
+            title,
+            url,
+            history,
+            history_index,
+            zoom_level,
+            private: false,
+            pinned,
+            audible: false,
+            // F13: discarded on restore; flipped live below for
+            // tabs the policy loads at startup.
+            discarded: true,
+            last_active_ms: 0,
+            engine_name: "CEF",
+        });
+    }
+    Some(tabs)
+}
+
 pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Session> {
     if blob.len() > 1_000_000 {
         return None;
     }
     let root: serde_json::Value = serde_json::from_str(blob).ok()?;
-    // v1..v3 share the parser (newer fields are optional); any
-    // other version rejects the whole blob (never partial-restore).
-    if !(1..=3).contains(&root.get("v")?.as_u64()?) {
+    // v1..v4 share the parser (newer fields are optional); any other
+    // version rejects the whole blob (never partial-restore).
+    let version = root.get("v")?.as_u64()?;
+    if !(1..=4).contains(&version) {
         return None;
     }
     let spaces_json = root.get("spaces")?.as_array()?;
-    if spaces_json.is_empty() || spaces_json.len() > MAX_SPACES {
+    let default_json = root.get("default");
+    // Empty named list is legal only with a default area (fresh
+    // profiles); the cap counts named Spaces only.
+    if spaces_json.len() > MAX_SPACES || (spaces_json.is_empty() && default_json.is_none()) {
         return None;
     }
     // old serialized tab id -> freshly allocated id, for split remap.
     let mut id_map: HashMap<u64, u64> = HashMap::new();
+    let mut seen_space_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut spaces = Vec::with_capacity(spaces_json.len());
     for space_json in spaces_json {
         let tabs_json = space_json.get("tabs")?.as_array()?;
-        if tabs_json.is_empty() || tabs_json.len() > 256 {
-            return None;
-        }
-        let mut tabs = Vec::with_capacity(tabs_json.len());
-        for tab_json in tabs_json {
-            let url = tab_json.get("url")?.as_str()?.to_owned();
-            if url.is_empty() {
-                return None;
-            }
-            let mut history: Vec<String> = tab_json
-                .get("history")
-                .and_then(|value| value.as_array())
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter_map(|entry| entry.as_str().map(ToOwned::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if history.is_empty() {
-                history = vec![url.clone()];
-            }
-            // Keep the most recent 256 entries (the live end) and shift
-            // the index by the same amount so position/URL stay aligned.
-            let dropped = history.len().saturating_sub(256);
-            if dropped > 0 {
-                history.drain(..dropped);
-            }
-            let history_index = tab_json
-                .get("history_index")
-                .and_then(|value| value.as_u64())
-                .map(|value| (value as usize).saturating_sub(dropped))
-                .unwrap_or(history.len() - 1)
-                .min(history.len() - 1);
-            let title = tab_json
-                .get("title")
-                .and_then(|value| value.as_str())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| title_for_url_with_engine(&url, "CEF"));
-            let zoom_level = tab_json
-                .get("zoom_level")
-                .and_then(|value| value.as_f64())
-                .map(|level| level.clamp(-4.0, 4.0))
-                .unwrap_or(0.0);
-            let pinned = tab_json
-                .get("pinned")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
-            let fresh_id = allocate_tab_id();
-            if let Some(old_id) = tab_json.get("id").and_then(|v| v.as_u64()) {
-                id_map.insert(old_id, fresh_id);
-            }
-            tabs.push(Tab {
-                id: fresh_id,
-                title,
-                url,
-                history,
-                history_index,
-                zoom_level,
-                private: false,
-                pinned,
-                audible: false,
-                // F13: discarded on restore; flipped live below for
-                // tabs the policy loads at startup.
-                discarded: true,
-                last_active_ms: 0,
-                engine_name: "CEF",
-            });
-        }
+        let tabs = parse_blob_tabs(tabs_json, &mut id_map, false)?;
         let active_tab = space_json
             .get("active_tab")
             .and_then(|value| value.as_u64())
@@ -1596,10 +1813,17 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
         // must survive restarts); pre-F1 blobs allocate fresh ids
         // (their name-keyed contexts/permissions migrate by the
         // caller's one-time storage migration, see storage.rs).
+        // Duplicate persisted ids would share one isolation key for
+        // two distinct Spaces — reject the blob.
         let persisted_id = space_json
             .get("id")
             .and_then(|value| value.as_u64())
             .filter(|id| *id != 0);
+        if let Some(pid) = persisted_id {
+            if !seen_space_ids.insert(pid) {
+                return None;
+            }
+        }
         let space_id = persisted_id.unwrap_or_else(allocate_space_id);
         observe_space_id(space_id);
         // Legacy-global identity: explicit flag wins; pre-flag
@@ -1641,12 +1865,54 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
             active_tab,
         });
     }
-    let active_space = root
+    let legacy_count = spaces.iter().filter(|s| s.legacy_global).count();
+    // Default area (v4): never coexists with a legacy Space (both
+    // would own the global key ""). A v4 blob without "default"
+    // must carry exactly one legacy Space (our disabled writer).
+    let (mut default_tabs, mut default_active_tab) = (Vec::new(), 0_usize);
+    if let Some(default_value) = default_json {
+        if legacy_count > 0 {
+            return None;
+        }
+        let tabs_json = default_value.get("tabs")?.as_array()?;
+        default_tabs = parse_blob_tabs(tabs_json, &mut id_map, true)?;
+        if default_tabs.is_empty() {
+            default_tabs.push(Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), "CEF"));
+        }
+        default_active_tab = default_value
+            .get("active_tab")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as usize)
+            .unwrap_or(0)
+            .min(default_tabs.len() - 1);
+    } else if version == 4 {
+        if legacy_count != 1 {
+            return None;
+        }
+    } else if legacy_count == 0 {
+        // v1..v3 without a legacy Space: the global slot is free, so
+        // the default area starts enabled with one New Tab.
+        default_tabs.push(Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), "CEF"));
+    }
+    let default_enabled = legacy_count == 0;
+    // Active area remap: v4 stores an area index; v1..v3 store a
+    // named index (area = named + 1).
+    let raw_active = root
         .get("active_space")
         .and_then(|value| value.as_u64())
-        .map(|value| value as usize)
-        .unwrap_or(0)
-        .min(spaces.len() - 1);
+        .map(|value| value as usize);
+    let active_area = if version == 4 {
+        let area = raw_active.unwrap_or(0);
+        if default_enabled {
+            area.min(spaces.len())
+        } else {
+            area.min(spaces.len()).max(1)
+        }
+    } else if spaces.is_empty() {
+        0
+    } else {
+        (raw_active.unwrap_or(0) + 1).min(spaces.len())
+    };
     // Split tree (optional field): leaves carry OLD ids; remap through
     // id_map to the fresh ids allocated above. Blobs written before
     // ids were serialized have no "id" field per tab, so id_map is
@@ -1668,9 +1934,17 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
         .and_then(|old| id_map.get(&old).copied())
         .filter(|focus| split.as_ref().is_some_and(|tree| tree.contains(*focus)));
     // F13: flip live the tabs the policy loads at startup.
+    if default_enabled {
+        for (tab_index, tab) in default_tabs.iter_mut().enumerate() {
+            let is_active = active_area == 0 && tab_index == default_active_tab;
+            if restore_loads_live(policy, is_active) {
+                tab.discarded = false;
+            }
+        }
+    }
     for (space_index, space) in spaces.iter_mut().enumerate() {
         for (tab_index, tab) in space.tabs.iter_mut().enumerate() {
-            let is_active = space_index == active_space && tab_index == space.active_tab;
+            let is_active = space_index + 1 == active_area && tab_index == space.active_tab;
             if restore_loads_live(policy, is_active) {
                 tab.discarded = false;
             }
@@ -1678,7 +1952,9 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
     }
     Some(Session {
         spaces,
-        active_space,
+        default_tabs,
+        default_active_tab,
+        active_space: active_area,
         split,
         split_focus,
         engine_name: "CEF",
@@ -1718,10 +1994,18 @@ mod tests {
 
     const TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
 
+    /// Pre-Slice-B v3 blob: Studio (legacy-global, id 7) / Research
+    /// (id 8) / Personal (id 9) with the old starter tab counts.
+    const LEGACY_BLOB: &str = r#"{"v":3,"active_space":0,"spaces":[{"id":7,"legacy_global":true,"name":"Studio","color":"amber","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0},{"url":"tessera://engine","history":["tessera://engine"],"history_index":0},{"url":"tessera://settings","history":["tessera://settings"],"history_index":0}]},{"id":8,"name":"Research","color":"teal","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0},{"url":"https://example.com/","history":["https://example.com/"],"history_index":0}]},{"id":9,"name":"Personal","color":"violet","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]}]}"#;
+
+    fn legacy_session() -> Session {
+        restore_session(LEGACY_BLOB).expect("legacy blob restores")
+    }
+
     #[test]
     fn split_tree_round_trips_through_blob_and_drops_stale_leaves() {
         let mut session = Session::starter();
-        let first = session.active_space().tabs[0].id;
+        let first = session.active_area_tabs()[0].id;
         let second = session.new_tab_with_url("https://example.com/".to_owned(), false);
         let third = session.new_tab_with_url("https://example.org/".to_owned(), false);
         let mut tree = SplitTree::new(first);
@@ -1767,7 +2051,7 @@ mod tests {
     #[test]
     fn closing_a_tab_removes_it_from_the_split() {
         let mut session = Session::starter();
-        let first = session.active_space().tabs[0].id;
+        let first = session.active_area_tabs()[0].id;
         let second = session.new_tab_with_url("https://example.com/".to_owned(), false);
         let third = session.new_tab_with_url("https://example.org/".to_owned(), false);
         let mut tree = SplitTree::new(first);
@@ -1786,7 +2070,7 @@ mod tests {
         assert!(session.split_focus.is_none());
         // Lifecycle snapshot flags split leaves (discard exemption).
         let mut session2 = Session::starter();
-        let a = session2.active_space().tabs[0].id;
+        let a = session2.active_area_tabs()[0].id;
         let b = session2.new_tab_with_url("https://example.com/".to_owned(), false);
         let mut tree2 = SplitTree::new(a);
         assert!(tree2.add_right(a, b));
@@ -1802,8 +2086,8 @@ mod tests {
 
     #[test]
     fn space_name_of_tab_and_permission_scoping() {
-        let session = Session::starter();
-        let studio_tab = session.active_space().tabs[0].id;
+        let session = legacy_session();
+        let studio_tab = session.spaces[0].tabs[0].id;
         assert_eq!(
             session.space_name_of_tab(studio_tab).as_deref(),
             Some("Studio")
@@ -1823,6 +2107,11 @@ mod tests {
         assert!(research_key.starts_with("id:") && research_key != "id:0");
         assert_ne!(studio_key, research_key);
         assert_eq!(session.space_key_of_tab(u64::MAX), "");
+        // Default-area tabs have no Space name and the global key.
+        let fresh = Session::starter();
+        let default_tab = fresh.default_tabs[0].id;
+        assert_eq!(fresh.space_name_of_tab(default_tab), None);
+        assert_eq!(fresh.space_key_of_tab(default_tab), "");
         // Legacy/unknown keys keep plain (pre-F1) permission hosts.
         assert_eq!(
             permission_db_host("", "https://example.com"),
@@ -1849,7 +2138,7 @@ mod tests {
 
     #[test]
     fn space_ids_survive_round_trip_and_rename_keeps_key() {
-        let session = Session::starter();
+        let session = legacy_session();
         let ids_before: Vec<u64> = session.spaces.iter().map(|s| s.id).collect();
         assert!(ids_before.iter().all(|id| *id != 0));
         assert!(ids_before.windows(2).all(|w| w[0] != w[1]));
@@ -1872,22 +2161,20 @@ mod tests {
     fn create_space_adds_seeded_space_without_changing_active() {
         let mut session = Session::starter();
         let active_before = session.active_space;
-        let last_color = session.spaces.last().expect("starter space").color;
         let index = session.create_space("  Focus  ").expect("creates");
-        assert_eq!(index, 3);
-        assert_eq!(session.spaces.len(), 4);
+        assert_eq!(index, 1, "first named Space is area 1 (0 = default)");
+        assert_eq!(session.spaces.len(), 1);
         assert_eq!(
             session.active_space, active_before,
             "caller selects explicitly"
         );
-        let created = &session.spaces[index];
+        let created = &session.spaces[0];
         assert_eq!(created.name, "Focus");
         assert_ne!(created.id, 0);
-        assert!(session.spaces[..index].iter().all(|s| s.id != created.id));
         assert_eq!(
             created.color,
-            last_color.next(),
-            "color cycles from last space"
+            SpaceColor::Amber,
+            "first named Space starts at Amber"
         );
         assert_eq!(
             created.tabs.len(),
@@ -1900,9 +2187,14 @@ mod tests {
         // Serialized blob restores with the new Space present.
         let blob = serialize_session(&session);
         let restored = restore_session(&blob).expect("created space restores");
-        assert_eq!(restored.spaces.len(), 4);
-        assert_eq!(restored.spaces[index].name, "Focus");
-        assert_eq!(restored.spaces[index].id, created.id);
+        assert_eq!(restored.spaces.len(), 1);
+        assert_eq!(restored.spaces[0].name, "Focus");
+        assert_eq!(restored.spaces[0].id, created.id);
+        assert_eq!(
+            restored.default_tabs.len(),
+            1,
+            "default area round-trips beside named Spaces"
+        );
     }
 
     #[test]
@@ -1926,63 +2218,71 @@ mod tests {
 
     #[test]
     fn delete_space_guards_last_and_adjusts_active() {
-        let mut session = Session::starter();
-        let first_id = session.spaces[0].id;
+        let mut session = legacy_session();
         let second_id = session.spaces[1].id;
         let third_id = session.spaces[2].id;
-        // Out-of-range and last-space guards.
+        // Area guards: default area undeletable, out-of-range refused.
+        // Areas here: 1=Studio(legacy) 2=Research 3=Personal.
+        assert!(!session.default_area_enabled());
+        assert!(!session.delete_space(0), "default area is undeletable");
         assert!(!session.delete_space(99));
-        // Delete a space before the active one: active follows its Space.
-        session.switch_space(2);
-        assert!(session.delete_space(0));
-        assert_eq!(session.spaces.len(), 2);
-        assert_eq!(session.active_space(), &session.spaces[1]);
-        assert_eq!(session.active_space().id, third_id);
-        // Delete the active space: neighbor takes over.
+        // Delete the legacy Space before the active one: active
+        // follows its Space, and the default area enables.
+        session.switch_space(3);
         assert!(session.delete_space(1));
+        assert_eq!(session.spaces.len(), 2);
+        assert!(session.default_area_enabled());
+        assert_eq!(session.default_tabs.len(), 1, "default seeded on enable");
+        assert_eq!(session.active_space, 2, "active follows Personal");
+        assert_eq!(session.active_named_space().map(|s| s.id), Some(third_id));
+        // Delete the active area: neighbor takes over.
+        assert!(session.delete_space(2));
         assert_eq!(session.spaces.len(), 1);
         assert_eq!(session.spaces[0].id, second_id);
-        assert_eq!(session.active_space, 0);
-        // Last space is refused; session stays valid and serializable.
-        assert!(!session.delete_space(0));
-        assert_eq!(session.spaces.len(), 1);
+        assert_eq!(session.active_space, 1);
+        // The last NAMED Space may go now (default area remains).
+        assert!(session.delete_space(1));
+        assert!(session.spaces.is_empty());
+        assert_eq!(session.active_space, 0, "lands on the default area");
+        assert_eq!(session.active_area_tabs().len(), 1);
+        assert!(!session.delete_space(0), "default area refused");
         let blob = serialize_session(&session);
-        let restored = restore_session(&blob).expect("single-space blob restores");
-        assert_eq!(restored.spaces.len(), 1);
-        assert_eq!(restored.spaces[0].id, second_id);
-        let _ = first_id;
+        let restored = restore_session(&blob).expect("default-only blob restores");
+        assert!(restored.spaces.is_empty());
+        assert_eq!(restored.default_tabs.len(), 1);
     }
 
     #[test]
     fn delete_space_clears_split_referencing_it_but_keeps_unrelated_split() {
-        let mut session = Session::starter();
+        let mut session = legacy_session();
         let a_tab = session.spaces[0].tabs[0].id;
         let b_tab = session.spaces[1].tabs[0].id;
+        session.switch_space(1);
         let other_tab = session.new_tab_with_url("https://example.org/".to_owned(), false);
-        // Split across spaces 0 and 1 (pre-existing switch_space state).
+        // Split across areas 1 (Studio) and 2 (Research).
         let mut tree = SplitTree::new(a_tab);
         assert!(tree.add_right(a_tab, b_tab));
         assert!(tree.add_right(a_tab, other_tab));
         session.split = Some(tree);
         session.split_focus = Some(b_tab);
-        // Deleting an unrelated space keeps the split.
-        assert!(session.delete_space(2));
+        // Deleting an unrelated area (3 = Personal) keeps the split.
+        assert!(session.delete_space(3));
         assert!(session.split.is_some(), "unrelated delete keeps split");
         assert_eq!(session.split_focus, Some(b_tab));
-        // Deleting a split-referenced space clears split + focus.
-        assert!(session.delete_space(1));
+        // Deleting a split-referenced area (2 = Research) clears it.
+        assert!(session.delete_space(2));
         assert!(session.split.is_none(), "referenced delete clears split");
         assert!(session.split_focus.is_none());
-        // Deleting the active space also clears any split.
-        let mut session = Session::starter();
+        // Deleting the active area also clears any split.
+        let mut session = legacy_session();
         let t0 = session.spaces[0].tabs[0].id;
         let t1 = session.new_tab_with_url("https://example.net/".to_owned(), false);
         let mut tree = SplitTree::new(t0);
         assert!(tree.add_right(t0, t1));
         session.split = Some(tree);
         session.split_focus = Some(t0);
-        session.switch_space(0);
-        assert!(session.delete_space(0));
+        session.switch_space(1);
+        assert!(session.delete_space(1));
         assert!(session.split.is_none(), "active delete clears split");
         assert!(session.split_focus.is_none());
     }
@@ -2016,8 +2316,8 @@ mod tests {
 
     #[test]
     fn legacy_global_identity_survives_round_trip_and_rename() {
-        let session = Session::starter();
-        assert!(session.spaces[0].legacy_global, "starter Studio is legacy");
+        let session = legacy_session();
+        assert!(session.spaces[0].legacy_global, "fixture Studio is legacy");
         assert!(
             !session.spaces[1].legacy_global && !session.spaces[2].legacy_global,
             "only the first starter Space is legacy"
@@ -2045,8 +2345,11 @@ mod tests {
             space_isolation_key(renamed.spaces[1].id)
         );
         // Created Spaces are never legacy.
-        let index = renamed.create_space("Fresh").expect("creates");
-        assert!(!renamed.spaces[index].legacy_global);
+        let area = renamed.create_space("Fresh").expect("creates");
+        assert!(
+            !renamed.spaces[area - 1].legacy_global,
+            "area index returned"
+        );
         // Rename survives PERSISTENCE too (re-serialize after rename).
         let blob2 = serialize_session(&renamed);
         let restored2 = restore_session(&blob2).expect("restores renamed");
@@ -2180,19 +2483,24 @@ mod tests {
             .iter()
             .flat_map(|s| &s.tabs)
             .all(|t| !t.private));
+        assert!(restored.default_tabs.iter().all(|t| !t.private));
     }
 
     #[test]
     fn serialize_remaps_active_space_when_earlier_space_dropped() {
-        let mut session = Session::starter();
-        // Make the first space all-private so it drops out entirely.
+        let mut session = legacy_session();
+        // Make the legacy Space all-private so it drops out entirely.
         for tab in &mut session.spaces[0].tabs {
             tab.private = true;
         }
-        session.active_space = 1;
+        session.active_space = 2; // Research area
         let blob = serialize_session(&session);
         let restored = restore_session(&blob).expect("restores");
-        assert_eq!(restored.active_space(), &restored.spaces[0]);
+        assert_eq!(
+            restored.active_named_space().map(|s| s.name.as_str()),
+            Some("Research")
+        );
+        assert_eq!(restored.active_space, 1, "area remapped over the drop");
         assert_eq!(restored.spaces[0].name, "Research");
     }
 
@@ -2235,6 +2543,14 @@ mod tests {
                 assert_ne!(tab_before.id, tab_after.id);
             }
         }
+        assert_eq!(restored.default_tabs.len(), session.default_tabs.len());
+        for (before, after) in session.default_tabs.iter().zip(&restored.default_tabs) {
+            assert_eq!(before.url, after.url);
+            assert_eq!(before.history, after.history);
+            assert_eq!(before.history_index, after.history_index);
+            assert_ne!(before.id, after.id);
+        }
+        assert_eq!(restored.default_active_tab, session.default_active_tab);
         assert!(restore_session("not json").is_none());
         assert!(restore_session("{}").is_none());
         assert!(restore_session(r#"{"v":99,"spaces":[]}"#).is_none());
@@ -2242,19 +2558,27 @@ mod tests {
     }
 
     #[test]
-    fn starter_has_three_spaces_with_expected_tabs() {
+    fn starter_has_zero_named_spaces_and_one_default_tab() {
         let session = Session::starter();
-        assert_eq!(session.spaces.len(), 3);
-        assert_eq!(session.spaces[0].name, "Studio");
-        assert_eq!(session.spaces[0].tabs.len(), 3);
-        assert_eq!(session.spaces[1].name, "Research");
-        assert_eq!(session.spaces[1].tabs.len(), 2);
-        assert_eq!(session.spaces[2].name, "Personal");
-        assert_eq!(session.spaces[2].tabs.len(), 1);
-        assert_eq!(session.total_tabs(), 6);
+        assert!(session.spaces.is_empty());
+        assert_eq!(session.default_tabs.len(), 1);
+        assert_eq!(session.active_area(), 0);
+        assert_eq!(
+            session.active_tab().map(|t| t.url.as_str()),
+            Some(NEWTAB_URL)
+        );
+        assert_eq!(session.total_tabs(), 1);
         assert_eq!(session.active_url(), NEWTAB_URL);
-        assert_eq!(session.spaces[1].tabs[1].title, "example.com");
-        assert_eq!(session.spaces[1].tabs[1].url, "https://example.com/");
+        assert!(session.default_area_enabled());
+        assert_eq!(session.area_count(), 1);
+    }
+
+    #[test]
+    fn starter_default_tab_uses_global_context() {
+        let session = Session::starter();
+        let tab_id = session.default_tabs[0].id;
+        assert_eq!(session.space_key_of_tab(tab_id), "");
+        assert_eq!(session.space_name_of_tab(tab_id), None);
     }
 
     #[test]
@@ -2764,22 +3088,24 @@ mod tests {
     #[test]
     fn closing_tabs_selects_sensible_neighbours() {
         let mut session = Session::starter();
+        session.new_tab_with_url(ENGINE_URL.to_owned(), false);
+        session.new_tab_with_url(SETTINGS_URL.to_owned(), false);
         session.select_tab(1);
         let closed = session.close_tab(1);
         assert_eq!(closed.as_deref(), Some("CEF Engine"));
-        assert_eq!(session.active_space().tabs.len(), 2);
-        assert_eq!(session.active_space().active_tab, 1);
+        assert_eq!(session.active_area_tabs().len(), 2);
+        assert_eq!(session.default_active_tab, 1);
         assert_eq!(session.active_url(), SETTINGS_URL);
 
         session.select_tab(0);
         session.close_tab(1);
-        assert_eq!(session.active_space().active_tab, 0);
+        assert_eq!(session.default_active_tab, 0);
 
         let closed_last = session
             .close_tab(0)
             .expect("closing the only tab returns its title");
         assert_eq!(closed_last, "New Tab");
-        assert_eq!(session.active_space().tabs.len(), 1);
+        assert_eq!(session.active_area_tabs().len(), 1);
         assert_eq!(session.active_url(), NEWTAB_URL);
         assert!(session.close_tab(5).is_none());
     }
@@ -2789,19 +3115,19 @@ mod tests {
         let mut session = Session::starter();
         let id = session.new_tab();
         assert!(id > 0);
-        assert_eq!(session.active_space().tabs.len(), 4);
-        assert_eq!(session.active_space().active_tab, 3);
+        assert_eq!(session.active_area_tabs().len(), 2);
+        assert_eq!(session.default_active_tab, 1);
         session.cycle_tab(true);
-        assert_eq!(session.active_space().active_tab, 0);
+        assert_eq!(session.default_active_tab, 0);
         session.cycle_tab(false);
-        assert_eq!(session.active_space().active_tab, 3);
+        assert_eq!(session.default_active_tab, 1);
     }
 
     #[test]
     fn popup_tab_adopts_into_opener_space() {
         let mut session = Session::starter();
-        // Opener lives in Research (space 1, tab index 1 after starter).
-        let opener_id = session.spaces[1].tabs[0].id;
+        let research_area = session.create_space("Research").expect("creates");
+        let opener_id = session.spaces[0].tabs[0].id;
         let popup_id = allocate_tab_id();
         session.open_popup_tab(
             popup_id,
@@ -2811,11 +3137,11 @@ mod tests {
             false,
         );
         assert_eq!(
-            session.active_space, 1,
-            "foreground popup activates its space"
+            session.active_space, research_area,
+            "foreground popup activates its area"
         );
-        let space = &session.spaces[1];
-        assert_eq!(space.tabs.len(), 3);
+        let space = &session.spaces[0];
+        assert_eq!(space.tabs.len(), 2);
         assert_eq!(space.tabs[space.active_tab].id, popup_id);
         assert_eq!(
             space.tabs[space.active_tab].url,
@@ -2829,7 +3155,7 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(session.spaces[1].tabs.len(), 3);
+        assert_eq!(session.spaces[0].tabs.len(), 2);
         // Background popup does not steal activation.
         let bg_id = allocate_tab_id();
         session.switch_space(0);
@@ -2841,53 +3167,86 @@ mod tests {
             false,
         );
         assert_eq!(session.active_space, 0);
-        assert_eq!(session.spaces[1].tabs.len(), 4);
+        assert_eq!(session.spaces[0].tabs.len(), 3);
+        // An opener in the default area adopts there too.
+        let default_opener = session.default_tabs[0].id;
+        let default_popup = allocate_tab_id();
+        session.open_popup_tab(
+            default_popup,
+            default_opener,
+            "https://example.com/dpop".to_owned(),
+            false,
+            false,
+        );
+        assert_eq!(session.default_tabs.len(), 2);
     }
 
     #[test]
     fn new_tab_with_url_opens_selected_tab_at_url() {
         let mut session = Session::starter();
-        let before = session.active_space().tabs.len();
+        let before = session.active_area_tabs().len();
         let id = session.new_tab_with_url("https://example.com/linked".to_owned(), false);
-        let space = session.active_space();
-        assert_eq!(space.tabs.len(), before + 1);
-        assert_eq!(space.tabs[space.active_tab].id, id);
-        assert_eq!(
-            space.tabs[space.active_tab].url,
-            "https://example.com/linked"
-        );
+        assert_eq!(session.active_area_tabs().len(), before + 1);
+        let active = session.active_tab().expect("active tab");
+        assert_eq!(active.id, id);
+        assert_eq!(active.url, "https://example.com/linked");
     }
 
     #[test]
     fn close_tab_by_id_closes_in_any_space() {
         let mut session = Session::starter();
-        let research_first = session.spaces[1].tabs[0].id;
-        let closed = session.close_tab_by_id(research_first);
+        session.create_space("Research").expect("creates");
+        session.create_space("Personal").expect("creates");
+        session.switch_space(1);
+        session.new_tab_with_url("https://example.com/extra".to_owned(), false);
+        let research_tab = session.spaces[0].tabs[0].id;
+        let closed = session.close_tab_by_id(research_tab);
         assert!(closed.is_some());
-        assert_eq!(session.spaces[1].tabs.len(), 1);
+        assert_eq!(session.spaces[0].tabs.len(), 1);
         assert!(session.close_tab_by_id(u64::MAX).is_none());
         // Closing a Space's only tab replaces it with a fresh New Tab.
-        let personal_only = session.spaces[2].tabs[0].id;
+        let personal_only = session.spaces[1].tabs[0].id;
         assert!(session.close_tab_by_id(personal_only).is_some());
-        assert_eq!(session.spaces[2].tabs.len(), 1);
-        assert_eq!(session.spaces[2].tabs[0].url, NEWTAB_URL);
+        assert_eq!(session.spaces[1].tabs.len(), 1);
+        assert_eq!(session.spaces[1].tabs[0].url, NEWTAB_URL);
+        // The default area's only tab replaces too.
+        let default_only = session.default_tabs[0].id;
+        assert!(session.close_tab_by_id(default_only).is_some());
+        assert_eq!(session.default_tabs.len(), 1);
+        assert_eq!(session.default_tabs[0].url, NEWTAB_URL);
     }
 
     #[test]
     fn switching_spaces_and_opening_space_cards() {
         let mut session = Session::starter();
-        session.switch_space(1);
-        assert_eq!(session.active_space().name, "Research");
+        let research = session.create_space("Research").expect("creates");
+        let personal = session.create_space("Personal").expect("creates");
+        session.switch_space(research);
+        assert_eq!(
+            session.active_named_space().map(|s| s.name.as_str()),
+            Some("Research")
+        );
         assert_eq!(session.active_url(), NEWTAB_URL);
-        session.open_space_with_new_tab(2);
-        assert_eq!(session.active_space().name, "Personal");
-        assert_eq!(session.active_space().tabs.len(), 2);
-        assert_eq!(session.active_space().active_tab, 1);
+        session.open_space_with_new_tab(personal);
+        assert_eq!(
+            session.active_named_space().map(|s| s.name.as_str()),
+            Some("Personal")
+        );
+        assert_eq!(session.active_area_tabs().len(), 2);
+        assert_eq!(session.active_tab_idx(), 1);
         session.switch_space(99);
-        assert_eq!(session.active_space().name, "Personal");
-        session.switch_tab_in_space(0, 2);
-        assert_eq!(session.active_space().name, "Studio");
-        assert_eq!(session.active_url(), SETTINGS_URL);
+        assert_eq!(
+            session.active_named_space().map(|s| s.name.as_str()),
+            Some("Personal")
+        );
+        session.switch_tab_in_area(0, 0);
+        assert_eq!(session.active_area(), 0);
+        assert_eq!(session.active_url(), NEWTAB_URL);
+        session.switch_tab_in_area(research, 0);
+        assert_eq!(
+            session.active_named_space().map(|s| s.name.as_str()),
+            Some("Research")
+        );
     }
 
     #[test]
@@ -2908,23 +3267,103 @@ mod tests {
         session.new_tab_with_url("https://example.com/a".to_owned(), false);
         let blob = serialize_session(&session);
         let restored = restore_session_policy(&blob, RestorePolicy::ActiveOnly).expect("restores");
-        let space = &restored.spaces[restored.active_space];
-        let live: Vec<_> = space.tabs.iter().filter(|t| !t.discarded).collect();
+        assert_eq!(restored.active_area(), 0);
+        let live: Vec<_> = restored
+            .default_tabs
+            .iter()
+            .filter(|t| !t.discarded)
+            .collect();
         assert_eq!(live.len(), 1, "exactly the active tab loads live");
-        assert_eq!(live[0].id, space.tabs[space.active_tab].id);
-        assert!(space
-            .tabs
+        assert_eq!(
+            live[0].id,
+            restored.default_tabs[restored.default_active_tab].id
+        );
+        assert!(restored
+            .default_tabs
             .iter()
             .all(|t| !t.url.is_empty() && !t.title.is_empty()));
 
         let restored_all = restore_session_policy(&blob, RestorePolicy::All).expect("restores");
         assert!(
-            restored_all
-                .spaces
-                .iter()
-                .all(|s| s.tabs.iter().all(|t| !t.discarded)),
+            restored_all.default_tabs.iter().all(|t| !t.discarded)
+                && restored_all
+                    .spaces
+                    .iter()
+                    .all(|s| s.tabs.iter().all(|t| !t.discarded)),
             "restore-all loads every tab live"
         );
+    }
+
+    #[test]
+    fn default_only_session_round_trips() {
+        let mut session = Session::starter();
+        session.new_tab(); // 2 default tabs, 0 named
+        let restored = restore_session(&serialize_session(&session)).expect("restores");
+        assert!(restored.spaces.is_empty());
+        assert_eq!(restored.default_tabs.len(), 2);
+        assert_eq!(restored.active_area(), 0);
+        assert_eq!(restored.default_active_tab, 1);
+        assert!(restored.default_area_enabled());
+    }
+
+    #[test]
+    fn v3_legacy_blob_restores_without_default_area() {
+        // Gate: existing profiles keep tabs, ids, and contexts
+        // verbatim; Studio owns ""; no two areas share a key.
+        let restored = legacy_session();
+        assert!(!restored.default_area_enabled());
+        assert!(restored.default_tabs.is_empty());
+        assert_eq!(
+            restored.spaces.iter().filter(|s| s.legacy_global).count(),
+            1
+        );
+        assert!(
+            restored.active_area() >= 1,
+            "legacy profiles never sit on area 0"
+        );
+        let keys: Vec<String> = restored
+            .spaces
+            .iter()
+            .map(|s| restored.space_key_of_tab(s.tabs[0].id))
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["".to_owned(), "id:8".to_owned(), "id:9".to_owned()]
+        );
+        let mut deduped = keys.clone();
+        deduped.sort();
+        deduped.dedup();
+        assert_eq!(deduped.len(), keys.len(), "isolation keys are injective");
+        assert_eq!(restored.spaces[0].tabs.len(), 3);
+        assert_eq!(restored.spaces[1].tabs.len(), 2);
+        assert_eq!(restored.spaces[2].tabs.len(), 1);
+    }
+
+    #[test]
+    fn v4_default_plus_legacy_blob_is_rejected() {
+        // Crafted collision: default area AND a legacy Space would
+        // both own the global key "".
+        let blob = r#"{"v":4,"active_space":0,"default":{"active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]},"spaces":[{"id":7,"legacy_global":true,"name":"Studio","color":"amber","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]}]}"#;
+        assert!(restore_session(blob).is_none());
+    }
+
+    #[test]
+    fn duplicate_persisted_space_ids_are_rejected() {
+        let blob = r#"{"v":3,"active_space":0,"spaces":[{"id":7,"name":"One","color":"amber","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]},{"id":7,"name":"Two","color":"teal","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]}]}"#;
+        assert!(restore_session(blob).is_none());
+    }
+
+    #[test]
+    fn private_only_default_area_round_trips() {
+        let mut session = Session::starter();
+        session.default_tabs[0].private = true;
+        let blob = serialize_session(&session);
+        assert!(!blob.contains("private"));
+        let restored = restore_session(&blob).expect("restores");
+        assert!(restored.spaces.is_empty());
+        assert_eq!(restored.default_tabs.len(), 1, "synthesized New Tab");
+        assert_eq!(restored.default_tabs[0].url, NEWTAB_URL);
+        assert!(!restored.default_tabs[0].private);
     }
 
     #[test]

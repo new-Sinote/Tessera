@@ -809,10 +809,53 @@ impl BrowserShell {
                     .child("New Space"),
             );
         }
-        // Space rows.
-        let can_delete = self.session.spaces.len() > 1;
+        // Default area row (read-only; only while enabled): built-in
+        // tabs area, not a workspace — count only, no actions.
+        if self.session.default_area_enabled() {
+            let is_active = self.session.active_area() == 0;
+            let mut dot = theme.muted_foreground;
+            if !is_active {
+                dot.a *= 0.45;
+            }
+            let count = self.session.default_tabs.len();
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .child(div().size(px(8.0)).rounded_full().bg(dot).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().child(format!(
+                                "Default tabs{}",
+                                if is_active { " (active)" } else { "" }
+                            )))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(muted)
+                                    .child("Not a workspace"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(if count == 1 {
+                                "1 tab".to_owned()
+                            } else {
+                                format!("{count} tabs")
+                            }),
+                    ),
+            );
+        }
+        // Space rows (named index `index`; area = index + 1).
+        let can_delete = !self.session.spaces.is_empty();
         for (index, space) in self.session.spaces.iter().enumerate() {
-            let is_active = index == self.session.active_space;
+            let is_active = index + 1 == self.session.active_area();
             let mut row = h_flex().items_center().gap_2().px_2().py_1();
             let mut dot = crate::theme::space_dot(space.color);
             if !is_active {
@@ -890,7 +933,7 @@ impl BrowserShell {
                         .hover(|style| style.bg(theme.sidebar_accent))
                         .on_click(cx.listener(move |this, _e, window, cx| {
                             let was_editing = this.omnibox_editing;
-                            this.switch_space(index);
+                            this.switch_space(index + 1);
                             this.sync_omnibox_to_active_tab(window, cx);
                             if was_editing {
                                 this.leave_omnibox(window, cx);
@@ -975,6 +1018,30 @@ impl BrowserShell {
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let mut links = h_flex().items_center().gap_2().flex_wrap();
+        if self.session.default_area_enabled() {
+            links = links.child(
+                div()
+                    .id("newtab-space-default")
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let was_editing = this.omnibox_editing;
+                        this.switch_space(0);
+                        this.sync_omnibox_to_active_tab(window, cx);
+                        if was_editing {
+                            this.leave_omnibox(window, cx);
+                        }
+                        this.sync_engine_host_focus();
+                        cx.notify();
+                    }))
+                    .child("Default tabs"),
+            );
+        }
         for (index, space) in self.session.spaces.iter().enumerate() {
             let label = space.name.clone();
             links = links.child(
@@ -989,7 +1056,7 @@ impl BrowserShell {
                     .hover(|style| style.bg(theme.sidebar_accent))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         let was_editing = this.omnibox_editing;
-                        this.switch_space(index);
+                        this.switch_space(index + 1);
                         this.sync_omnibox_to_active_tab(window, cx);
                         if was_editing {
                             this.leave_omnibox(window, cx);
