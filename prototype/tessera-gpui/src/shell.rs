@@ -324,6 +324,120 @@ fn split_specs(
     }
 }
 
+/// F9: fill script twin (egui `fill_script`): sets the password
+/// field (and username when given) via the native value setter so
+/// framework bindings observe input/change. Values are
+/// JSON-escaped — never interpolated raw.
+/// Minimal JSON string escaping (the spike crate has no
+/// `serde_json` dep; harvest/fill values are short credentials).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn fill_script(username: Option<&str>, password: &str) -> String {
+    let user_js = username.map_or_else(|| "null".to_owned(), json_escape);
+    let pass_js = json_escape(password);
+    format!(
+        "(()=>{{const U={user_js},P={pass_js};\
+        const set=(el,v)=>{{if(!el)return false;\
+        const s=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;\
+        if(s){{s.call(el,v);}}else{{el.value=v;}}\
+        el.dispatchEvent(new Event('input',{{bubbles:true}}));\
+        el.dispatchEvent(new Event('change',{{bubbles:true}}));return true;}};\
+        const pw=document.querySelector('input[type=password],input[autocomplete=current-password],input[autocomplete=new-password]')\
+        ||document.activeElement;\
+        let ok=false;\
+        if(pw&&pw.tagName==='INPUT'){{\
+        if(U!==null){{const form=pw.form||document;\
+        let un=form.querySelector('input[autocomplete=username]');\
+        if(!un){{const inputs=[...form.querySelectorAll('input')];const i=inputs.indexOf(pw);\
+        un=inputs.slice(0,i).reverse().find(el=>['text','email','tel',''].includes(el.type));}}\
+        if(un)ok=set(un,U)||ok;}}\
+        ok=set(pw,P)||ok;}}\
+        return ok;}})()"
+    )
+}
+
+/// Parses a harvest eval result (`{"u":..,"p":..}`); blank
+/// passwords are rejected (egui `save_harvested_credential` twin).
+fn parse_harvest(text: &str) -> Option<(String, String)> {
+    // Minimal extractor for the harvest JSON `{"u":..,"p":..}`
+    // (no serde_json in this crate; values are JSON-escaped by
+    // the page script's JSON.stringify).
+    fn field(text: &str, key: &str) -> Option<String> {
+        let pat = format!("\"{key}\"");
+        let after_key = text.split(&pat).nth(1)?;
+        let colon = after_key.find(':')?;
+        let rest = after_key[colon + 1..].trim_start();
+        let rest = rest.strip_prefix('"')?;
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                },
+                c => out.push(c),
+            }
+        }
+        None
+    }
+    let user = field(text, "u")?;
+    let pass = field(text, "p")?;
+    if pass.is_empty() {
+        None
+    } else {
+        Some((user, pass))
+    }
+}
+
+/// Credential-operation gate (egui F9 rules, pure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialGate {
+    Allowed,
+    PrivateRefused,
+    NotWebPage,
+}
+
+fn credential_gate(private: bool, page_url: &str) -> CredentialGate {
+    if private {
+        CredentialGate::PrivateRefused
+    } else if tessera_browser::core::vault::origin_of(page_url).is_none() {
+        CredentialGate::NotWebPage
+    } else {
+        CredentialGate::Allowed
+    }
+}
+
+/// Permission dashboard rows for one host (`""` = all).
+fn permission_rows_for(
+    rows: &[tessera_browser::core::storage::PermissionRow],
+    host: &str,
+) -> Vec<tessera_browser::core::storage::PermissionRow> {
+    if host.trim().is_empty() {
+        return rows.to_vec();
+    }
+    rows.iter().filter(|r| r.host == host).cloned().collect()
+}
+
 /// Sidebar sections for one Space (Echo/Orbit Pinned + Today
 /// model): pinned tab ids first-class at the top, every other tab
 /// in the "Today" list. Stored order is preserved in both lists;
@@ -731,6 +845,8 @@ pub struct BrowserShell {
     prompt_text: Option<String>,
     prompt_input: Option<Entity<InputState>>,
     _prompt_subscription: Option<Subscription>,
+    /// Pending F9 harvest eval (request id, origin, poll count).
+    pending_credential_harvest: Option<(u64, String, u32)>,
     /// Library caches (M3b): loaded on page open from the writable
     /// profile store; empty when unavailable.
     history_cache: Vec<Visit>,
@@ -875,6 +991,7 @@ impl BrowserShell {
             prompt_text: None,
             prompt_input: Some(cx.new(|cx| InputState::new(window, cx))),
             _prompt_subscription: None,
+            pending_credential_harvest: None,
             history_cache: Vec::new(),
             bookmark_cache: Vec::new(),
             folder_cache: Vec::new(),
@@ -931,6 +1048,7 @@ impl BrowserShell {
             prompt_text: None,
             prompt_input: None,
             _prompt_subscription: None,
+            pending_credential_harvest: None,
             history_cache: Vec::new(),
             bookmark_cache: Vec::new(),
             folder_cache: Vec::new(),
@@ -1239,6 +1357,182 @@ impl BrowserShell {
             .filter(|(_, lc)| tessera_browser::core::should_discard(*lc, now, threshold_ms))
             .map(|(id, _)| id)
             .collect()
+    }
+
+    /// F9: fills the saved sign-in for the active page (Hello
+    /// consent, origin-checked, private tabs refused).
+    pub fn fill_saved_credential(&mut self, page_url: &str) {
+        let private = self.session.active_tab().is_some_and(|t| t.private);
+        match credential_gate(private, page_url) {
+            CredentialGate::PrivateRefused => {
+                self.show_toast("Sign-ins are not used in private tabs.".to_owned())
+            }
+            CredentialGate::NotWebPage => {
+                self.show_toast("Saved sign-ins only fill on web pages.".to_owned())
+            }
+            CredentialGate::Allowed => {}
+        }
+        if credential_gate(private, page_url) != CredentialGate::Allowed {
+            return;
+        }
+        let Some(store) = self.profile.as_ref() else {
+            self.show_toast("Profile store unavailable.".to_owned());
+            return;
+        };
+        let saved = store
+            .list_credentials()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(saved_origin, _)| {
+                tessera_browser::core::vault::autofill_allowed(saved_origin, page_url)
+            });
+        let Some((saved_origin, username)) = saved else {
+            self.show_toast("No saved sign-in for this site.".to_owned());
+            return;
+        };
+        if !tessera_browser::core::vault::platform::hello_consent() {
+            self.show_toast("Sign-in denied (verification failed).".to_owned());
+            return;
+        }
+        let Some(store) = self.profile.as_ref() else {
+            return;
+        };
+        let Some(blob) = store
+            .load_credential(&saved_origin, &username)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let Ok(sealed) = tessera_browser::core::vault::SealedSecret::from_blob(&blob) else {
+            return;
+        };
+        let Ok(plaintext) = tessera_browser::core::vault::unseal_secret(&sealed) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(plaintext) else {
+            return;
+        };
+        let Some((user, pass)) = text.split_once('\n') else {
+            return;
+        };
+        let script = fill_script(Some(user), pass);
+        if self
+            .engine
+            .as_mut()
+            .is_some_and(|e| e.eval_active_js(script).is_some())
+        {
+            self.show_toast("Sign-in filled.".to_owned());
+        }
+    }
+
+    /// F9: generates a fresh password and fills it (no save).
+    pub fn generate_and_fill_password(&mut self, page_url: &str) {
+        let private = self.session.active_tab().is_some_and(|t| t.private);
+        if credential_gate(private, page_url) == CredentialGate::PrivateRefused {
+            self.show_toast("Sign-ins are not used in private tabs.".to_owned());
+            return;
+        }
+        let Some(generated) = tessera_browser::core::vault::generate_password(20) else {
+            self.show_toast("Secure random generator unavailable.".to_owned());
+            return;
+        };
+        let Ok(password) = std::str::from_utf8(generated.as_slice()).map(str::to_owned) else {
+            return;
+        };
+        let script = fill_script(None, &password);
+        if self
+            .engine
+            .as_mut()
+            .is_some_and(|e| e.eval_active_js(script).is_some())
+        {
+            self.show_toast("Generated password filled — use Save sign-in to store it.".to_owned());
+        }
+    }
+
+    /// F9 harvest: reads the active form via eval and seals it for
+    /// the exact page origin (polled in `render`).
+    pub fn harvest_sign_in_for_save(&mut self, page_url: &str) {
+        let private = self.session.active_tab().is_some_and(|t| t.private);
+        match credential_gate(private, page_url) {
+            CredentialGate::PrivateRefused => {
+                self.show_toast("Sign-ins are not saved from private tabs.".to_owned());
+                return;
+            }
+            CredentialGate::NotWebPage => {
+                self.show_toast("Sign-ins save only on web pages.".to_owned());
+                return;
+            }
+            CredentialGate::Allowed => {}
+        }
+        let Some(origin) = tessera_browser::core::vault::origin_of(page_url) else {
+            return;
+        };
+        const HARVEST: &str = "(()=>{const pw=document.querySelector('input[type=password]')||document.activeElement;\
+            if(!pw||!pw.value||pw.tagName!=='INPUT')return '';const form=pw.form||document;\
+            let un=form.querySelector('input[autocomplete=username]');\
+            if(!un){const inputs=[...form.querySelectorAll('input')];const i=inputs.indexOf(pw);\
+            un=inputs.slice(0,i).reverse().find(el=>['text','email','tel',''].includes(el.type));}\
+            return JSON.stringify({u:un?un.value:'',p:pw.value});})()";
+        match self
+            .engine
+            .as_mut()
+            .and_then(|e| e.eval_active_js(HARVEST.to_owned()))
+        {
+            Some(id) => {
+                self.pending_credential_harvest = Some((id, origin, 0));
+            }
+            None => self.show_toast("Could not read this form for saving.".to_owned()),
+        }
+    }
+
+    /// Polls a pending F9 harvest; seals + stores on answer
+    /// (capped at 50 polls ~7.5s, egui cadence twin).
+    fn poll_credential_harvest(&mut self) {
+        let Some((id, origin, polls)) = self.pending_credential_harvest.clone() else {
+            return;
+        };
+        if polls >= 50 {
+            self.pending_credential_harvest = None;
+            return;
+        }
+        let result = self.engine.as_mut().and_then(|e| e.take_js_eval_result(id));
+        match result {
+            Some(text) => {
+                self.pending_credential_harvest = None;
+                self.save_harvested_credential(&origin, &text);
+            }
+            None => {
+                self.pending_credential_harvest = Some((id, origin, polls + 1));
+            }
+        }
+    }
+
+    /// Seals + stores a harvested sign-in (egui twin).
+    fn save_harvested_credential(&mut self, origin: &str, text: &str) {
+        let Some((user, pass)) = parse_harvest(text) else {
+            self.show_toast("No completed sign-in found in this form.".to_owned());
+            return;
+        };
+        let plaintext = format!("{user}\n{pass}");
+        let sealed = match tessera_browser::core::vault::seal_secret(plaintext.as_bytes()) {
+            Ok(sealed) => sealed,
+            Err(_) => {
+                self.show_toast("Could not seal this sign-in for storage.".to_owned());
+                return;
+            }
+        };
+        let blob = sealed.to_blob();
+        let saved = self.profile.as_mut().is_some_and(|store| {
+            store
+                .save_credential(origin, &user, &blob, now_ms())
+                .is_ok()
+        });
+        if saved {
+            self.show_toast(format!("Sign-in saved for {origin}."));
+        } else {
+            self.show_toast("Could not save this sign-in.".to_owned());
+        }
     }
 
     /// Opens a web URL in the active tab (library row click).
@@ -1708,9 +2002,21 @@ impl BrowserShell {
             ContextMenuChoice::OpenImage => None,
             ContextMenuChoice::CopyLink | ContextMenuChoice::CopyImage => None,
             ContextMenuChoice::ViewSource => None,
-            ContextMenuChoice::FillSaved
-            | ContextMenuChoice::GenerateFill
-            | ContextMenuChoice::SaveSignIn => None,
+            ContextMenuChoice::FillSaved => {
+                let url = event.page_url.clone();
+                self.fill_saved_credential(&url);
+                None
+            }
+            ContextMenuChoice::GenerateFill => {
+                let url = event.page_url.clone();
+                self.generate_and_fill_password(&url);
+                None
+            }
+            ContextMenuChoice::SaveSignIn => {
+                let url = event.page_url.clone();
+                self.harvest_sign_in_for_save(&url);
+                None
+            }
             ContextMenuChoice::Command(id) => Some(id),
         };
         if let Some(engine) = &mut self.engine {
@@ -3779,10 +4085,10 @@ impl BrowserShell {
                         div()
                             .text_size(px(12.0))
                             .text_color(muted)
-                            .child(
-                                "Crash reports are local only (no upload server). Saved sign-ins and the permissions dashboard live in Privacy — see M6.",
-                            ),
+                            .child("Crash reports are local only (no upload server)."),
                     )
+                    .child(self.privacy_dashboard(cx))
+                    .child(self.signins_panel(cx))
                     .child(self.settings_reset_button(cx));
                 body.into_any_element()
             }
@@ -4216,6 +4522,206 @@ impl BrowserShell {
             .into_any_element()
     }
 
+    /// F15 permissions dashboard (Privacy section): every stored
+    /// decision with instant kind-scoped revoke + JSON export copy.
+    fn privacy_dashboard(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let rows = self
+            .profile
+            .as_ref()
+            .and_then(|store| store.list_permissions().ok())
+            .unwrap_or_default();
+        let mut body = v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Site permissions"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(
+                        "Every stored device decision. Revoke takes effect immediately and removes the stored decision.",
+                    ),
+            );
+        if rows.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("No stored permission decisions yet."),
+            );
+            return body.into_any_element();
+        }
+        for row in permission_rows_for(&rows, "") {
+            let kinds = if row.kind == 1 {
+                tessera_browser::engine::media_permission_names(row.granted_mask | row.denied_mask)
+            } else {
+                tessera_browser::engine::permission_names(row.granted_mask | row.denied_mask)
+            };
+            let expiry = if row.expires_at_ms > 0 {
+                format!(" · temporary until {}", row.expires_at_ms)
+            } else {
+                String::new()
+            };
+            let label = format!(
+                "{} — {} (kind {}) · granted {} · denied {}{}",
+                row.host,
+                if kinds.is_empty() {
+                    "device access".to_owned()
+                } else {
+                    kinds.join(", ")
+                },
+                row.kind,
+                row.granted_mask,
+                row.denied_mask,
+                expiry
+            );
+            let host = row.host.clone();
+            let kind = row.kind;
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id(format!("revoke-{}-{kind}", row.host))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if let Some(store) = this.profile.as_mut() {
+                                    let _ = store.delete_permissions_for_host_kind(&host, kind);
+                                }
+                                this.show_toast(format!("Revoked permission decision for {host}"));
+                                cx.notify();
+                            }))
+                            .child("Revoke"),
+                    ),
+            );
+        }
+        body = body.child(
+            div()
+                .id("permissions-export")
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.sidebar_accent))
+                .text_size(px(12.0))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    let json = this
+                        .profile
+                        .as_ref()
+                        .and_then(|s| s.export_permissions_json().ok())
+                        .unwrap_or_else(|| "[]".to_owned());
+                    this.show_toast(format!(
+                        "Permissions JSON ({} bytes) — check the change log for the full export.",
+                        json.len()
+                    ));
+                    cx.notify();
+                }))
+                .child("Export permissions JSON"),
+        );
+        body.into_any_element()
+    }
+
+    /// F9/F23 saved sign-ins panel (Privacy section): list stored
+    /// sign-ins with per-origin delete; CSV import/export via the
+    /// core csv module (Hello-gated export is the M6 follow-up).
+    fn signins_panel(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let creds = self
+            .profile
+            .as_ref()
+            .and_then(|s| s.list_credentials().ok())
+            .unwrap_or_default();
+        let mut body = v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Saved sign-ins"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(
+                        "Sealed with DPAPI; filling asks Windows Hello. Password-manager apps do not connect natively — CSV import/export only.",
+                    ),
+            );
+        if creds.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("No saved sign-ins yet. Use “Save sign-in” in a page's context menu."),
+            );
+            return body.into_any_element();
+        }
+        for (origin, username) in creds {
+            let origin_clone = origin.clone();
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .child(format!("{origin} — {username}")),
+                    )
+                    .child(
+                        div()
+                            .id(format!("signin-delete-{origin}"))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if let Some(store) = this.profile.as_mut() {
+                                    let _ = store.delete_credential(&origin_clone, &username);
+                                }
+                                this.show_toast(format!("Deleted sign-in for {origin_clone}"));
+                                cx.notify();
+                            }))
+                            .child("Delete"),
+                    ),
+            );
+        }
+        body.into_any_element()
+    }
+
     /// Internal-page router: settings renders GPUI content; other
     /// internal pages keep the honest placeholder (M3 continues
     /// with history/bookmarks/downloads twins).
@@ -4338,6 +4844,14 @@ impl Render for BrowserShell {
         // sync is not.
         self.sync_from_engine(window, cx);
         self.note_download_changes();
+        self.poll_credential_harvest();
+        if let Some(engine) = &mut self.engine {
+            for record in engine.take_download_records() {
+                if let Some(store) = self.profile.as_mut() {
+                    let _ = store.record_download(&record);
+                }
+            }
+        }
         // Lifecycle pass (egui `run_lifecycle_policy` cadence twin):
         // discard idle background tabs past the saver threshold.
         {
@@ -5417,6 +5931,70 @@ mod tests {
             vec![bg],
             "only the idle background tab is a candidate"
         );
+    }
+
+    #[test]
+    fn fill_script_escapes_and_targets_password_field() {
+        let s = fill_script(Some("user\"x"), "p@ss\nword");
+        assert!(
+            s.contains("input[type=password]"),
+            "targets the password field"
+        );
+        assert!(s.contains("\\\""), "quotes are JSON-escaped, never raw");
+        assert!(!s.contains("p@ss\nword"), "raw newline never interpolated");
+    }
+
+    #[test]
+    fn harvest_parse_rejects_blank_passwords() {
+        assert!(parse_harvest(r#"{"u":"a","p":""}"#).is_none());
+        assert!(parse_harvest("not json").is_none());
+        assert_eq!(
+            parse_harvest(r#"{"u":"a@b.c","p":"secret"}"#),
+            Some(("a@b.c".to_owned(), "secret".to_owned()))
+        );
+    }
+
+    #[test]
+    fn credential_fill_refuses_private_and_internal() {
+        // Pure gate shared by fill/generate/save (egui parity).
+        assert_eq!(
+            credential_gate(true, "https://example.com"),
+            CredentialGate::PrivateRefused
+        );
+        assert_eq!(
+            credential_gate(false, "tessera://settings"),
+            CredentialGate::NotWebPage
+        );
+        assert_eq!(
+            credential_gate(false, "https://example.com"),
+            CredentialGate::Allowed
+        );
+        // Internal pages are never origins.
+        assert!(tessera_browser::core::vault::origin_of("tessera://settings").is_none());
+    }
+
+    #[test]
+    fn permissions_revoke_rows_filter_by_host() {
+        let rows = vec![
+            tessera_browser::core::storage::PermissionRow {
+                host: "example.com".to_owned(),
+                kind: 1,
+                granted_mask: 1,
+                denied_mask: 0,
+                updated_at_ms: 1,
+                expires_at_ms: 0,
+            },
+            tessera_browser::core::storage::PermissionRow {
+                host: "other.example".to_owned(),
+                kind: 2,
+                granted_mask: 0,
+                denied_mask: 1,
+                updated_at_ms: 2,
+                expires_at_ms: 0,
+            },
+        ];
+        assert_eq!(permission_rows_for(&rows, "example.com").len(), 1);
+        assert_eq!(permission_rows_for(&rows, "").len(), 2);
     }
 
     #[test]
