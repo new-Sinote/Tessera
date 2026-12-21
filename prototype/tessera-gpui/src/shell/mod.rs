@@ -2624,7 +2624,42 @@ impl BrowserShell {
     /// engine with the CEF command id (edit commands) or `None`
     /// for shell-handled rows (pin/split/link/image/sign-in).
     #[allow(dead_code)] // wired into the M4 menu render.
-    /// F3: permission host key for a tab (Space-scoped via
+    /// F4: flip one Shields layer for a host key, persist, and
+    /// push the snapshot to the engine. Private tabs of the host
+    /// never persist (caller passes the active tab; private ->
+    /// refused with toast, nothing stored).
+    pub(crate) fn toggle_shields_layer(
+        &mut self,
+        host_key: &str,
+        apply: fn(&mut tessera_browser::core::shields::SiteShieldsOverride),
+        label: &str,
+    ) {
+        if self.session.active_tab().is_some_and(|tab| tab.private) {
+            self.show_toast("Shields settings are not saved from private tabs".to_owned());
+            return;
+        }
+        let mut current = self
+            .shields_cache
+            .get(host_key)
+            .copied()
+            .unwrap_or_default();
+        apply(&mut current);
+        if current.is_default() {
+            self.shields_cache.remove(host_key);
+        } else {
+            self.shields_cache.insert(host_key.to_owned(), current);
+        }
+        if let Some(store) = self.profile.as_mut() {
+            let _ = store.set_shields_override(host_key, &current, now_ms());
+        }
+        if let Some(engine) = &mut self.engine {
+            engine.set_shields_overrides(&self.shields_cache);
+        }
+        self.show_toast(format!("Shields: {label} updated for {host_key}"));
+        self.reconcile_engine();
+    }
+
+    /// F4: permission host key for a tab (Space-scoped via
     /// `permission_db_host`; verbatim origin for the global slot).
     fn permission_host_for_tab(&self, tab_id: u64, origin: &str) -> String {
         let key = self.session.space_key_of_tab(tab_id);
@@ -5843,6 +5878,35 @@ mod tests {
             host.starts_with("id:") && host.ends_with("\u{1f}https://example.com"),
             "named Space prefixes its stable key: {host:?}"
         );
+    }
+
+    #[test]
+    fn shields_toggle_flips_layer_and_refuses_private() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.toggle_shields_layer(
+            "example.com",
+            |ov| ov.allow_ads_trackers = !ov.allow_ads_trackers,
+            "ads/trackers",
+        );
+        assert!(shell
+            .shields_cache
+            .get("example.com")
+            .is_some_and(|ov| ov.allow_ads_trackers));
+        // Toggling back to default removes the row.
+        shell.toggle_shields_layer(
+            "example.com",
+            |ov| ov.allow_ads_trackers = !ov.allow_ads_trackers,
+            "ads/trackers",
+        );
+        assert!(!shell.shields_cache.contains_key("example.com"));
+        // Private active tab: refused, nothing stored.
+        shell.new_private_tab();
+        shell.toggle_shields_layer(
+            "example.com",
+            |ov| ov.allow_ads_trackers = true,
+            "ads/trackers",
+        );
+        assert!(!shell.shields_cache.contains_key("example.com"));
     }
 
     #[test]

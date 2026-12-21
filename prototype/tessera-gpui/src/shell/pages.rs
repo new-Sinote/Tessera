@@ -462,6 +462,7 @@ impl BrowserShell {
                             .text_color(muted)
                             .child("Crash reports are local only (no upload server)."),
                     )
+                    .child(self.shields_panel(cx))
                     .child(self.privacy_dashboard(cx))
                     .child(self.signins_panel(cx))
                     .child(self.settings_reset_button(cx));
@@ -1392,6 +1393,150 @@ impl BrowserShell {
                 }
             )))
             .into_any_element()
+    }
+
+    /// F4 Shields panel (Privacy section): per-site layer toggles
+    /// for the ACTIVE page's host. Cosmetic filtering has no
+    /// selector engine yet — its row says so honestly and offers
+    /// no toggle.
+    fn shields_panel(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let active_url = self.session.active_url().to_owned();
+        let host_key = tessera_browser::core::shields::shields_host_key(&active_url);
+        let current = host_key
+            .as_ref()
+            .and_then(|key| self.shields_cache.get(key).copied())
+            .unwrap_or_default();
+        let mut body = v_flex().gap_1().child(
+            div()
+                .pt_2()
+                .text_size(px(13.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child("Shields for this site"),
+        );
+        let Some(host_key) = host_key else {
+            return body
+                .child(div().text_size(px(12.0)).text_color(muted).child(
+                    "Shields apply to web pages (http/https). Open a site to adjust its layers.",
+                ))
+                .into_any_element();
+        };
+        body = body.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(muted)
+                .child(format!(
+                    "Per-site relaxations for {host_key}. Turning a layer on relaxes global blocking for this site only."
+                )),
+        );
+        let layers: [(&str, bool); 5] = [
+            ("Allow ads/trackers", current.allow_ads_trackers),
+            (
+                "Allow third-party cookies",
+                current.allow_third_party_cookies,
+            ),
+            (
+                "Send full referrer cross-origin",
+                current.allow_full_referrer,
+            ),
+            ("Allow WebRTC (direct UDP)", current.allow_webrtc),
+            ("Keep tracking parameters", current.disable_param_stripping),
+        ];
+        for (label, active) in layers {
+            let host_for_click = host_key.clone();
+            let label_click = label.to_owned();
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().text_size(px(12.0)).child(label))
+                    .child(
+                        div()
+                            .id(format!("shields-{host_key}-{label}"))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                match label_click.as_str() {
+                                    "Allow ads/trackers" => this.toggle_shields_layer(
+                                        &host_for_click,
+                                        |ov| ov.allow_ads_trackers = !ov.allow_ads_trackers,
+                                        "ads/trackers",
+                                    ),
+                                    "Allow third-party cookies" => this.toggle_shields_layer(
+                                        &host_for_click,
+                                        |ov| {
+                                            ov.allow_third_party_cookies =
+                                                !ov.allow_third_party_cookies
+                                        },
+                                        "third-party cookies",
+                                    ),
+                                    "Send full referrer cross-origin" => this.toggle_shields_layer(
+                                        &host_for_click,
+                                        |ov| ov.allow_full_referrer = !ov.allow_full_referrer,
+                                        "referrer",
+                                    ),
+                                    "Allow WebRTC (direct UDP)" => this.toggle_shields_layer(
+                                        &host_for_click,
+                                        |ov| ov.allow_webrtc = !ov.allow_webrtc,
+                                        "WebRTC",
+                                    ),
+                                    _ => this.toggle_shields_layer(
+                                        &host_for_click,
+                                        |ov| {
+                                            ov.disable_param_stripping = !ov.disable_param_stripping
+                                        },
+                                        "param stripping",
+                                    ),
+                                }
+                                cx.notify();
+                            }))
+                            .child(if active { "On" } else { "Off" }),
+                    ),
+            );
+        }
+        body = body.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(muted)
+                .child("Cosmetic filtering: not implemented yet (no selector engine) — this layer has no toggle."),
+        );
+        // Privacy report: real local counts only (no invented numbers).
+        let (perm_count, shields_count) = self
+            .profile
+            .as_ref()
+            .map(|store| {
+                (
+                    store.list_permissions().map(|rows| rows.len()).unwrap_or(0),
+                    store
+                        .list_shields_overrides()
+                        .map(|rows| rows.len())
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
+        body = body.child(
+            div()
+                .pt_1()
+                .text_size(px(12.0))
+                .text_color(muted)
+                .child(format!(
+                    "Privacy report (local): {perm_count} stored permission decisions · {shields_count} site Shields overrides · ad/tracker blocking {} · third-party cookies {}",
+                    if self.settings.privacy.block_ads_trackers { "on" } else { "off" },
+                    if self.settings.privacy.block_third_party_cookies {
+                        "blocked"
+                    } else {
+                        "allowed"
+                    },
+                )),
+        );
+        body.into_any_element()
     }
 
     /// F15 permissions dashboard (Privacy section): every stored

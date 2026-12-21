@@ -122,6 +122,56 @@ fn is_loopback_authority(rest: &str) -> bool {
         && octets.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// F4: Shields override for a request's first-party host (snapshot
+/// read on the CEF UI thread; empty = global defaults).
+fn shields_override_for(
+    state: &crate::engine::cef_state::CefState,
+    first_party_url: &str,
+) -> crate::core::shields::SiteShieldsOverride {
+    let Some(key) = crate::core::shields::shields_host_key(first_party_url) else {
+        return Default::default();
+    };
+    let guard = crate::engine::cef_state::lock(&state.shields);
+    guard.get(&key).copied().unwrap_or_default()
+}
+
+/// F4: strict referrer trimming for cross-origin requests (unless
+/// the site allows the full referrer): https->http drops entirely,
+/// cross-origin keeps origin only, same-origin keeps full.
+/// Pure and unit-tested.
+pub(super) fn trimmed_referrer(referrer: &str, target: &str) -> Option<String> {
+    let (ref_scheme, ref_host) = split_scheme_host(referrer)?;
+    let (tgt_scheme, tgt_host) = split_scheme_host(target)?;
+    if ref_host == tgt_host {
+        return Some(referrer.to_owned());
+    }
+    if ref_scheme == "https" && tgt_scheme == "http" {
+        return None;
+    }
+    Some(format!("{ref_scheme}://{ref_host}/"))
+}
+
+fn split_scheme_host(url: &str) -> Option<(&str, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let host = if let Some(after) = hostport.strip_prefix('[') {
+        let inner = after.split(']').next()?;
+        format!("[{inner}]")
+    } else {
+        hostport.split(':').next()?.to_owned()
+    };
+    let host = host
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some((scheme, host))
+    }
+}
+
 /// Third-party determination for the cookie filter (R6): a cookie is
 /// third-party when the request's first-party-for-cookies origin host
 /// differs from the cookie's domain host (scheme ignored). Empty or
@@ -148,6 +198,16 @@ try{Object.defineProperty(navigator,'deviceMemory',{get:()=>8,configurable:true}
 try{const _gl=()=>{const c=document.createElement('canvas');return c.getContext('webgl')||c.getContext('experimental-webgl');};\
 if(!window.__tesseraFp){window.__tesseraFp=1;const orig=HTMLCanvasElement.prototype.toDataURL;\
 HTMLCanvasElement.prototype.toDataURL=function(){try{const x=document.createElement('canvas');x.width=this.width;x.height=this.height;const ctx=x.getContext('2d');ctx.drawImage(this,0,0);return orig.call(x);}catch(e){return orig.apply(this,arguments);}};}}catch(e){}";
+
+/// F4 WebRTC leak control: force `RTCPeerConnection` to relay-only
+/// (no direct UDP candidates leak the real IP past a proxy/VPN).
+/// Best-effort page-world patch at load start (same posture as the
+/// fingerprint script); sites with a Shields allow-webrtc override
+/// skip it entirely.
+pub(super) const WEBRTC_UDP_RESTRICT_SCRIPT: &str = "\try{const OrigRTC=window.RTCPeerConnection;if(OrigRTC&&!OrigRTC.__tessera){\
+const Wrapped=function(cfg,...rest){cfg=cfg||{};cfg.iceTransportPolicy='relay';return new OrigRTC(cfg,...rest);};\
+Wrapped.prototype=OrigRTC.prototype;Object.setPrototypeOf(Wrapped,OrigRTC);Wrapped.__tessera=1;\
+window.RTCPeerConnection=Wrapped;}}catch(e){}";
 
 fn url_host(value: &str) -> Option<String> {
     let rest = value
@@ -238,6 +298,7 @@ pub(super) fn adblock_request_type(resource_type: i32) -> &'static str {
 
 wrap_cookie_access_filter! {
     pub(super) struct CefThirdPartyCookieFilter {
+        state: Arc<crate::engine::cef_state::CefState>,
     }
 
     impl CookieAccessFilter {
@@ -248,7 +309,7 @@ wrap_cookie_access_filter! {
             request: Option<&mut Request>,
             cookie: Option<&Cookie>,
         ) -> ::std::os::raw::c_int {
-            third_party_cookie_decision(request, cookie)
+            third_party_cookie_decision(&self.state, request, cookie)
         }
 
         fn can_save_cookie(
@@ -259,15 +320,17 @@ wrap_cookie_access_filter! {
             _response: Option<&mut Response>,
             cookie: Option<&Cookie>,
         ) -> ::std::os::raw::c_int {
-            third_party_cookie_decision(request, cookie)
+            third_party_cookie_decision(&self.state, request, cookie)
         }
     }
 }
 
-/// R6 third-party cookie decision: 1 = allow, 0 = block. Blocks only
-/// when the setting is on and the cookie is cross-site relative to the
-/// request's first-party origin. Unparsable pieces fail open.
+/// R6/F4 third-party cookie decision: 1 = allow, 0 = block. Blocks
+/// only when the setting is on, the cookie is cross-site, and the
+/// first-party site has not allowed third-party cookies via Shields.
+/// Unparsable pieces fail open.
 fn third_party_cookie_decision(
+    state: &crate::engine::cef_state::CefState,
     request: Option<&mut Request>,
     cookie: Option<&Cookie>,
 ) -> ::std::os::raw::c_int {
@@ -277,6 +340,9 @@ fn third_party_cookie_decision(
     let Some(request) = request else { return 1 };
     let Some(cookie) = cookie else { return 1 };
     let first_party = userfree_to_string(&request.first_party_for_cookies());
+    if shields_override_for(state, &first_party).allow_third_party_cookies {
+        return 1;
+    }
     let domain = CefString::to_string(&cookie.domain);
     if is_third_party_cookie(&first_party, &domain) {
         0
@@ -342,10 +408,16 @@ wrap_resource_request_handler! {
             _frame: Option<&mut Frame>,
             _request: Option<&mut Request>,
         ) -> Option<CookieAccessFilter> {
-            // R6: only install the filter when blocking is on; None
-            // keeps CEF defaults untouched.
-            if block_third_party_cookies_enabled() {
-                Some(CefThirdPartyCookieFilter::new())
+            // R6/F4: install when blocking is on OR any site allows
+            // third-party cookies via Shields (per-site relaxation
+            // needs the filter to let those through). None keeps
+            // CEF defaults untouched.
+            let any_allow = {
+                let guard = crate::engine::cef_state::lock(&self.state.shields);
+                guard.values().any(|ov| ov.allow_third_party_cookies)
+            };
+            if block_third_party_cookies_enabled() || any_allow {
+                Some(CefThirdPartyCookieFilter::new(Arc::clone(&self.state)))
             } else {
                 None
             }
@@ -370,6 +442,39 @@ wrap_resource_request_handler! {
             let url = userfree_to_string(&request.url());
             if url.is_empty() {
                 return ReturnValue::CONTINUE;
+            }
+            // F4: per-site Shields relaxations for this request's
+            // first-party (referrer/initiator) host.
+            let first_party = {
+                let referrer = userfree_to_string(&request.referrer_url());
+                if referrer.is_empty() {
+                    self.request_initiator.clone()
+                } else {
+                    referrer
+                }
+            };
+            let shields = shields_override_for(&self.state, &first_party);
+            if shields.allow_ads_trackers {
+                return ReturnValue::CONTINUE;
+            }
+            if !shields.allow_full_referrer {
+                let referrer = userfree_to_string(&request.referrer_url());
+                if !referrer.is_empty() {
+                    match trimmed_referrer(&referrer, &url) {
+                        Some(trimmed) => {
+                            request.set_referrer(
+                                Some(&CefString::from(trimmed.as_str())),
+                                cef::ReferrerPolicy::ORIGIN_CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE,
+                            );
+                        }
+                        None => {
+                            request.set_referrer(
+                                None,
+                                cef::ReferrerPolicy::NO_REFERRER,
+                            );
+                        }
+                    }
+                }
             }
             let source = {
                 let referrer = userfree_to_string(&request.referrer_url());
@@ -441,5 +546,27 @@ mod tests {
         // Already-https / malformed stay untouched.
         assert_eq!(https_upgrade("https://example.com/x"), None);
         assert_eq!(https_upgrade("http://"), None);
+    }
+
+    #[test]
+    fn trimmed_referrer_follows_strict_origin_rules() {
+        use super::trimmed_referrer;
+        // Same-origin: full referrer kept.
+        assert_eq!(
+            trimmed_referrer("https://a.example/x/y?q=1", "https://a.example/z"),
+            Some("https://a.example/x/y?q=1".to_owned())
+        );
+        // Cross-origin https->https: origin only.
+        assert_eq!(
+            trimmed_referrer("https://a.example/x/y", "https://b.example/z"),
+            Some("https://a.example/".to_owned())
+        );
+        // Downgrade https->http: dropped entirely.
+        assert_eq!(
+            trimmed_referrer("https://a.example/x", "http://b.example/z"),
+            None
+        );
+        // Unparsable inputs drop.
+        assert_eq!(trimmed_referrer("not a url", "https://b.example/"), None);
     }
 }

@@ -350,6 +350,24 @@ wrap_load_handler! {
                 self.waker.context_menu_cancelled(request_id);
             }
             refresh_tab_suspension(&self.state, self.tab_id, &self.shared);
+            // F4 WebRTC: restrict non-proxied UDP unless the site
+            // allows WebRTC via Shields (page-world patch at load).
+            if let Some(frame) = &frame {
+                let page_url = userfree_to_string(&frame.url());
+                let shields = {
+                    let key = crate::core::shields::shields_host_key(&page_url);
+                    let guard = crate::engine::cef_state::lock(&self.state.shields);
+                    key.and_then(|k| guard.get(&k).copied())
+                        .unwrap_or_default()
+                };
+                if !shields.allow_webrtc {
+                    frame.execute_java_script(
+                        Some(&CefString::from(super::network::WEBRTC_UDP_RESTRICT_SCRIPT)),
+                        None,
+                        0,
+                    );
+                }
+            }
         }
         fn on_load_end(
             &self,
