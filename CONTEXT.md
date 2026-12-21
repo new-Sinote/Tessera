@@ -1,7 +1,8 @@
 # Tessera — AI Context (read this first)
 
 Single-file handoff for any AI/human picking up this repo. Last updated
-2026-12-20 (HEAD `b655686`, R0–R6 through step 10 complete; performance
+2026-12-21 (HEAD `5e29259`, R0–R6 complete; egui deleted, GPUI-only
+shell; step 5 welcome/catalog/Spaces/Enable-rows landed; performance
 validation + R7 intentionally deferred). If older docs (`docs/PHASE_2_PROTOTYPE.md`,
 knowledge-base ADRs) conflict with this file on the engine choice, **this file
 and `docs/prototype/ENGINE_COMPARISON.md` win**: on 2026-12-18 the user
@@ -44,13 +45,25 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
   write). Memory-saver is enforced (R4a discard/auto-archive). Privacy
   toggles are enforced (R3/R6: adblock, third-party cookies, HTTPS-first,
   fingerprinting reduction).
-- **Profile DB** (`%APPDATA%\Tessera\profile.db`, schema v4): visits/FTS5,
+- **Profile DB** (`%APPDATA%\Tessera\profile.db`, schema v7): visits/FTS5,
   bookmarks, downloads, permissions, session blob (+rotated backups,
-  archive, meta/crash marker), sealed DPAPI credentials. Spaces are
-  isolated (R4d): non-legacy Spaces get per-Space CEF request contexts
-  and Space-scoped permission keys; Studio keeps the legacy global
+  archive, meta/crash marker), sealed DPAPI credentials. Spaces carry
+  stable ids (F1); per-Space CEF contexts/permissions are **core-ready**
+  but the GPUI shell does not yet call `Engine::sync_space_keys`, so
+  cookie/permission separation is not live in the GPUI shell today
+  (deferred wiring, see below). Studio keeps the legacy global
   context. Split view (R4b) works and persists. DevTools/CDP is
   env-gated (`TESSERA_DEVTOOLS=1`).
+- **Step 5 surfaces (2026-12-21):** first-run welcome overlay
+  (existence-only browser detection, preset/origin starting points,
+  Skip writes nothing, existing installs migrated silently),
+  Settings → Features catalog (searchable registry v2, honest
+  non-toggle badges), Settings → Spaces (create/rename/delete,
+  id-keyed), sidebar footer **+**, omnibox “Enable <feature>”
+  discovery rows (reserved suggestion slot, private-tab suppressed).
+  Horizontal tab bar is **not built** (Chrome/Edge pack says so
+  honestly). Deferred: `sync_space_keys` wiring, native WS_POPUP
+  command palette (Enable rows live in the sidebar suggestion panel).
 - **Web engine: CEF only.** `cef 158.1.1` crate (CEF 158.0.7 binaries), one
   windowed native child HWND per web tab inside the content rect,
   `multi_threaded_message_loop=1`, helper processes are the same exe
@@ -77,8 +90,9 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
 
 - `prototype/tessera-gpui/src/` — the production GPUI shell: `lib.rs`
   (`run` + sandbox-bundle `RunWinMain` export), `main.rs` (thin plain
-  bin), `shell.rs` (`BrowserShell`: Zen chrome, prompts, split,
-  settings/library pages), `theme.rs` (Zen glass tokens), `assets.rs`,
+  bin), `shell/` modules (`mod.rs` state/actions/tests, `sidebar.rs`,
+  `toolbar.rs`, `pages.rs`, `dialogs.rs`, `find.rs`, `toasts.rs`,
+  `welcome.rs`), `theme.rs` (Zen glass tokens), `assets.rs`,
   `tarn_icon.rs`. `#![deny(unsafe_code)]` at the lib root.
 - `prototype/tessera-browser/src/lib.rs` — rlib only: `core`, `engine`,
   `platform`; re-exports `UserEvent`. No shell code remains here.
@@ -131,7 +145,7 @@ Gate after any code change, from `prototype/tessera-browser` (VS env loaded):
 ```sh
 cargo fmt --check
 cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline        # 102 tests at last count (2026-12-20)
+cargo test --offline        # 171 browser + 78 GPUI tests (2026-12-21; rerun, don't cite stale)
 cargo build --offline --release
 ```
 
@@ -171,6 +185,14 @@ running user instance). Never claim untested results; never weaken tests.
    owner direction: performance validation (before R7) and R7 production
    packaging. Known partials: no WebAuthn authenticator, no in-page form
    autofill UI/capture flow, no CDP test client, OSR previews unbuilt.
+6. **Step 5 (2026-12-21):** anti-bloat foundation + first-run surfaces:
+   registry v2 (`1d5dd77`), master prompt in `AGENTS.md` (`6ec9d60`),
+   settings/welcome helpers (`0029b0f`), browser detector (`5e0ab45`),
+   core Space CRUD (`e4ac1b9`), welcome overlay (`76e70fa`), Feature
+   Catalog (`ff4bd2b`), Spaces UI (`c46ae88`), Enable rows (`5e29259`).
+   Earlier same-day: egui deleted/GPUI cutover (`f9f9c57`), Zen-guide
+   chrome (`5cc931d`–`713b45a`), bundle defaults (`0badbe1`), shell
+   split (`9439a54`), doc sync (`7b89d53`).
 
 ## Traps (hard-won; see MISTAKES 30-39)
 
@@ -200,8 +222,10 @@ running user instance). Never claim untested results; never weaken tests.
   no extensions/media yet; no WebAuthn authenticator or in-page form
   autofill (vault reaches HTTP-auth only); DevTools window rendering
   unproven (no `devtools_resources.pak` in the CEF distribution);
-  Space rename would orphan that Space's context/permissions (Spaces
-  are keyed by name; no rename UI exists).
+  per-Space CEF contexts not yet wired in GPUI (`sync_space_keys`
+  has no caller — Spaces are separate tab sets today, not yet
+  separate cookie jars); horizontal tab bar not built; settings
+  pointer-only controls lack keyboard focus/roles (app-wide pattern).
 
 ## Repo map
 
