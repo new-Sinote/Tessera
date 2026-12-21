@@ -5,26 +5,27 @@
 # are omitted as non-runtime). The upstream tool fails in this
 # environment (it rebuilds the cef package and hits the cmake PATH
 # issue), so we assemble its output layout by hand:
-#   bootstrap.exe        -> tessera_browser.exe
-#   tessera_browser.dll  <- cargo build --lib output (sandbox feature)
-#   tessera_browser.exe.manifest (from cef build_util)
+#   bootstrap.exe        -> tessera_gpui.exe
+#   tessera_gpui.dll     <- cargo build --features sandbox --lib output
+#   tessera_gpui.exe.manifest (from cef build_util)
 #   CEF runtime files + locales copied beside them.
+# Defaults bundle the shipping GPUI shell (`prototype\tessera-gpui`).
+# The legacy egui reference crate still bundles via
+# `-SourceRoot ..\tessera-browser -DllName tessera_browser.dll
+#  -ExeName tessera_browser.exe`.
 # Prereq: cargo build (debug) or cargo build --release, with the
 # default `sandbox` feature on.
 param(
   [switch]$Release,
   [string]$OutDir = '',
-  # Client-DLL crate root (default: the egui `tessera-browser`
-  # crate). The GPUI shell bundles from `prototype\tessera-gpui`
-  # with `-DllName tessera_gpui.dll -ExeName tessera_gpui.exe`
-  # (M8); defaults preserve the egui bundle exactly.
+  # Client-DLL crate root (default: the GPUI shell crate).
   [string]$SourceRoot = '',
-  [string]$DllName = 'tessera_browser.dll',
-  [string]$ExeName = 'tessera_browser.exe'
+  [string]$DllName = 'tessera_gpui.dll',
+  [string]$ExeName = 'tessera_gpui.exe'
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$root = if ($SourceRoot) { (Resolve-Path $SourceRoot).Path } else { Join-Path $repoRoot 'prototype\tessera-browser' }
+$root = if ($SourceRoot) { (Resolve-Path $SourceRoot).Path } else { Join-Path $repoRoot 'prototype\tessera-gpui' }
 $profile = if ($Release) { 'release' } else { 'debug' }
 if (-not $OutDir) { $OutDir = Join-Path $root "target\bundled-$profile" }
 $cefdist = Get-ChildItem (Join-Path $root "target\$profile\build\cef-dll-sys\*\out\cef_windows_x86_64") -Directory |
@@ -39,7 +40,12 @@ foreach ($f in 'libcef.dll', 'chrome_elf.dll', 'd3dcompiler_47.dll', 'dxcompiler
 }
 Copy-Item (Join-Path $cefdist 'locales') $OutDir -Recurse -Force
 # R2: ship third-party notices + licence beside the runtime.
+# The notices file lives in the shared tessera-browser crate; fall back
+# to it when bundling the GPUI shell from its own crate root.
 $notices = Join-Path $root "THIRD_PARTY_NOTICES.txt"
+if (-not (Test-Path $notices)) {
+  $notices = Join-Path $repoRoot 'prototype\tessera-browser\THIRD_PARTY_NOTICES.txt'
+}
 if (Test-Path $notices) { Copy-Item $notices $OutDir -Force }
 $licenseSrc = Join-Path $repoRoot 'LICENSE'
 if (Test-Path $licenseSrc) { Copy-Item $licenseSrc $OutDir -Force }
