@@ -7,6 +7,7 @@
 pub mod crash;
 pub mod csv;
 pub mod i18n;
+pub mod links;
 pub mod network;
 pub mod protocol;
 pub mod settings;
