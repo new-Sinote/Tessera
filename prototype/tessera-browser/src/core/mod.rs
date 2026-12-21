@@ -69,6 +69,22 @@ pub enum SpaceColor {
     Violet,
 }
 
+impl SpaceColor {
+    /// Next tint in the starter cycle (new Spaces take the tint
+    /// after the current last Space).
+    pub fn next(self) -> Self {
+        match self {
+            SpaceColor::Amber => SpaceColor::Teal,
+            SpaceColor::Teal => SpaceColor::Violet,
+            SpaceColor::Violet => SpaceColor::Amber,
+        }
+    }
+}
+
+/// Restore-safe Space cap: `restore_session_policy` rejects blobs
+/// with more spaces than this, so creation must refuse past it.
+pub const MAX_SPACES: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingKind {
     Url,
@@ -1087,6 +1103,62 @@ impl Session {
         true
     }
 
+    /// Creates a Space with one fresh New Tab (step 5). Returns the
+    /// new Space's index; the active Space is unchanged (callers
+    /// select it via `switch_space`). Blank names and the
+    /// restore-safe cap ([`MAX_SPACES`]) are rejected without
+    /// mutating. The seed tab is an invariant: `serialize_session`
+    /// drops tab-less Spaces and restore rejects them.
+    pub fn create_space(&mut self, name: &str) -> Option<usize> {
+        let name = name.trim();
+        if name.is_empty() || self.spaces.len() >= MAX_SPACES {
+            return None;
+        }
+        let color = self
+            .spaces
+            .last()
+            .map_or(SpaceColor::Amber, |space| space.color.next());
+        let tab = Tab::new(allocate_tab_id(), NEWTAB_URL.to_owned(), self.engine_name);
+        self.spaces.push(Space {
+            id: allocate_space_id(),
+            name: name.to_owned(),
+            color,
+            description: String::new(),
+            tabs: vec![tab],
+            active_tab: 0,
+        });
+        Some(self.spaces.len() - 1)
+    }
+
+    /// Deletes a Space and its tabs (step 5). Refuses the last Space
+    /// (the session must never be empty) and out-of-range indices.
+    /// Splits referencing the removed Space's tabs (or any split
+    /// when the active Space is deleted) are cleared; the active
+    /// index is adjusted to keep pointing at a live Space.
+    pub fn delete_space(&mut self, index: usize) -> bool {
+        if self.spaces.len() <= 1 || index >= self.spaces.len() {
+            return false;
+        }
+        let removed_tab_ids: std::collections::HashSet<u64> =
+            self.spaces[index].tabs.iter().map(|tab| tab.id).collect();
+        let was_active = index == self.active_space;
+        let split_references_removed = self
+            .split
+            .as_ref()
+            .is_some_and(|tree| tree.leaves().iter().any(|id| removed_tab_ids.contains(id)));
+        self.spaces.remove(index);
+        if was_active || split_references_removed {
+            self.split = None;
+            self.split_focus = None;
+        }
+        if index < self.active_space {
+            self.active_space -= 1;
+        } else if was_active {
+            self.active_space = index.min(self.spaces.len() - 1);
+        }
+        true
+    }
+
     /// Drop `tab_id` from the split tree (R4b): a tree reduced to one
     /// leaf clears the split entirely; focus falls back to the first
     /// remaining leaf.
@@ -1418,7 +1490,7 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
         return None;
     }
     let spaces_json = root.get("spaces")?.as_array()?;
-    if spaces_json.is_empty() || spaces_json.len() > 64 {
+    if spaces_json.is_empty() || spaces_json.len() > MAX_SPACES {
         return None;
     }
     // old serialized tab id -> freshly allocated id, for split remap.
@@ -1754,6 +1826,132 @@ mod tests {
         assert!(!renamed.rename_space(1, "   "), "blank names rejected");
         assert!(!renamed.rename_space(99, "Nope"), "missing space rejected");
         assert_eq!(renamed.spaces[1].name, "Deep Work");
+    }
+
+    #[test]
+    fn create_space_adds_seeded_space_without_changing_active() {
+        let mut session = Session::starter();
+        let active_before = session.active_space;
+        let last_color = session.spaces.last().expect("starter space").color;
+        let index = session.create_space("  Focus  ").expect("creates");
+        assert_eq!(index, 3);
+        assert_eq!(session.spaces.len(), 4);
+        assert_eq!(
+            session.active_space, active_before,
+            "caller selects explicitly"
+        );
+        let created = &session.spaces[index];
+        assert_eq!(created.name, "Focus");
+        assert_ne!(created.id, 0);
+        assert!(session.spaces[..index].iter().all(|s| s.id != created.id));
+        assert_eq!(
+            created.color,
+            last_color.next(),
+            "color cycles from last space"
+        );
+        assert_eq!(
+            created.tabs.len(),
+            1,
+            "seed tab keeps serialize/restore valid"
+        );
+        assert_eq!(created.tabs[0].url, NEWTAB_URL);
+        assert_eq!(created.active_tab, 0);
+        assert!(created.description.is_empty());
+        // Serialized blob restores with the new Space present.
+        let blob = serialize_session(&session);
+        let restored = restore_session(&blob).expect("created space restores");
+        assert_eq!(restored.spaces.len(), 4);
+        assert_eq!(restored.spaces[index].name, "Focus");
+        assert_eq!(restored.spaces[index].id, created.id);
+    }
+
+    #[test]
+    fn create_space_rejects_blank_and_cap_without_mutating() {
+        let mut session = Session::starter();
+        let before = session.clone();
+        assert_eq!(session.create_space("   "), None);
+        assert_eq!(session, before, "blank create must not mutate");
+        while session.spaces.len() < MAX_SPACES {
+            session.create_space("Filler").expect("below cap");
+        }
+        assert_eq!(session.spaces.len(), MAX_SPACES);
+        let before_cap = session.clone();
+        assert_eq!(session.create_space("Overflow"), None);
+        assert_eq!(session, before_cap, "cap create must not mutate");
+        // Restore accepts exactly MAX_SPACES (same guard constant).
+        let blob = serialize_session(&session);
+        let restored = restore_session(&blob).expect("cap-sized blob restores");
+        assert_eq!(restored.spaces.len(), MAX_SPACES);
+    }
+
+    #[test]
+    fn delete_space_guards_last_and_adjusts_active() {
+        let mut session = Session::starter();
+        let first_id = session.spaces[0].id;
+        let second_id = session.spaces[1].id;
+        let third_id = session.spaces[2].id;
+        // Out-of-range and last-space guards.
+        assert!(!session.delete_space(99));
+        // Delete a space before the active one: active follows its Space.
+        session.switch_space(2);
+        assert!(session.delete_space(0));
+        assert_eq!(session.spaces.len(), 2);
+        assert_eq!(session.active_space(), &session.spaces[1]);
+        assert_eq!(session.active_space().id, third_id);
+        // Delete the active space: neighbor takes over.
+        assert!(session.delete_space(1));
+        assert_eq!(session.spaces.len(), 1);
+        assert_eq!(session.spaces[0].id, second_id);
+        assert_eq!(session.active_space, 0);
+        // Last space is refused; session stays valid and serializable.
+        assert!(!session.delete_space(0));
+        assert_eq!(session.spaces.len(), 1);
+        let blob = serialize_session(&session);
+        let restored = restore_session(&blob).expect("single-space blob restores");
+        assert_eq!(restored.spaces.len(), 1);
+        assert_eq!(restored.spaces[0].id, second_id);
+        let _ = first_id;
+    }
+
+    #[test]
+    fn delete_space_clears_split_referencing_it_but_keeps_unrelated_split() {
+        let mut session = Session::starter();
+        let a_tab = session.spaces[0].tabs[0].id;
+        let b_tab = session.spaces[1].tabs[0].id;
+        let other_tab = session.new_tab_with_url("https://example.org/".to_owned(), false);
+        // Split across spaces 0 and 1 (pre-existing switch_space state).
+        let mut tree = SplitTree::new(a_tab);
+        assert!(tree.add_right(a_tab, b_tab));
+        assert!(tree.add_right(a_tab, other_tab));
+        session.split = Some(tree);
+        session.split_focus = Some(b_tab);
+        // Deleting an unrelated space keeps the split.
+        assert!(session.delete_space(2));
+        assert!(session.split.is_some(), "unrelated delete keeps split");
+        assert_eq!(session.split_focus, Some(b_tab));
+        // Deleting a split-referenced space clears split + focus.
+        assert!(session.delete_space(1));
+        assert!(session.split.is_none(), "referenced delete clears split");
+        assert!(session.split_focus.is_none());
+        // Deleting the active space also clears any split.
+        let mut session = Session::starter();
+        let t0 = session.spaces[0].tabs[0].id;
+        let t1 = session.new_tab_with_url("https://example.net/".to_owned(), false);
+        let mut tree = SplitTree::new(t0);
+        assert!(tree.add_right(t0, t1));
+        session.split = Some(tree);
+        session.split_focus = Some(t0);
+        session.switch_space(0);
+        assert!(session.delete_space(0));
+        assert!(session.split.is_none(), "active delete clears split");
+        assert!(session.split_focus.is_none());
+    }
+
+    #[test]
+    fn space_color_cycles_among_three() {
+        assert_eq!(SpaceColor::Amber.next(), SpaceColor::Teal);
+        assert_eq!(SpaceColor::Teal.next(), SpaceColor::Violet);
+        assert_eq!(SpaceColor::Violet.next(), SpaceColor::Amber);
     }
 
     #[test]
