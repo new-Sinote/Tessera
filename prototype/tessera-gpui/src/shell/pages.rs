@@ -1361,13 +1361,29 @@ impl BrowserShell {
         body.into_any_element()
     }
 
-    /// Engine page (M3b): backend/version/switch state, read-only.
+    /// Engine diagnostics (G): pinned CEF/Chromium version + age,
+    /// sandbox/GPU state, active preset + enabled-feature count,
+    /// the closed network inventory, and honest absent-feature
+    /// notes. Read-only; every number comes from local state.
     fn render_engine_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let devtools = self.engine.as_ref().is_some_and(|e| e.devtools_enabled());
-        v_flex()
+        let age_days = self
+            .engine
+            .as_ref()
+            .map(|e| e.cef_release_age_days())
+            .unwrap_or(0);
+        let enabled = tessera_browser::core::settings::FEATURES_V2
+            .iter()
+            .filter(|def| {
+                tessera_browser::core::settings::feature_enabled(&self.settings, def.id)
+                    .unwrap_or(false)
+            })
+            .count();
+        let total = tessera_browser::core::settings::FEATURES_V2.len();
+        let mut body = v_flex()
             .size_full()
             .p_4()
             .gap_2()
@@ -1378,7 +1394,9 @@ impl BrowserShell {
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child("Engine"),
             )
-            .child(div().child("CEF engine 158.1.1 (Chromium 158.0.7)"))
+            .child(div().child(format!(
+                "CEF 158.1.1 (Chromium 158.0.7) · pinned release 2025-12-03 · {age_days} days old"
+            )))
             .child(div().text_size(px(12.0)).text_color(muted).child(format!(
                 "DevTools {} · GPU {} · Sandbox bundled layout",
                 if devtools {
@@ -1392,7 +1410,38 @@ impl BrowserShell {
                     "on"
                 }
             )))
-            .into_any_element()
+            .child(div().text_size(px(12.0)).text_color(muted).child(format!(
+                "Active preset: {} · Enabled features: {enabled}/{total}",
+                tessera_browser::core::settings::feature_preset_matching(&self.settings)
+                    .map(|preset| preset.name())
+                    .unwrap_or("Custom")
+            )))
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Network inventory (closed list)"),
+            );
+        for endpoint in tessera_browser::core::network::NETWORK_ENDPOINTS {
+            let state = match endpoint.state {
+                tessera_browser::core::network::EndpointState::Live => "live",
+                tessera_browser::core::network::EndpointState::NotImplemented => "not implemented",
+                tessera_browser::core::network::EndpointState::LocalOnly => "local only",
+            };
+            body = body.child(div().text_size(px(12.0)).text_color(muted).child(format!(
+                "{} — {} · {} · {}",
+                endpoint.title, endpoint.target, endpoint.cadence, state
+            )));
+        }
+        body = body.child(
+            div()
+                .pt_2()
+                .text_size(px(12.0))
+                .text_color(muted)
+                .child("Safe Browsing: none (G5) · Crash dumps: local only (S8) · Tor onion routing: not included · Widevine: not included · WebAuthn/extensions: blocked by pinned CEF 158"),
+        );
+        body.into_any_element()
     }
 
     /// F4 Shields panel (Privacy section): per-site layer toggles

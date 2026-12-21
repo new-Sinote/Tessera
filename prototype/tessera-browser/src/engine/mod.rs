@@ -20,6 +20,30 @@ use std::sync::Arc;
 
 use url::Url;
 
+/// Pinned CEF release date (UTC) for the `tessera://engine`
+/// diagnostics age line: the 158 branch's official build date for
+/// the `158.1.1+158.0.7` crate pin. Update when the pin bumps.
+pub const CEF_RELEASE_UNIX_MS: i64 = 1_764_700_800_000; // 2025-12-03T00:00:00Z
+
+/// Whole days between the pinned CEF release and `now_ms`
+/// (0 when the clock is at/before the release). Pure.
+pub fn cef_release_age_days(now_ms: i64) -> i64 {
+    ((now_ms - CEF_RELEASE_UNIX_MS).max(0)) / 86_400_000
+}
+
+#[cfg(test)]
+mod release_age_tests {
+    use super::{cef_release_age_days, CEF_RELEASE_UNIX_MS};
+
+    #[test]
+    fn release_age_counts_whole_days_and_clamps() {
+        assert_eq!(cef_release_age_days(CEF_RELEASE_UNIX_MS), 0);
+        assert_eq!(cef_release_age_days(CEF_RELEASE_UNIX_MS + 86_399_999), 0);
+        assert_eq!(cef_release_age_days(CEF_RELEASE_UNIX_MS + 86_400_000), 1);
+        assert_eq!(cef_release_age_days(CEF_RELEASE_UNIX_MS - 1_000), 0);
+    }
+}
+
 /// Snapshot of the active web view, synced back into the shell tab model.
 pub struct ActiveViewState {
     pub url: Option<String>,
@@ -491,6 +515,14 @@ impl Engine {
     }
 
     /// Product release of the embedded engine.
+    pub fn cef_release_age_days(&self) -> i64 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(CEF_RELEASE_UNIX_MS);
+        cef_release_age_days(now_ms)
+    }
+
     pub fn display_version(&self) -> String {
         self.inner.display_version()
     }
