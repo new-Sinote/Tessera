@@ -36,6 +36,21 @@ const GEIST_FONTS: &[&[u8]] = &[
     include_bytes!("../../tessera-browser/assets/fonts/GeistMono-Regular.ttf"),
 ];
 
+/// Main-window options: native Windows title bar hidden
+/// (`appears_transparent`) while the window text stays "Tessera" for the
+/// taskbar/Alt-Tab label. Custom controls are drawn by the shell chrome.
+fn main_window_options(backdrop: WindowBackgroundAppearance) -> WindowOptions {
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("Tessera".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_background: backdrop,
+        ..Default::default()
+    }
+}
+
 /// Runs the GPUI shell to completion and returns a process exit code
 /// (0 = clean quit). `sandbox_info` is the bootstrap-owned CEF
 /// sandbox context in bundle mode, null in plain-binary mode.
@@ -110,14 +125,7 @@ pub fn run(sandbox_info: *mut u8) -> i32 {
             theme::set_glass_active(!matches!(backdrop, WindowBackgroundAppearance::Opaque));
             theme::apply_system_glass(cx);
 
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Tessera".into()),
-                    ..Default::default()
-                }),
-                window_background: backdrop,
-                ..Default::default()
-            };
+            let options = main_window_options(backdrop);
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| shell::BrowserShell::new(window, cx))
             })
@@ -148,4 +156,21 @@ pub unsafe extern "C" fn RunWinMain(
     sandbox_info: *mut u8,
 ) -> i32 {
     run(sandbox_info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_window_keeps_title_but_hides_native_bar() {
+        let options = main_window_options(WindowBackgroundAppearance::Blurred);
+        let titlebar = options.titlebar.expect("titlebar options present");
+        assert!(titlebar.appears_transparent, "native bar must be hidden");
+        assert_eq!(
+            titlebar.title.as_deref(),
+            Some("Tessera"),
+            "taskbar label preserved"
+        );
+    }
 }

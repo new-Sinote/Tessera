@@ -7,6 +7,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    WindowControlArea,
 };
 use tessera_browser::engine::Engine;
 
@@ -24,7 +25,11 @@ impl BrowserShell {
     /// equal-width 37px Essentials tiles, Space label, borderless
     /// 36px tab rows, divider + New Tab, live download rows, and a
     /// 38px footer (gear left, Space dots centre, downloads right).
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+    pub(super) fn render_sidebar(
+        &self,
+        window_is_maximized: bool,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         let metrics = density_metrics(self.settings.appearance.density);
         let active_space = self.session.spaces.get(self.session.active_space);
@@ -74,7 +79,7 @@ impl BrowserShell {
                     cx.notify();
                 },
             ))
-            .child(div().flex_1())
+            .child(div().flex_1().window_control_area(WindowControlArea::Drag))
             .child(Self::toolbar_button(
                 "go-back",
                 crate::tarn_icon::Icon::Back,
@@ -113,7 +118,9 @@ impl BrowserShell {
                     this.reload_active();
                     cx.notify();
                 },
-            ));
+            ))
+            .child(div().w(px(crate::theme::HEADER_RELOAD_GAP)).flex_none())
+            .child(Self::window_controls(window_is_maximized, cx));
         column = column.child(header);
 
         // Search / URL pill (36px, borderless). Idle shows the

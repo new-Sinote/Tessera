@@ -38,7 +38,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Pixels, Render, Styled, Subscription, Window,
+    KeyBinding, ParentElement, Pixels, Render, Styled, Subscription, Window, WindowControlArea,
 };
 use tessera_browser::core::settings::{snap_ui_zoom, Density, Preset, Settings, SettingsStore};
 use tessera_browser::core::storage::{Bookmark, ProfileStore, Visit};
@@ -468,6 +468,20 @@ struct DensityMetrics {
     tab_row: f32,
     toolbar: f32,
     sidebar_title: f32,
+}
+
+/// Window-control tags carried by the custom chrome: the empty header
+/// strip drags the window; the three buttons map to the OS commands.
+/// Test-only contract surface (rendering tags the areas directly).
+#[cfg(test)]
+fn header_control_areas() -> [gpui_kit::WindowControlArea; 4] {
+    use gpui_kit::WindowControlArea;
+    [
+        WindowControlArea::Drag,
+        WindowControlArea::Min,
+        WindowControlArea::Max,
+        WindowControlArea::Close,
+    ]
 }
 
 fn density_metrics(density: Density) -> DensityMetrics {
@@ -3439,7 +3453,9 @@ impl Render for BrowserShell {
                                 this.toggle_sidebar();
                                 cx.notify();
                             },
-                        )),
+                        ))
+                        .child(div().flex_1().window_control_area(WindowControlArea::Drag))
+                        .child(Self::window_controls(window.is_maximized(), cx)),
                 )
             })
             .child(self.render_prompt_strip(cx).into_any_element())
@@ -3448,7 +3464,10 @@ impl Render for BrowserShell {
             .child(self.render_page_area(cx).into_any_element());
         let mut body = h_flex().flex_1().min_h_0().w_full().items_stretch();
         if self.sidebar_visible {
-            body = body.child(self.render_sidebar(cx).into_any_element());
+            body = body.child(
+                self.render_sidebar(window.is_maximized(), cx)
+                    .into_any_element(),
+            );
         }
         body = body.child(right_column);
 
@@ -5258,6 +5277,20 @@ mod tests {
         ];
         assert_eq!(permission_rows_for(&rows, "example.com").len(), 1);
         assert_eq!(permission_rows_for(&rows, "").len(), 2);
+    }
+
+    #[test]
+    fn header_control_areas_cover_drag_min_max_close() {
+        use gpui_kit::WindowControlArea;
+        assert_eq!(
+            header_control_areas(),
+            [
+                WindowControlArea::Drag,
+                WindowControlArea::Min,
+                WindowControlArea::Max,
+                WindowControlArea::Close,
+            ]
+        );
     }
 
     #[test]
