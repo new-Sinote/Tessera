@@ -149,6 +149,11 @@ pub struct Settings {
     pub appearance: AppearanceSettings,
     pub performance: PerformanceSettings,
     pub privacy: PrivacySettings,
+    /// Step 5: first-run welcome completed. Missing in legacy files
+    /// (serde default false); the shell migrates existing valid
+    /// installs to true without showing welcome (see GPUI startup).
+    #[serde(default)]
+    pub welcome_completed: bool,
 }
 
 impl Default for Settings {
@@ -158,6 +163,7 @@ impl Default for Settings {
             appearance: AppearanceSettings::default(),
             performance: PerformanceSettings::default(),
             privacy: PrivacySettings::default(),
+            welcome_completed: false,
         }
     }
 }
@@ -643,6 +649,110 @@ pub fn apply_origin_pack(
     summarize_diff_pub(&before, settings)
 }
 
+/// Step 5: current boolean value for a registry id (`Some` only for
+/// the six boolean-backed Optionals; `None` for everything else,
+/// including unknown ids). Read-only twin of [`set_feature_enabled`].
+pub fn feature_enabled(settings: &Settings, id: &str) -> Option<bool> {
+    match id {
+        "block_ads_trackers" => Some(settings.privacy.block_ads_trackers),
+        "block_third_party_cookies" => Some(settings.privacy.block_third_party_cookies),
+        "https_first" => Some(settings.privacy.https_first),
+        "block_fingerprinting" => Some(settings.privacy.block_fingerprinting),
+        "never_sleep_pinned" => Some(settings.performance.never_sleep_pinned),
+        "reduce_motion" => Some(settings.appearance.reduce_motion),
+        _ => None,
+    }
+}
+
+/// Step 5: searchable catalog view over [`FEATURES_V2`] (registry
+/// order preserved; matches id/title/category/summary). Empty query
+/// returns the whole catalog for grouped browsing.
+pub fn search_catalog(query: &str) -> Vec<&'static FeatureDef> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return FEATURES_V2.iter().collect();
+    }
+    FEATURES_V2
+        .iter()
+        .filter(|def| {
+            def.id.contains(&needle)
+                || def.title.to_ascii_lowercase().contains(&needle)
+                || def.category.to_ascii_lowercase().contains(&needle)
+                || def.summary.to_ascii_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+/// Step 5 command-bar discovery: implemented, toggleable, currently
+/// OFF features matching `query` (never empty-query, never
+/// security-sensitive/unimplemented/UserEndpoint rows).
+pub fn enableable_disabled_features(settings: &Settings, query: &str) -> Vec<&'static FeatureDef> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    search_catalog(query)
+        .into_iter()
+        .filter(|def| {
+            def.class == FeatureClass::Optional
+                && def.implemented
+                && def.cost != CostBadge::UserEndpoint
+                && feature_enabled(settings, def.id) == Some(false)
+        })
+        .collect()
+}
+
+/// Step 5: which feature titles a candidate settings value turns ON
+/// (boolean-backed rows only) — welcome detail expander copy.
+pub fn enabled_feature_titles(settings: &Settings) -> Vec<&'static str> {
+    FEATURES_V2
+        .iter()
+        .filter(|def| feature_enabled(settings, def.id) == Some(true))
+        .map(|def| def.title)
+        .collect()
+}
+
+/// Step 5: full Settings for a welcome preset choice. Seeds
+/// non-boolean values, then restores user-owned fields
+/// (language, ui_zoom, history retention, crash-report flag),
+/// applies boolean preset tags, marks welcome completed, sanitizes.
+pub fn welcome_preset_settings(current: &Settings, preset: FeaturePreset) -> Settings {
+    let mut next = preset.seed_settings();
+    next.appearance.language = current.appearance.language.clone();
+    next.appearance.ui_zoom = current.appearance.ui_zoom;
+    next.privacy.history_retention = current.privacy.history_retention;
+    next.privacy.crash_reporting = current.privacy.crash_reporting;
+    next.welcome_completed = true;
+    let _ = apply_feature_preset(&mut next, preset, FEATURES_V2);
+    next.sanitize();
+    next.welcome_completed = true;
+    next
+}
+
+/// Step 5: Settings for a browser-origin welcome choice. Clones
+/// current values (non-boolean fields untouched), applies origin
+/// boolean tags (untagged forced off), marks welcome completed.
+pub fn welcome_origin_settings(current: &Settings, origin: BrowserOrigin) -> Settings {
+    let mut next = current.clone();
+    next.welcome_completed = true;
+    let _ = apply_origin_pack(&mut next, origin, FEATURES_V2);
+    next.sanitize();
+    next.welcome_completed = true;
+    next
+}
+
+/// Step 5: which v2 preset (if any) these settings match, ignoring
+/// the welcome flag so completing welcome never flips the pill.
+/// NOTE: `Balanced` and `PrivacyFirst` currently produce identical
+/// Settings (the defaults are already privacy-first), so a
+/// PrivacyFirst state reports `Balanced` (first match wins).
+pub fn feature_preset_matching(settings: &Settings) -> Option<FeaturePreset> {
+    FeaturePreset::ALL.into_iter().find(|preset| {
+        let mut candidate = welcome_preset_settings(settings, *preset);
+        candidate.welcome_completed = settings.welcome_completed;
+        candidate == *settings
+    })
+}
+
 /// Class of a registered feature id, or None if unregistered.
 pub fn feature_class_of(id: &str) -> Option<FeatureClass> {
     FEATURES
@@ -860,6 +970,11 @@ pub fn summarize_diff_pub(before: &Settings, after: &Settings) -> String {
         "appearance.reduce_motion",
         before.appearance.reduce_motion,
         after.appearance.reduce_motion,
+    );
+    bool_change(
+        "welcome_completed",
+        before.welcome_completed,
+        after.welcome_completed,
     );
     if before.performance.memory_saver != after.performance.memory_saver {
         parts.push(format!(
@@ -1530,6 +1645,208 @@ mod tests {
         assert_eq!(parsed.appearance.density, Density::Compact);
         assert!(!parsed.appearance.reduce_motion);
         Ok(())
+    }
+
+    // ---- Step 5 slice 1: welcome flag + catalog helpers ----
+
+    fn user_owned_settings() -> Settings {
+        let mut s = Settings::default();
+        s.appearance.language = "de".to_owned();
+        s.appearance.ui_zoom = 1.25;
+        s.privacy.history_retention = HistoryRetention::Days7;
+        s.privacy.crash_reporting = true;
+        s
+    }
+
+    #[test]
+    fn welcome_completed_defaults_false_and_survives_round_trip(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(!Settings::default().welcome_completed);
+        // Legacy JSON without the field tolerates to false (schema stays 2).
+        let legacy = migrate_settings_json(r#"{"schema_version":2}"#)?;
+        assert!(!legacy.welcome_completed);
+        let s = Settings {
+            welcome_completed: true,
+            ..Settings::default()
+        };
+        let raw = s.export_json()?;
+        let (back, _) = Settings::import_preview(&raw, &Settings::default())?;
+        assert!(back.welcome_completed);
+        Ok(())
+    }
+
+    #[test]
+    fn feature_enabled_getter_only_for_bool_slots() {
+        let s = Settings::default();
+        for id in [
+            "block_ads_trackers",
+            "block_third_party_cookies",
+            "https_first",
+            "block_fingerprinting",
+            "never_sleep_pinned",
+            "reduce_motion",
+        ] {
+            assert!(feature_enabled(&s, id).is_some(), "{id} has a bool slot");
+        }
+        for id in [
+            "sandbox",
+            "protect_activity",
+            "memory_saver",
+            "density",
+            "ui_zoom",
+            "history_retention",
+            "devtools",
+            "per_site_js_css",
+            "credential_capture",
+            "nope",
+        ] {
+            assert!(feature_enabled(&s, id).is_none(), "{id} has no bool slot");
+        }
+    }
+
+    #[test]
+    fn welcome_preset_settings_preserve_user_owned_fields() {
+        for preset in FeaturePreset::ALL {
+            let current = user_owned_settings();
+            let next = welcome_preset_settings(&current, preset);
+            assert_eq!(next.appearance.language, "de", "{preset:?} language kept");
+            assert_eq!(next.appearance.ui_zoom, 1.25, "{preset:?} zoom kept");
+            assert_eq!(
+                next.privacy.history_retention,
+                HistoryRetention::Days7,
+                "{preset:?} retention kept"
+            );
+            assert!(next.privacy.crash_reporting, "{preset:?} crash flag kept");
+            assert!(next.welcome_completed, "{preset:?} completes welcome");
+            assert!(next.performance.protect_activity, "{preset:?} invariant on");
+            // Bools match the pure apply on the seeded base.
+            let mut expected = preset.seed_settings();
+            expected.appearance.language = "de".to_owned();
+            expected.appearance.ui_zoom = 1.25;
+            expected.privacy.history_retention = HistoryRetention::Days7;
+            expected.privacy.crash_reporting = true;
+            let _ = apply_feature_preset(&mut expected, preset, FEATURES_V2);
+            expected.sanitize();
+            assert_eq!(next.privacy, expected.privacy, "{preset:?} privacy bools");
+            assert_eq!(
+                next.performance.never_sleep_pinned, expected.performance.never_sleep_pinned,
+                "{preset:?} never_sleep"
+            );
+            assert_eq!(
+                next.appearance.reduce_motion, expected.appearance.reduce_motion,
+                "{preset:?} reduce_motion"
+            );
+        }
+        // Everything still leaves security-sensitive/endpoint rows off:
+        // proven by apply semantics; here assert no bool blocker dropped.
+        let next = welcome_preset_settings(&user_owned_settings(), FeaturePreset::Everything);
+        assert!(next.privacy.block_ads_trackers);
+        assert!(next.privacy.block_fingerprinting);
+    }
+
+    #[test]
+    fn welcome_origin_settings_force_untagged_off_and_keep_non_bool() {
+        for origin in BrowserOrigin::ALL {
+            let mut current = user_owned_settings();
+            current.appearance.reduce_motion = true; // untagged -> origin forces off
+            current.appearance.density = Density::Compact;
+            let before_non_bool = (
+                current.appearance.density,
+                current.appearance.ui_zoom,
+                current.performance.memory_saver,
+                current.privacy.history_retention,
+            );
+            let next = welcome_origin_settings(&current, origin);
+            assert!(next.welcome_completed, "{origin:?}");
+            assert!(!next.appearance.reduce_motion, "{origin:?} untagged off");
+            assert!(next.privacy.block_ads_trackers, "{origin:?} tagged on");
+            assert_eq!(
+                (
+                    next.appearance.density,
+                    next.appearance.ui_zoom,
+                    next.performance.memory_saver,
+                    next.privacy.history_retention,
+                ),
+                before_non_bool,
+                "{origin:?} non-bool untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn feature_preset_matching_ignores_welcome_flag() {
+        for preset in FeaturePreset::ALL {
+            let mut s = welcome_preset_settings(&Settings::default(), preset);
+            // Balanced and PrivacyFirst currently produce identical
+            // Settings (defaults are already privacy-first), so the
+            // PrivacyFirst candidate matches Balanced first.
+            let expected = if preset == FeaturePreset::PrivacyFirst {
+                FeaturePreset::Balanced
+            } else {
+                preset
+            };
+            assert_eq!(feature_preset_matching(&s), Some(expected), "{preset:?}");
+            s.welcome_completed = false;
+            assert_eq!(
+                feature_preset_matching(&s),
+                Some(expected),
+                "{preset:?} flag-blind"
+            );
+            let mut custom = s.clone();
+            custom.privacy.https_first = !custom.privacy.https_first;
+            assert_eq!(feature_preset_matching(&custom), None, "{preset:?} custom");
+        }
+    }
+
+    #[test]
+    fn search_catalog_filters_in_registry_order() {
+        assert_eq!(search_catalog("").len(), 17);
+        assert_eq!(search_catalog("  ").len(), 17);
+        let hits = search_catalog("privacy");
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|d| {
+            d.category.to_ascii_lowercase().contains("privacy")
+                || d.id.contains("privacy")
+                || d.title.to_ascii_lowercase().contains("privacy")
+                || d.summary.to_ascii_lowercase().contains("privacy")
+        }));
+        let exact = search_catalog("https_first");
+        assert_eq!(exact.first().map(|d| d.id), Some("https_first"));
+        assert!(search_catalog("zzz-no-match").is_empty());
+    }
+
+    #[test]
+    fn enableable_disabled_features_rules() {
+        let mut s = Settings::default();
+        assert!(
+            enableable_disabled_features(&s, "").is_empty(),
+            "empty query"
+        );
+        assert!(
+            enableable_disabled_features(&s, "block").is_empty(),
+            "blockers already on by default"
+        );
+        s.privacy.block_ads_trackers = false;
+        let hits = enableable_disabled_features(&s, "block");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "block_ads_trackers");
+        // Unimplemented/security rows never surface.
+        assert!(enableable_disabled_features(&s, "devtools").is_empty());
+        assert!(enableable_disabled_features(&s, "boosts").is_empty());
+        assert!(enableable_disabled_features(&s, "reader").is_empty());
+    }
+
+    #[test]
+    fn summarize_diff_logs_welcome_completion_once() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.welcome_completed = true;
+        let summary = summarize_diff_pub(&before, &after);
+        assert!(
+            summary.contains("welcome_completed: false → true"),
+            "{summary}"
+        );
+        assert_eq!(summarize_diff_pub(&after, &after), "No settings changes");
     }
 
     // ---- Feature Registry v2 (step 4) ----
