@@ -1,0 +1,331 @@
+//! First-run Browser-Origin Picker overlay (step 5 slice 4).
+//!
+//! Rendered in the page area ahead of internal pages while
+//! `welcome` is `Some`. Detection is existence-only (see
+//! `tessera_browser::platform::browser_detect`): no profile reads,
+//! no network. Abandoning writes nothing (Skip/Esc); choosing a
+//! preset/origin pack persists through the sealed single writer.
+
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, px, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled,
+};
+use tessera_browser::core::settings::{
+    enabled_feature_titles, welcome_origin_settings, welcome_preset_settings, BrowserOrigin,
+    FeaturePreset,
+};
+use tessera_browser::platform::browser_detect::DetectedBrowser;
+
+use super::{now_ms, BrowserShell};
+
+/// One selectable starting point on the welcome surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WelcomeChoice {
+    Preset(FeaturePreset),
+    Origin(BrowserOrigin),
+}
+
+impl WelcomeChoice {
+    fn label(self) -> &'static str {
+        match self {
+            WelcomeChoice::Preset(preset) => preset.name(),
+            WelcomeChoice::Origin(origin) => origin.name(),
+        }
+    }
+
+    fn button_id(self) -> String {
+        match self {
+            WelcomeChoice::Preset(preset) => format!("welcome-preset-{}", preset.name()),
+            WelcomeChoice::Origin(origin) => format!("welcome-origin-{}", origin.name()),
+        }
+        .to_ascii_lowercase()
+        .replace(['/', '-', ' '], "-")
+    }
+}
+
+/// Overlay state held on the shell while welcome is open.
+#[derive(Clone, Debug)]
+pub(super) struct WelcomeState {
+    /// Expanded detail choice (`None` = collapsed).
+    pub details: Option<WelcomeChoice>,
+    /// Existence-only detection snapshot taken when opened.
+    pub browsers: Vec<DetectedBrowser>,
+}
+
+impl WelcomeState {
+    pub(super) fn new() -> Self {
+        Self {
+            details: None,
+            browsers: tessera_browser::platform::browser_detect::detect_installed_browsers_env(),
+        }
+    }
+}
+
+impl BrowserShell {
+    /// Opens the welcome overlay as a manual re-run (Settings →
+    /// Features). Pure state change: no settings/session writes.
+    #[allow(dead_code)] // wired to the Settings → Features button in slice 5
+    pub(super) fn open_welcome_rerun(&mut self) {
+        self.welcome = Some(WelcomeState::new());
+    }
+
+    /// Dismisses welcome without persisting anything (Skip/Esc).
+    /// A first-run skip reappears next launch by design. Restores
+    /// the CEF seam (panes were hidden while open) and reasserts
+    /// host focus so the restored page receives keyboard input.
+    pub(super) fn abandon_welcome(&mut self) {
+        self.welcome = None;
+        self.reconcile_engine();
+        self.sync_engine_host_focus();
+    }
+
+    /// Expands/collapses one choice's detail list.
+    pub(super) fn toggle_welcome_detail(&mut self, choice: WelcomeChoice) {
+        if let Some(state) = &mut self.welcome {
+            state.details = if state.details == Some(choice) {
+                None
+            } else {
+                Some(choice)
+            };
+        }
+    }
+
+    /// Candidate Settings for a welcome choice (core helpers, pure).
+    pub(super) fn welcome_candidate(
+        &self,
+        choice: WelcomeChoice,
+    ) -> tessera_browser::core::settings::Settings {
+        match choice {
+            WelcomeChoice::Preset(preset) => welcome_preset_settings(&self.settings, preset),
+            WelcomeChoice::Origin(origin) => welcome_origin_settings(&self.settings, origin),
+        }
+    }
+
+    /// Applies a welcome choice through the sealed single writer.
+    /// Without a store (tests) the candidate is applied locally.
+    /// On persist failure the overlay stays open and settings are
+    /// unchanged. On success: clear overlay, re-assert engine
+    /// privacy switches, mark session dirty, reconcile panes.
+    pub(super) fn apply_welcome_choice(&mut self, choice: WelcomeChoice) -> Result<String, String> {
+        let candidate = self.welcome_candidate(choice);
+        match &self.settings_store {
+            Some(store) => {
+                store.apply_and_persist(&mut self.settings, "preset", |next| {
+                    *next = candidate.clone();
+                    String::new()
+                })?;
+            }
+            None => {
+                self.settings = candidate;
+                self.settings.sanitize();
+            }
+        }
+        self.welcome = None;
+        self.sync_engine_privacy_switches();
+        self.sync_engine_host_focus();
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.reconcile_engine();
+        Ok(format!("Welcome choice applied: {}", choice.label()))
+    }
+
+    /// Pushes the four engine privacy switches to CEF after a
+    /// preset/origin/catalog change (mirrors Privacy toggle wiring).
+    pub(super) fn sync_engine_privacy_switches(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.set_adblock_enabled(self.settings.privacy.block_ads_trackers);
+            engine.set_block_third_party_cookies(self.settings.privacy.block_third_party_cookies);
+            engine.set_https_first(self.settings.privacy.https_first);
+            engine.set_block_fingerprinting(self.settings.privacy.block_fingerprinting);
+        }
+    }
+
+    fn welcome_choice_row(
+        &self,
+        choice: WelcomeChoice,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let expanded = self
+            .welcome
+            .as_ref()
+            .is_some_and(|state| state.details == Some(choice));
+        let mut row = v_flex()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded(px(crate::theme::RADIUS_PANEL))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex().items_center().gap_2().child(
+                    div()
+                        .id(choice.button_id())
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.toggle_welcome_detail(choice);
+                            cx.notify();
+                        }))
+                        .child(choice.label()),
+                ),
+            );
+        if expanded {
+            let candidate = self.welcome_candidate(choice);
+            let titles = enabled_feature_titles(&candidate);
+            row = row.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "Enabled in this starting point: {}. Starting point only — untagged \
+                         features stay off; security-sensitive and endpoint features stay \
+                         off in every pack.",
+                        if titles.is_empty() {
+                            "nothing extra".to_owned()
+                        } else {
+                            titles.join(", ")
+                        }
+                    )),
+            );
+            if matches!(choice, WelcomeChoice::Origin(BrowserOrigin::ChromeEdge)) {
+                row = row.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.muted_foreground)
+                        .child("Horizontal tabs are not built yet — tabs stay in the sidebar."),
+                );
+            }
+            row = row.child(
+                div()
+                    .id(format!("{}-apply", choice.button_id()))
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .when(true, |this| this.bg(theme.sidebar_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        match this.apply_welcome_choice(choice) {
+                            Ok(summary) => this.show_toast(summary),
+                            Err(err) => this.show_toast(format!("Welcome choice not saved: {err}")),
+                        }
+                        cx.notify();
+                    }))
+                    .child(format!("Use {}", choice.label())),
+            );
+        }
+        row
+    }
+
+    /// Welcome overlay body (page-area surface; no modal primitive).
+    pub(super) fn render_welcome_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme().clone();
+        let foreground = theme.foreground;
+        let muted = theme.muted_foreground;
+        let Some(state) = &self.welcome else {
+            return div().into_any_element();
+        };
+        let mut body = v_flex()
+            .size_full()
+            .p_5()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .text_color(foreground)
+            .child(
+                div()
+                    .text_size(px(22.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Welcome to Tessera"),
+            )
+            .child(div().text_size(px(13.0)).text_color(muted).child(
+                "Choose a starting point. Tessera reads no other browser's \
+                         bookmarks, history, cookies, or passwords, and makes no \
+                         network requests here.",
+            ));
+        // Detected browsers (existence only) + manual origin fallback.
+        body = body.child(
+            div()
+                .text_size(px(16.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child("Coming from a browser"),
+        );
+        if state.browsers.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("No other installed browser was detected on this PC."),
+            );
+        } else {
+            let names: Vec<&str> = state.browsers.iter().map(|b| b.display_name).collect();
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(format!("Detected on this PC: {}.", names.join(", "))),
+            );
+        }
+        for origin in BrowserOrigin::ALL {
+            body = body.child(self.welcome_choice_row(WelcomeChoice::Origin(origin), cx));
+        }
+        body = body.child(
+            div()
+                .text_size(px(16.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child("Pick a preset"),
+        );
+        for preset in FeaturePreset::ALL {
+            body = body.child(self.welcome_choice_row(WelcomeChoice::Preset(preset), cx));
+        }
+        body = body
+            .child(
+                h_flex().items_center().gap_3().child(
+                    div()
+                        .id("welcome-skip")
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.abandon_welcome();
+                            cx.notify();
+                        }))
+                        .child("Skip for now"),
+                ),
+            )
+            .child(div().text_size(px(12.0)).text_color(muted).child(
+                "Import Preview — not implemented. Nothing is imported \
+                         automatically; the Feature Catalog is planned for \
+                         Settings and will be discoverable there.",
+            ));
+        body.into_any_element()
+    }
+}
+
+/// First-run predicate (step 5): show welcome only for a brand-new
+/// profile with a writable store and no completion flag. Existing
+/// valid files migrate silently; corrupt files show their notice
+/// instead; no store means never.
+pub(super) fn welcome_needed(
+    settings_existed: bool,
+    notice_present: bool,
+    welcome_completed: bool,
+    store_present: bool,
+) -> bool {
+    store_present && !settings_existed && !notice_present && !welcome_completed
+}

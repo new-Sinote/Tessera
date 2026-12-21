@@ -21,6 +21,7 @@ mod pages;
 mod sidebar;
 mod toasts;
 mod toolbar;
+mod welcome;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -882,6 +883,8 @@ pub struct BrowserShell {
     settings: Settings,
     settings_store: Option<SettingsStore>,
     settings_section: SettingsSection,
+    /// Step 5: first-run welcome overlay state (`None` = hidden).
+    welcome: Option<welcome::WelcomeState>,
     /// Prompt text entry (M4): typed `prompt()` answer, `None`
     /// until the user types (falls back to the dialog default).
     prompt_text: Option<String>,
@@ -903,14 +906,40 @@ impl BrowserShell {
     /// keybindings, and subscribes to input events.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (profile, session, storage_notice) = open_profile();
-        let (settings, settings_store) = match tessera_browser::platform::settings_path() {
-            Ok(path) => {
-                let store = SettingsStore::new(path);
-                let outcome = store.load();
-                (outcome.settings, Some(store))
-            }
-            Err(_) => (Settings::default(), None),
-        };
+        // Step 5 first-run detection: capture existence BEFORE load
+        // (LoadOutcome cannot distinguish missing-file defaults from
+        // a valid default file). Existing valid installs migrate
+        // welcome_completed silently; corrupt files keep their
+        // notice (toasted below) and never show welcome.
+        let (settings, settings_store, settings_notice, show_welcome) =
+            match tessera_browser::platform::settings_path() {
+                Ok(path) => {
+                    let existed = path.is_file();
+                    let store = SettingsStore::new(path);
+                    let outcome = store.load();
+                    let notice_present = outcome.notice.is_some();
+                    let was_completed = outcome.settings.welcome_completed;
+                    let mut migrated = outcome.settings;
+                    if existed && !notice_present && !migrated.welcome_completed {
+                        // Closure is the only mutator so the writer's
+                        // post-sanitize diff logs the flag once and a
+                        // failed save leaves memory matching disk.
+                        let _ = store.apply_and_persist(&mut migrated, "system", |next| {
+                            next.welcome_completed = true;
+                            String::new()
+                        });
+                    }
+                    let store_present = true;
+                    let show = welcome::welcome_needed(
+                        existed,
+                        notice_present,
+                        was_completed,
+                        store_present,
+                    );
+                    (migrated, Some(store), outcome.notice, show)
+                }
+                Err(_) => (Settings::default(), None, None, false),
+            };
         let omnibox = cx.new(|cx| InputState::new(window, cx));
         let find_input = cx.new(|cx| InputState::new(window, cx));
         let initial_url = session.active_url().to_owned();
@@ -1030,6 +1059,7 @@ impl BrowserShell {
             settings,
             settings_store,
             settings_section: SettingsSection::Appearance,
+            welcome: None,
             prompt_text: None,
             prompt_input: Some(cx.new(|cx| InputState::new(window, cx))),
             _prompt_subscription: None,
@@ -1050,8 +1080,17 @@ impl BrowserShell {
             engine_shutting_down: Arc::new(AtomicBool::new(false)),
             pending_prompts: VecDeque::new(),
         };
+        if show_welcome {
+            // Set BEFORE create_engine so its initial reconcile
+            // hides panes instead of loading a restored web tab
+            // behind the overlay (no surprising network on welcome).
+            shell.welcome = Some(welcome::WelcomeState::new());
+        }
         if let Err(err) = shell.create_engine(window, cx) {
             eprintln!("tessera-gpui-spike: {err}");
+        }
+        if let Some(notice) = settings_notice.clone() {
+            shell.show_toast(notice);
         }
         omnibox.update(cx, |state, cx| {
             state.set_value(initial_url, window, cx);
@@ -1087,6 +1126,7 @@ impl BrowserShell {
             settings: Settings::default(),
             settings_store: None,
             settings_section: SettingsSection::Appearance,
+            welcome: None,
             prompt_text: None,
             prompt_input: None,
             _prompt_subscription: None,
@@ -2674,6 +2714,12 @@ impl BrowserShell {
             .iter()
             .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
             .collect();
+        // Step 5: welcome overlay covers the page area — hide CEF
+        // children (no active tab, no panes) while keeping browsers
+        // alive in valid_tabs so dismissing restores instantly.
+        if self.welcome.is_some() {
+            return (valid_tabs, None, Vec::new());
+        }
         let active = self
             .session
             .active_tab()
@@ -3026,7 +3072,12 @@ impl Render for BrowserShell {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseFindAction, window, cx| {
-                if this.find_visible {
+                if this.welcome.is_some() {
+                    // Esc priority: welcome abandon beats find close.
+                    // abandon_welcome restores the CEF seam.
+                    this.abandon_welcome();
+                    cx.notify();
+                } else if this.find_visible {
                     this.close_find(window, cx);
                 }
             }))
@@ -3060,6 +3111,167 @@ mod tests {
         shell.toggle_sidebar();
         assert_eq!(active_id(&shell), before, "showing sidebar keeps tab");
         assert!(shell.sidebar_visible);
+    }
+
+    // ---- Step 5 slice 4: welcome overlay state ----
+
+    use tessera_browser::core::settings::{
+        welcome_origin_settings, welcome_preset_settings, BrowserOrigin, FeaturePreset,
+    };
+
+    use super::welcome::{welcome_needed, WelcomeChoice};
+
+    #[test]
+    fn welcome_defaults_hidden_and_rerun_opens_without_changes() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(
+            shell.welcome.is_none(),
+            "no welcome in test shell by default"
+        );
+        let settings_before = shell.settings.clone();
+        let active_before = shell.session.active_space;
+        shell.open_welcome_rerun();
+        assert!(shell.welcome.is_some(), "re-run opens welcome");
+        assert_eq!(
+            shell.settings, settings_before,
+            "opening writes no settings"
+        );
+        assert_eq!(shell.session.active_space, active_before);
+        assert!(
+            !shell.save_due(now_ms()),
+            "opening does not dirty session save"
+        );
+    }
+
+    #[test]
+    fn abandon_welcome_writes_nothing_and_clears_state() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_welcome_rerun();
+        let settings_before = shell.settings.clone();
+        shell.abandon_welcome();
+        assert!(shell.welcome.is_none());
+        assert_eq!(shell.settings, settings_before, "abandon must not persist");
+        assert!(!shell.settings.welcome_completed, "skip leaves flag false");
+        assert!(!shell.save_due(now_ms()), "abandon does not dirty session");
+        assert!(shell.toasts.is_empty(), "abandon shows no toast");
+    }
+
+    #[test]
+    fn apply_welcome_preset_without_store_applies_candidate_and_clears() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.settings.appearance.language = "de".to_owned();
+        shell.open_welcome_rerun();
+        let result = shell.apply_welcome_choice(WelcomeChoice::Preset(FeaturePreset::Calm));
+        assert!(
+            result.is_ok(),
+            "no-store apply succeeds locally: {result:?}"
+        );
+        assert!(shell.welcome.is_none(), "success clears welcome");
+        assert!(shell.settings.welcome_completed);
+        assert_eq!(
+            shell.settings.appearance.language, "de",
+            "user language preserved around seed"
+        );
+        assert_eq!(shell.settings.appearance.density, Density::Compact);
+        assert!(shell.save_due(now_ms() + 500), "apply marks session dirty");
+    }
+
+    #[test]
+    fn apply_welcome_origin_without_store_applies_pack() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.settings.privacy.block_ads_trackers = false;
+        shell.settings.appearance.reduce_motion = true;
+        shell.open_welcome_rerun();
+        let result = shell.apply_welcome_choice(WelcomeChoice::Origin(BrowserOrigin::ArcZen));
+        assert!(result.is_ok(), "{result:?}");
+        assert!(shell.welcome.is_none());
+        assert!(shell.settings.welcome_completed);
+        assert!(
+            shell.settings.privacy.block_ads_trackers,
+            "origin tags blockers on"
+        );
+        assert!(
+            !shell.settings.appearance.reduce_motion,
+            "untagged origin row off"
+        );
+    }
+
+    #[test]
+    fn welcome_candidate_matches_core_helpers() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.settings.appearance.ui_zoom = 1.5;
+        for choice in [
+            WelcomeChoice::Preset(FeaturePreset::Everything),
+            WelcomeChoice::Origin(BrowserOrigin::ChromeEdge),
+        ] {
+            let expected = match choice {
+                WelcomeChoice::Preset(p) => welcome_preset_settings(&shell.settings, p),
+                WelcomeChoice::Origin(o) => welcome_origin_settings(&shell.settings, o),
+            };
+            assert_eq!(shell.welcome_candidate(choice), expected, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn welcome_detail_toggles_only_matching_choice() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_welcome_rerun();
+        let calm = WelcomeChoice::Preset(FeaturePreset::Calm);
+        shell.toggle_welcome_detail(calm);
+        assert_eq!(shell.welcome.as_ref().expect("open").details, Some(calm));
+        shell.toggle_welcome_detail(WelcomeChoice::Origin(BrowserOrigin::ArcZen));
+        assert_eq!(
+            shell.welcome.as_ref().expect("open").details,
+            Some(WelcomeChoice::Origin(BrowserOrigin::ArcZen))
+        );
+        shell.toggle_welcome_detail(WelcomeChoice::Origin(BrowserOrigin::ArcZen));
+        assert_eq!(shell.welcome.as_ref().expect("open").details, None);
+    }
+
+    #[test]
+    fn welcome_needed_predicate_table() {
+        // (existed, notice, completed, store) -> visible at startup
+        assert!(
+            welcome_needed(false, false, false, true),
+            "brand-new install"
+        );
+        assert!(
+            !welcome_needed(true, false, false, true),
+            "existing valid migrates"
+        );
+        assert!(
+            !welcome_needed(true, true, false, true),
+            "corrupt file: notice, no welcome"
+        );
+        assert!(
+            !welcome_needed(false, false, true, true),
+            "already completed"
+        );
+        assert!(
+            !welcome_needed(false, false, false, false),
+            "no store: never"
+        );
+    }
+
+    #[test]
+    fn reconcile_inputs_hide_panes_while_welcome_open() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let (valid, active, panes) = shell.reconcile_inputs();
+        assert!(
+            !valid.is_empty() && active.is_some(),
+            "baseline visible: {valid:?}"
+        );
+        let _ = panes;
+        shell.open_welcome_rerun();
+        let (valid, active, panes) = shell.reconcile_inputs();
+        assert!(!valid.is_empty(), "tabs stay valid (browsers kept alive)");
+        assert!(active.is_none(), "no active CEF tab under overlay");
+        assert!(panes.is_empty(), "no panes while welcome covers page area");
+        // Skip/Esc path must restore the seam (reviewer finding 1):
+        // inputs flip back to a visible active tab after abandon.
+        shell.abandon_welcome();
+        let (_valid, active, _panes) = shell.reconcile_inputs();
+        assert!(active.is_some(), "abandon restores active tab inputs");
     }
 
     #[test]

@@ -1136,18 +1136,27 @@ impl BrowserShell {
                     .child({
                         let fg = theme.foreground;
                         let muted_fg = theme.muted_foreground;
-                        match self.internal_page(self.session.active_url(), cx) {
-                            Some(page) => page,
-                            None => v_flex()
-                                .size_full()
-                                .items_center()
-                                .justify_center()
-                                .gap_2()
-                                .p_4()
-                                .text_color(fg)
-                                .child(div().text_size(px(15.0)).child(title))
-                                .child(div().text_size(px(12.0)).text_color(muted_fg).child(detail))
-                                .into_any_element(),
+                        if self.welcome.is_some() {
+                            self.render_welcome_page(cx).into_any_element()
+                        } else {
+                            match self.internal_page(self.session.active_url(), cx) {
+                                Some(page) => page,
+                                None => v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .p_4()
+                                    .text_color(fg)
+                                    .child(div().text_size(px(15.0)).child(title))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(muted_fg)
+                                            .child(detail),
+                                    )
+                                    .into_any_element(),
+                            }
                         }
                     }),
             )
