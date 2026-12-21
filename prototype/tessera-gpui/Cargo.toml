@@ -20,6 +20,9 @@ crate-type = ["cdylib", "rlib"]
 [features]
 sandbox = ["tessera-browser/sandbox"]
 
+[build-dependencies]
+embed-resource = "=3.0.12"
+
 [dependencies]
 gpui-kit = "1.0.0"
 # Tarn's UI code (copied) calls raw GPUI APIs (svg(), canvas) that
