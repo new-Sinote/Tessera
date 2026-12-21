@@ -69,12 +69,68 @@ actions!(
         GoBack,
         /// Go forward in the active tab's history.
         GoForward,
-        /// Reload the active tab (Ctrl+R).
+        /// Reload the active tab (Ctrl+R / F5).
         ReloadTab,
         /// Toggle the find bar (Ctrl+F).
         ToggleFind,
+        /// Open Settings (Ctrl+,).
+        OpenSettingsAction,
+        /// Previous tab (Ctrl+Shift+Tab).
+        PrevTab,
+        /// Next tab (Ctrl+Tab).
+        NextTab,
+        /// Toggle the active page's bookmark (Ctrl+D).
+        ToggleBookmark,
+        /// Zoom in (Ctrl+=).
+        ZoomIn,
+        /// Zoom out (Ctrl+-).
+        ZoomOut,
+        /// Reset zoom (Ctrl+0).
+        ZoomReset,
+        /// Print the active page (Ctrl+P).
+        PrintPage,
+        /// Open a private tab (Ctrl+Shift+N).
+        NewPrivateWindow,
+        /// Cycle pane focus (F6).
+        CyclePane,
+        /// Close find (Esc while find is open).
+        CloseFindAction,
     ]
 );
+
+/// One ranked command-bar row (Zen palette classes: open tabs
+/// switch, bookmarks/links navigate, history navigates).
+#[derive(Clone, Debug, PartialEq)]
+enum CommandKind {
+    SwitchTab,
+    Bookmark,
+    History,
+    Search,
+}
+
+/// Data for one command-bar row.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // detail/tab_id consumed by the M2 palette render.
+struct CommandRow {
+    kind: CommandKind,
+    title: String,
+    detail: String,
+    /// Navigation URL (empty for SwitchTab rows resolved by id).
+    url: String,
+    /// Tab id for SwitchTab rows.
+    tab_id: Option<u64>,
+}
+
+/// Outcome of a Ctrl+D bookmark toggle (mirrors the egui shell's
+/// user-visible branches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BookmarkToggle {
+    Added,
+    Removed,
+    Skipped,
+    PrivateRefused,
+    NoStore,
+}
 
 /// Sidebar sections for one Space (Echo/Orbit Pinned + Today
 /// model): pinned tab ids first-class at the top, every other tab
@@ -479,7 +535,20 @@ impl BrowserShell {
             KeyBinding::new("ctrl-w", CloseBrowserTab, Some("BrowserShell")),
             KeyBinding::new("ctrl-b", ToggleSidebar, Some("BrowserShell")),
             KeyBinding::new("ctrl-r", ReloadTab, Some("BrowserShell")),
+            KeyBinding::new("f5", ReloadTab, Some("BrowserShell")),
             KeyBinding::new("ctrl-f", ToggleFind, Some("BrowserShell")),
+            KeyBinding::new("escape", CloseFindAction, Some("BrowserShell")),
+            KeyBinding::new("ctrl-,", OpenSettingsAction, Some("BrowserShell")),
+            KeyBinding::new("ctrl-tab", NextTab, Some("BrowserShell")),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, Some("BrowserShell")),
+            KeyBinding::new("ctrl-d", ToggleBookmark, Some("BrowserShell")),
+            KeyBinding::new("ctrl-=", ZoomIn, Some("BrowserShell")),
+            KeyBinding::new("ctrl-+", ZoomIn, Some("BrowserShell")),
+            KeyBinding::new("ctrl--", ZoomOut, Some("BrowserShell")),
+            KeyBinding::new("ctrl-0", ZoomReset, Some("BrowserShell")),
+            KeyBinding::new("ctrl-p", PrintPage, Some("BrowserShell")),
+            KeyBinding::new("ctrl-shift-n", NewPrivateWindow, Some("BrowserShell")),
+            KeyBinding::new("f6", CyclePane, Some("BrowserShell")),
             KeyBinding::new("alt-left", GoBack, Some("BrowserShell")),
             KeyBinding::new("alt-right", GoForward, Some("BrowserShell")),
         ]);
@@ -957,11 +1026,17 @@ impl BrowserShell {
                     self.sync_omnibox_to_active_tab(window, cx);
                 }
             }
-            ShellShortcut::ZoomIn
-            | ShellShortcut::ZoomOut
-            | ShellShortcut::ZoomReset
-            | ShellShortcut::Print => {
-                eprintln!("tessera-gpui-spike: shortcut {shortcut:?} has no spike surface yet");
+            ShellShortcut::ZoomIn => {
+                self.adjust_zoom(true);
+            }
+            ShellShortcut::ZoomOut => {
+                self.adjust_zoom(false);
+            }
+            ShellShortcut::ZoomReset => {
+                self.reset_zoom();
+            }
+            ShellShortcut::Print => {
+                self.print_active();
             }
         }
         cx.notify();
@@ -1247,34 +1322,181 @@ impl BrowserShell {
     /// shared `omnibox_suggestions` contract), then other open
     /// tabs. Empty while editing nothing or on a private tab.
     fn current_suggestions(&self, query: &str) -> Vec<tessera_browser::core::OmniboxSuggestion> {
-        if query.trim().is_empty() || self.session.active_tab().is_some_and(|tab| tab.private) {
+        self.command_rows(query)
+            .into_iter()
+            .filter_map(|row| match row.kind {
+                CommandKind::Search => None,
+                _ => Some(tessera_browser::core::OmniboxSuggestion {
+                    insert: row.url.clone(),
+                    title: row.title.clone(),
+                    kind: match row.kind {
+                        CommandKind::SwitchTab => "tab",
+                        CommandKind::Bookmark => "bookmark",
+                        CommandKind::History => "history",
+                        CommandKind::Search => "search",
+                    },
+                }),
+            })
+            .take(6)
+            .collect()
+    }
+
+    /// Zen command-bar ranking for `query`: open tabs first
+    /// ("Switch to Tab"), then bookmarks, then history, then the
+    /// search fallback. Private tabs suppress stored-data rows
+    /// (F21 rule) and never produce history/bookmark rows.
+    fn command_rows(&self, query: &str) -> Vec<CommandRow> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
             return Vec::new();
         }
-        let mut out = omnibox_suggestions(
-            query,
-            &self.suggestion_visits,
-            &self.suggestion_bookmarks,
-            6,
-        );
-        let needle = query.trim().to_ascii_lowercase();
-        let mut seen: HashSet<String> = out.iter().map(|s| s.insert.clone()).collect();
+        let private = self.session.active_tab().is_some_and(|t| t.private);
+        let mut rows: Vec<CommandRow> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        // 1. Open tabs (all spaces) — switching beats duplicating.
         for space in &self.session.spaces {
             for tab in &space.tabs {
-                if out.len() >= 6 {
-                    return out;
-                }
                 let matches = tab.url.to_ascii_lowercase().contains(&needle)
                     || tab.title.to_ascii_lowercase().contains(&needle);
                 if matches && seen.insert(tab.url.clone()) {
-                    out.push(tessera_browser::core::OmniboxSuggestion {
-                        insert: tab.url.clone(),
+                    rows.push(CommandRow {
+                        kind: CommandKind::SwitchTab,
                         title: tab.title.clone(),
-                        kind: "tab",
+                        detail: tessera_browser::core::host_of(&tab.url),
+                        url: tab.url.clone(),
+                        tab_id: Some(tab.id),
                     });
                 }
             }
         }
-        out
+        if !private {
+            // 2+3. Bookmarks, then history (shared ranking helper).
+            for s in omnibox_suggestions(
+                query,
+                &self.suggestion_visits,
+                &self.suggestion_bookmarks,
+                8,
+            ) {
+                if !seen.insert(s.insert.clone()) {
+                    continue;
+                }
+                rows.push(CommandRow {
+                    kind: if s.kind == "bookmark" {
+                        CommandKind::Bookmark
+                    } else {
+                        CommandKind::History
+                    },
+                    title: s.title.clone(),
+                    detail: tessera_browser::core::host_of(&s.insert),
+                    url: s.insert.clone(),
+                    tab_id: None,
+                });
+            }
+        }
+        // 4. Search fallback.
+        rows.push(CommandRow {
+            kind: CommandKind::Search,
+            title: format!("Search for \"{}\"", query.trim()),
+            detail: "Search".to_owned(),
+            url: query.trim().to_owned(),
+            tab_id: None,
+        });
+        rows
+    }
+
+    /// Ctrl+=/- on web tabs (egui `adjust_zoom` parity): steps the
+    /// active tab's zoom level and marks the session dirty.
+    /// Returns false on internal tabs / no active tab.
+    pub fn adjust_zoom(&mut self, increase: bool) -> bool {
+        let Some(tab) = self.session.active_tab_mut() else {
+            return false;
+        };
+        if Engine::is_internal(&tab.url) {
+            return false;
+        }
+        tab.zoom_level = tessera_browser::core::zoom_step_level(tab.zoom_level, increase);
+        let level = tab.zoom_level;
+        let percent = tessera_browser::core::zoom_percent_for_level(level);
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.show_toast(format!("Zoom {percent:.0}%"));
+        if let Some(engine) = &mut self.engine {
+            engine.set_zoom_active(level);
+        }
+        true
+    }
+
+    /// Ctrl+0: reset the active tab's zoom to 100%.
+    pub fn reset_zoom(&mut self) -> bool {
+        let Some(tab) = self.session.active_tab_mut() else {
+            return false;
+        };
+        if Engine::is_internal(&tab.url) {
+            return false;
+        }
+        tab.zoom_level = 0.0;
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.show_toast("Zoom 100%".to_owned());
+        if let Some(engine) = &mut self.engine {
+            engine.set_zoom_active(0.0);
+        }
+        true
+    }
+
+    /// Ctrl+D: add/remove the active page's bookmark (egui
+    /// `toggle_bookmark_active` parity, store-backed).
+    pub fn toggle_bookmark_active(&mut self) -> BookmarkToggle {
+        let Some(tab) = self.session.active_tab().cloned() else {
+            return BookmarkToggle::Skipped;
+        };
+        if tab.url.starts_with("tessera://") || tab.url.is_empty() || tab.url == "about:blank" {
+            return BookmarkToggle::Skipped;
+        }
+        if tab.private {
+            self.show_toast("Private tabs are not bookmarked.".to_owned());
+            return BookmarkToggle::PrivateRefused;
+        }
+        let Some(store) = self.profile.as_mut() else {
+            self.show_toast("Bookmarks unavailable (profile database failed to open).".to_owned());
+            return BookmarkToggle::NoStore;
+        };
+        let existing = store.list_bookmarks().ok().and_then(|list| {
+            list.iter()
+                .find(|b| tessera_browser::engine::same_url(&b.url, &tab.url))
+                .map(|b| b.url.clone())
+        });
+        if let Some(url) = existing {
+            match store.remove_bookmark(&url) {
+                Ok(_) => {
+                    self.show_toast(format!("Removed bookmark: {}", tab.title));
+                    BookmarkToggle::Removed
+                }
+                Err(_) => BookmarkToggle::Skipped,
+            }
+        } else {
+            match store.add_bookmark(&tab.url, &tab.title, now_ms()) {
+                Ok(_) => {
+                    self.show_toast(format!("Bookmarked: {}", tab.title));
+                    self.refresh_suggestions();
+                    BookmarkToggle::Added
+                }
+                Err(_) => BookmarkToggle::Skipped,
+            }
+        }
+    }
+
+    /// Ctrl+P: print the active web page (honest toast when the
+    /// engine has nothing printable).
+    pub fn print_active(&mut self) -> bool {
+        if Engine::is_internal(self.session.active_url()) {
+            return false;
+        }
+        let printed = self.engine.as_mut().is_some_and(|e| e.print_active());
+        if !printed {
+            self.show_toast("Nothing to print yet.".to_owned());
+        }
+        printed
     }
 
     /// Shows a toast strip (Orbit pattern). Toasts stack newest
@@ -2622,6 +2844,84 @@ impl Render for BrowserShell {
             .on_action(cx.listener(|this, _: &ToggleFind, window, cx| {
                 this.toggle_find(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenSettingsAction, window, cx| {
+                let was_editing = this.omnibox_editing;
+                this.session
+                    .navigate_active("tessera://settings".to_owned());
+                if was_editing {
+                    this.leave_omnibox(window, cx);
+                }
+                this.reconcile_engine();
+                this.sync_omnibox_to_active_tab(window, cx);
+                this.sync_engine_host_focus();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+                this.session.cycle_tab(false);
+                let now = now_ms();
+                this.mark_session_dirty(now);
+                this.reconcile_engine();
+                this.sync_omnibox_to_active_tab(window, cx);
+                this.sync_engine_host_focus();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.session.cycle_tab(true);
+                let now = now_ms();
+                this.mark_session_dirty(now);
+                this.reconcile_engine();
+                this.sync_omnibox_to_active_tab(window, cx);
+                this.sync_engine_host_focus();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBookmark, _window, cx| {
+                this.toggle_bookmark_active();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _window, cx| {
+                this.adjust_zoom(true);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _window, cx| {
+                this.adjust_zoom(false);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _window, cx| {
+                this.reset_zoom();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PrintPage, _window, cx| {
+                this.print_active();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NewPrivateWindow, window, cx| {
+                let was_editing = this.omnibox_editing;
+                this.new_private_tab();
+                this.sync_omnibox_to_active_tab(window, cx);
+                if was_editing {
+                    this.leave_omnibox(window, cx);
+                }
+                this.sync_engine_host_focus();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CyclePane, window, cx| {
+                if this.focus.owner == FocusOwner::Chrome {
+                    this.focus.page_clicked();
+                    if let Some(engine) = &mut this.engine {
+                        engine.restore_page_focus();
+                    }
+                    this.focus_root(window, cx);
+                    this.sync_engine_focus(false);
+                } else {
+                    this.focus_omnibox(window, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseFindAction, window, cx| {
+                if this.find_visible {
+                    this.close_find(window, cx);
+                }
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -3169,6 +3469,88 @@ mod tests {
         let mut shell = BrowserShell::new_for_test(Session::starter());
         shell.new_private_tab();
         assert!(!shell.save_due(10_000), "private tabs are never persisted");
+    }
+
+    #[test]
+    fn command_rows_rank_tabs_before_bookmarks_and_history() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.suggestion_bookmarks = vec![Bookmark {
+            url: "https://rust-book.example/guide".to_owned(),
+            title: "Rust Guide".to_owned(),
+            created_at_ms: 1,
+            folder_id: None,
+        }];
+        shell.suggestion_visits = vec![Visit {
+            url: "https://visit.example/rust-book".to_owned(),
+            title: "Rust Book".to_owned(),
+            visited_at_ms: 2,
+        }];
+        // An open tab matching the query must outrank store hits.
+        let tab_id = shell.new_tab();
+        let _ = tab_id;
+        assert!(shell.submit_omnibox_text("https://rust-book.example/open"));
+        let rows = shell.command_rows("rust-book");
+        assert!(!rows.is_empty(), "rows produced: {rows:?}");
+        assert_eq!(
+            rows[0].kind,
+            CommandKind::SwitchTab,
+            "open tabs rank first (Zen Switch to Tab)"
+        );
+        assert!(
+            rows.iter().any(|r| r.kind == CommandKind::Bookmark),
+            "bookmark rows present"
+        );
+        assert!(
+            rows.iter().any(|r| r.kind == CommandKind::History),
+            "history rows present"
+        );
+    }
+
+    #[test]
+    fn command_rows_suppress_history_on_private_tabs() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.suggestion_visits = vec![Visit {
+            url: "https://visit.example/rust-book".to_owned(),
+            title: "Rust Book".to_owned(),
+            visited_at_ms: 1,
+        }];
+        shell.new_private_tab();
+        let rows = shell.command_rows("rust-book");
+        assert!(
+            rows.iter()
+                .all(|r| r.kind != CommandKind::History && r.kind != CommandKind::Bookmark),
+            "private queries never touch stored data: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_steps_and_resets_on_web_tabs_only() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        // Starter active tab is internal (tessera://newtab): no-op.
+        assert!(!shell.adjust_zoom(true));
+        assert!(shell.submit_omnibox_text("https://example.com"));
+        assert!(shell.adjust_zoom(true));
+        let level = shell.session.active_tab().expect("tab").zoom_level;
+        assert_eq!(
+            tessera_browser::core::zoom_percent_for_level(level),
+            110.0,
+            "first step up from 100% is 110%"
+        );
+        assert!(shell.reset_zoom());
+        assert_eq!(shell.session.active_tab().expect("tab").zoom_level, 0.0);
+    }
+
+    #[test]
+    fn toggle_bookmark_refuses_internal_and_private() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        // Internal tab: silent no-op.
+        assert_eq!(shell.toggle_bookmark_active(), BookmarkToggle::Skipped);
+        shell.new_private_tab();
+        assert!(shell.submit_omnibox_text("https://example.com"));
+        assert_eq!(
+            shell.toggle_bookmark_active(),
+            BookmarkToggle::PrivateRefused
+        );
     }
 
     #[test]
