@@ -11,10 +11,10 @@ disagree, current code and Git win.
 - Working branch: `agent/overnight-2026-12-20`.
 - `main` is at `2354711` (unchanged). The agent branch carries the
   overnight queue slices A–D committed and pushed.
-- Last full Rust gate: browser 209/209, GPUI 96/96 (Slices C+D+E,
+- Last full Rust gate: browser 211/211, GPUI 100/100 (Slices A–G,
   2026-12-22), fmt/clippy clean, plain + sandbox release builds and
-  bundle assembly passed. Rerun the gate before citing counts after the
-  next code change.
+  bundle assembly passed; in-repo E2E harness 21/21 live. Rerun the
+  gate before citing counts after the next code change.
 - Two untracked research files may exist locally
   (`docs/research/GUI_FRAMEWORK_COMPARISON.md`,
   `docs/research/PAINT_PATH_COMPARISON.md`); they are not part of the
@@ -110,12 +110,20 @@ Build a calm, fast, private Windows desktop browser in Rust:
 - Tracking parameters are stripped in shell submission and pre-request in
   CEF `on_before_browse` for main-frame http(s) navigations. Private tabs,
   non-http(s) URLs, POSTs, and Shields-exempt hosts are not rewritten.
-- Per-site Shields overrides persist in schema v8 and the startup snapshot is
-  handed to CEF. Only the parameter-stripping exemption layer is enforced
-  today; there is no Shields UI and the other layer toggles/enforcement are
-  not wired yet.
-- CEF request contexts separate cookie/storage by Space. Per-Space
-  permission-host scoping is not yet wired into production GPUI/CEF paths.
+- Per-site Shields (Slice F4): Settings → Privacy panel toggles five
+  enforced layers per active host (ads/trackers, 3P cookies, referrer
+  trimming, WebRTC relay-only, param stripping) persisted in schema v8
+  and pushed to the engine snapshot. Cosmetic filtering is honestly
+  reported as not implemented (no selector engine, no toggle).
+- CEF request contexts separate cookie/storage by Space. Permission
+  decisions persist Space-scoped (`permission_db_host`) and auto-answer;
+  "Forget this site" clears scoped cookies/cache/decisions/history
+  (Slice F3). Private tabs never persist decisions (F21).
+- Clean copy-link is live (F1): context-menu Copy link and
+  Ctrl+Shift+C copy tracking-stripped URLs (private/exempt verbatim).
+- Letterbox viewport (F2): `privacy.letterbox_viewport` (default off,
+  Privacy-First preset) snaps pane rects to 200px steps.
+- HTTPS-first exempts loopback hosts (localhost, 127.0.0.0/8, ::1).
 - DPAPI-sealed credential vault with Windows Hello consent gate, exact-origin
   matching, HTTP-auth support, saved-sign-ins UI, CSV import/export, and a
   password generator. In-page autofill UI and save-on-submit capture are not
@@ -142,15 +150,9 @@ Build a calm, fast, private Windows desktop browser in Rust:
   for the borderless window were screenshot-verified once (opaque backdrop,
   sidebar visible); sidebar-hidden strip, maximized clipping, snap popup,
   and mica/mica-alt contrast remain follow-up live checks.
-- Live copy-clean-link clipboard path; the cleaning helper is tested, but
-  CEF context-menu CopyLink currently cancels.
-- Letterboxed viewport; `engine/geometry.rs` contains the pure helper only.
-- Shields layer UI and enforcement beyond parameter stripping.
-- Complete `tessera://engine` diagnostics (CEF/Chromium version and age,
-  sandbox/GPU state, active preset/feature count, endpoint inventory, and
-  explicit honesty notes).
-- Permission-host Space scoping in production paths and the hardcoded
-  `ClearSiteDataTask` names.
+- Cosmetic filtering (no selector engine; Shields layer reported as
+  not implemented, no toggle offered).
+- Drag-over highlight on footer dots while filing a tab (drop works).
 - Horizontal tab bar and Glance/peek.
 - In-page autofill UI/capture, WebAuthn/passkeys, extensions, Widevine,
   multi-window, installer/updater, screen-reader page tree, and AI features.
