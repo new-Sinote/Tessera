@@ -134,6 +134,7 @@ pub(crate) enum SettingsSection {
     Performance,
     Privacy,
     Features,
+    Spaces,
     Extensions,
     Engine,
     About,
@@ -146,7 +147,7 @@ impl SettingsSection {
             Self::Appearance => "appearance",
             Self::Performance => "performance",
             Self::Privacy => "privacy",
-            Self::Features | Self::Extensions | Self::Engine | Self::About => "",
+            Self::Features | Self::Spaces | Self::Extensions | Self::Engine | Self::About => "",
         }
     }
     fn label(self) -> &'static str {
@@ -155,11 +156,23 @@ impl SettingsSection {
             Self::Performance => "Performance",
             Self::Privacy => "Privacy",
             Self::Features => "Features",
+            Self::Spaces => "Spaces",
             Self::Extensions => "Extensions",
             Self::Engine => "Engine",
             Self::About => "About",
         }
     }
+}
+
+/// Step 5 slice 6: which Space editor (if any) is open in
+/// Settings → Spaces. Pure state; the Input entity is a thin view.
+/// Keyed by stable Space id (F1), never by row index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpaceEditor {
+    None,
+    Create,
+    Rename(u64),
+    DeleteConfirm(u64),
 }
 
 /// Outcome of a Ctrl+D bookmark toggle (mirrors the egui shell's
@@ -891,6 +904,10 @@ pub struct BrowserShell {
     catalog_query: String,
     catalog_input: Option<Entity<InputState>>,
     _catalog_subscription: Option<Subscription>,
+    /// Step 5 slice 6: Spaces editor state + name input entity.
+    space_editor_state: SpaceEditor,
+    space_input: Option<Entity<InputState>>,
+    _space_subscription: Option<Subscription>,
     /// Prompt text entry (M4): typed `prompt()` answer, `None`
     /// until the user types (falls back to the dialog default).
     prompt_text: Option<String>,
@@ -949,6 +966,7 @@ impl BrowserShell {
         let omnibox = cx.new(|cx| InputState::new(window, cx));
         let find_input = cx.new(|cx| InputState::new(window, cx));
         let catalog_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search features"));
+        let space_input = cx.new(|cx| InputState::new(window, cx).placeholder("Space name"));
         let initial_url = session.active_url().to_owned();
 
         cx.bind_keys([
@@ -1016,6 +1034,30 @@ impl BrowserShell {
                 cx.notify();
             },
         );
+
+        // Space name input: Enter submits the open editor (the
+        // decision stays in the pure create/rename wrappers).
+        let space_subscription =
+            cx.subscribe_in(&space_input, window, |this, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = this
+                        .space_input
+                        .as_ref()
+                        .map_or_else(String::new, |input| input.read(cx).value().to_string());
+                    let submitted = this.submit_space_editor(&text);
+                    if submitted || this.space_editor() == SpaceEditor::None {
+                        // Editor unmounted the focused Input; hand
+                        // focus back to root (omnibox Enter pattern)
+                        // or shell keybindings die until a click.
+                        this.focus_root(window, cx);
+                        this.sync_engine_focus(false);
+                    }
+                    if submitted {
+                        this.sync_space_after_editor(window, cx);
+                    }
+                }
+                cx.notify();
+            });
 
         let subscription = cx.subscribe_in(&omnibox, window, |this, _input, event, window, cx| {
             match event {
@@ -1087,6 +1129,9 @@ impl BrowserShell {
             catalog_query: String::new(),
             catalog_input: Some(catalog_input.clone()),
             _catalog_subscription: Some(catalog_subscription),
+            space_editor_state: SpaceEditor::None,
+            space_input: Some(space_input.clone()),
+            _space_subscription: Some(space_subscription),
             prompt_text: None,
             prompt_input: Some(cx.new(|cx| InputState::new(window, cx))),
             _prompt_subscription: None,
@@ -1157,6 +1202,9 @@ impl BrowserShell {
             catalog_query: String::new(),
             catalog_input: None,
             _catalog_subscription: None,
+            space_editor_state: SpaceEditor::None,
+            space_input: None,
+            _space_subscription: None,
             prompt_text: None,
             prompt_input: None,
             _prompt_subscription: None,
@@ -1394,6 +1442,137 @@ impl BrowserShell {
                 Ok(format!("Preset applied: {}", preset.name()))
             }
         }
+    }
+
+    // ---- Step 5 slice 6: Space management (pure wrappers) ----
+
+    pub(crate) fn space_editor(&self) -> SpaceEditor {
+        self.space_editor_state
+    }
+
+    pub(crate) fn open_space_create(&mut self) {
+        self.space_editor_state = SpaceEditor::Create;
+    }
+
+    pub(crate) fn open_space_rename(&mut self, index: usize) {
+        if let Some(space) = self.session.spaces.get(index) {
+            self.space_editor_state = SpaceEditor::Rename(space.id);
+        }
+    }
+
+    pub(crate) fn open_space_delete_confirm(&mut self, index: usize) {
+        if self.session.spaces.len() > 1 {
+            if let Some(space) = self.session.spaces.get(index) {
+                self.space_editor_state = SpaceEditor::DeleteConfirm(space.id);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_space_editor(&mut self) {
+        self.space_editor_state = SpaceEditor::None;
+    }
+
+    /// Resolves the editor's Space id to a live index (`None` when
+    /// the Space no longer exists — editor renders nothing then).
+    fn editor_space_index(&self) -> Option<usize> {
+        let id = match self.space_editor_state {
+            SpaceEditor::Rename(id) | SpaceEditor::DeleteConfirm(id) => id,
+            SpaceEditor::None | SpaceEditor::Create => return None,
+        };
+        self.session.spaces.iter().position(|space| space.id == id)
+    }
+
+    /// Single submit path for Enter + button (toast lives here).
+    /// Returns true when the editor completed (and unmounted).
+    pub(crate) fn submit_space_editor(&mut self, text: &str) -> bool {
+        let (ok, toast) = match self.space_editor_state {
+            SpaceEditor::Create => (self.create_space_named(text), "Space created"),
+            SpaceEditor::Rename(_) => match self.editor_space_index() {
+                Some(index) => (self.rename_space_at(index, text), "Space renamed"),
+                None => (false, ""),
+            },
+            SpaceEditor::None | SpaceEditor::DeleteConfirm(_) => (false, ""),
+        };
+        if ok {
+            self.show_toast(toast.to_owned());
+        }
+        ok
+    }
+
+    /// Post-editor seam sync for create/delete paths that changed
+    /// the active tab: omnibox follows + host focus reasserts.
+    fn sync_space_after_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_omnibox_to_active_tab(window, cx);
+        self.sync_engine_host_focus();
+    }
+
+    /// Seeds + focuses the shared Space name input for the open
+    /// editor (rename prefill = current name; create = empty).
+    /// Without this the field would keep the previous editor's
+    /// text and an untouched submit would silently mis-rename.
+    pub(crate) fn seed_space_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = match self.space_editor_state {
+            SpaceEditor::Create => String::new(),
+            SpaceEditor::Rename(_) => match self.editor_space_index() {
+                Some(index) => self.session.spaces[index].name.clone(),
+                None => String::new(),
+            },
+            SpaceEditor::None | SpaceEditor::DeleteConfirm(_) => return,
+        };
+        if let Some(input) = &self.space_input {
+            input.clone().update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+                state.focus(window, cx);
+            });
+        }
+    }
+
+    /// Marks the session dirty even when the active tab is private
+    /// (Space metadata edits only; `serialize_session` still filters
+    /// private tabs out of the blob, F21). Used by Space mgmt so a
+    /// rename/delete from a private settings tab is not dropped.
+    fn mark_session_dirty_forced(&mut self, now: i64) {
+        self.saver.mark_dirty(now);
+    }
+
+    /// Creates a Space from the editor name, selects it, clears the
+    /// editor, and marks the session dirty. Blank/cap returns false
+    /// with no mutation (editor stays open for correction).
+    pub(crate) fn create_space_named(&mut self, name: &str) -> bool {
+        let Some(index) = self.session.create_space(name) else {
+            return false;
+        };
+        self.session.switch_space(index);
+        self.space_editor_state = SpaceEditor::None;
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.reconcile_engine();
+        true
+    }
+
+    /// Renames a Space by index (id stable; core trims/rejects blank).
+    pub(crate) fn rename_space_at(&mut self, index: usize, name: &str) -> bool {
+        if !self.session.rename_space(index, name) {
+            return false;
+        }
+        self.space_editor_state = SpaceEditor::None;
+        let now = now_ms();
+        self.mark_session_dirty_forced(now);
+        true
+    }
+
+    /// Deletes a Space (core guards last-space/split/active). The
+    /// editor clears only on success; engine reconcile drops the
+    /// removed tabs' browsers through the valid-tabs diff.
+    pub(crate) fn delete_space_at(&mut self, index: usize) -> bool {
+        if !self.session.delete_space(index) {
+            return false;
+        }
+        self.space_editor_state = SpaceEditor::None;
+        let now = now_ms();
+        self.mark_session_dirty_forced(now);
+        self.reconcile_engine();
+        true
     }
 
     /// Resets one section to defaults (others untouched).
@@ -3274,6 +3453,167 @@ mod tests {
         assert!(shell.catalog_rows("zzz-no-match").is_empty());
         shell.set_catalog_query("privacy");
         assert!(!shell.catalog_rows(&shell.catalog_query).is_empty());
+    }
+
+    // ---- Step 5 slice 6: Space management decisions ----
+
+    #[test]
+    fn spaces_section_switches() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.open_settings_section(SettingsSection::Spaces));
+        assert_eq!(shell.settings_section, SettingsSection::Spaces);
+        assert_eq!(shell.space_editor(), SpaceEditor::None);
+    }
+
+    #[test]
+    fn create_space_named_adds_selects_and_marks_dirty() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_space_create();
+        assert_eq!(shell.space_editor(), SpaceEditor::Create);
+        assert_eq!(shell.session.spaces.len(), 3);
+        assert!(shell.create_space_named("  Deep Work  "));
+        assert_eq!(shell.session.spaces.len(), 4);
+        let created = shell.session.spaces.last().expect("created");
+        assert_eq!(created.name, "Deep Work");
+        assert_eq!(created.tabs.len(), 1, "seed tab present");
+        assert_eq!(
+            shell.session.active_space,
+            shell.session.spaces.len() - 1,
+            "new Space selected"
+        );
+        assert_eq!(shell.space_editor(), SpaceEditor::None, "editor cleared");
+        assert!(shell.save_due(now_ms() + 500), "create marks dirty");
+        // Blank name fails closed without mutation.
+        let count = shell.session.spaces.len();
+        assert!(!shell.create_space_named("   "));
+        assert_eq!(shell.session.spaces.len(), count);
+    }
+
+    #[test]
+    fn rename_space_at_keeps_id_and_rejects_blank() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let id_before = shell.session.spaces[1].id;
+        shell.open_space_rename(1);
+        assert_eq!(shell.space_editor(), SpaceEditor::Rename(id_before));
+        assert!(shell.rename_space_at(1, "Archive"));
+        assert_eq!(shell.session.spaces[1].name, "Archive");
+        assert_eq!(
+            shell.session.spaces[1].id, id_before,
+            "id stable across rename"
+        );
+        assert_eq!(shell.space_editor(), SpaceEditor::None);
+        assert!(!shell.rename_space_at(1, "  "), "blank rejected");
+        assert!(!shell.rename_space_at(99, "Nope"), "missing rejected");
+    }
+
+    #[test]
+    fn delete_space_at_guards_last_and_clears_editor() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let third_id = shell.session.spaces[2].id;
+        shell.open_space_delete_confirm(2);
+        assert_eq!(shell.space_editor(), SpaceEditor::DeleteConfirm(third_id));
+        assert!(shell.delete_space_at(2));
+        assert_eq!(shell.session.spaces.len(), 2);
+        assert_eq!(shell.space_editor(), SpaceEditor::None);
+        assert!(shell.delete_space_at(0));
+        assert_eq!(shell.session.spaces.len(), 1);
+        assert!(!shell.delete_space_at(0), "last Space refused");
+        assert_eq!(shell.session.spaces.len(), 1);
+        assert!(shell.save_due(now_ms() + 500));
+    }
+
+    #[test]
+    fn cancel_space_editor_clears_without_changes() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_space_create();
+        let before = shell.session.clone();
+        shell.cancel_space_editor();
+        assert_eq!(shell.space_editor(), SpaceEditor::None);
+        assert_eq!(shell.session, before);
+    }
+
+    #[test]
+    fn failed_delete_keeps_confirm_editor_open() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        // Down to one Space, then confirm-delete must stay open on failure.
+        assert!(shell.delete_space_at(2));
+        assert!(shell.delete_space_at(1));
+        assert_eq!(shell.session.spaces.len(), 1);
+        // Direct core-shaped attempt via wrapper on the last Space:
+        let only_id = shell.session.spaces[0].id;
+        shell.space_editor_state = SpaceEditor::DeleteConfirm(only_id);
+        assert!(!shell.delete_space_at(0), "last Space refused");
+        assert_eq!(
+            shell.space_editor(),
+            SpaceEditor::DeleteConfirm(only_id),
+            "failed delete keeps the confirm open"
+        );
+    }
+
+    #[test]
+    fn open_editors_guard_invalid_indices() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_space_rename(99);
+        assert_eq!(shell.space_editor(), SpaceEditor::None);
+        shell.open_space_delete_confirm(99);
+        assert_eq!(shell.space_editor(), SpaceEditor::None);
+        // Single-Space shell: delete confirm never opens.
+        assert!(shell.delete_space_at(2));
+        assert!(shell.delete_space_at(1));
+        shell.open_space_delete_confirm(0);
+        assert_eq!(shell.space_editor(), SpaceEditor::None);
+    }
+
+    #[test]
+    fn submit_space_editor_routes_create_and_rename() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_space_create();
+        assert!(shell.submit_space_editor("Via Submit"));
+        assert_eq!(shell.session.spaces.len(), 4);
+        assert_eq!(shell.space_editor(), SpaceEditor::None);
+        assert_eq!(
+            shell.toasts.back().map(String::as_str),
+            Some("Space created")
+        );
+        // Blank submit on a fresh editor: fails, stays open, no toast.
+        shell.open_space_create();
+        let toasts_before = shell.toasts.len();
+        assert!(!shell.submit_space_editor("   "));
+        assert_eq!(shell.space_editor(), SpaceEditor::Create);
+        assert_eq!(shell.toasts.len(), toasts_before);
+        shell.cancel_space_editor();
+        let index = shell.session.spaces.len() - 1;
+        let id = shell.session.spaces[index].id;
+        shell.open_space_rename(index);
+        assert_eq!(shell.space_editor(), SpaceEditor::Rename(id));
+        assert!(shell.submit_space_editor("Renamed Via Submit"));
+        assert_eq!(shell.session.spaces[index].name, "Renamed Via Submit");
+        assert_eq!(
+            shell.toasts.back().map(String::as_str),
+            Some("Space renamed")
+        );
+    }
+
+    #[test]
+    fn space_metadata_edits_mark_dirty_from_private_active_tab() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.new_private_tab();
+        assert!(
+            shell.session.active_tab().is_some_and(|tab| tab.private),
+            "precondition: private tab active"
+        );
+        // Plain dirty-marking is suppressed on private tabs...
+        shell.mark_session_dirty(now_ms());
+        assert!(
+            !shell.save_due(now_ms() + 500),
+            "private tab path suppresses"
+        );
+        // ...but Space metadata edits must still persist.
+        assert!(shell.rename_space_at(1, "Still Saved"));
+        assert!(shell.save_due(now_ms() + 500), "rename marks dirty forced");
+        shell.saver.clear();
+        assert!(shell.delete_space_at(1));
+        assert!(shell.save_due(now_ms() + 500), "delete marks dirty forced");
     }
 
     #[test]

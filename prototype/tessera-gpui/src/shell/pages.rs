@@ -56,6 +56,7 @@ impl BrowserShell {
             SettingsSection::Performance,
             SettingsSection::Privacy,
             SettingsSection::Features,
+            SettingsSection::Spaces,
             SettingsSection::Extensions,
             SettingsSection::Engine,
             SettingsSection::About,
@@ -73,8 +74,21 @@ impl BrowserShell {
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     })
                     .hover(|style| style.bg(theme.sidebar_accent))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.open_settings_section(section);
+                    .on_click(cx.listener(move |this, _e, window, cx| {
+                        let leaving_spaces_with_input = this.settings_section
+                            == SettingsSection::Spaces
+                            && matches!(
+                                this.space_editor(),
+                                super::SpaceEditor::Create | super::SpaceEditor::Rename(_)
+                            );
+                        let target = section;
+                        this.open_settings_section(target);
+                        if leaving_spaces_with_input && target != SettingsSection::Spaces {
+                            // Editor view unmounts the focused name
+                            // Input; restore root focus.
+                            this.focus_root(window, cx);
+                            this.sync_engine_focus(false);
+                        }
                         cx.notify();
                     }))
                     .child(section.label()),
@@ -454,6 +468,7 @@ impl BrowserShell {
                 body.into_any_element()
             }
             SettingsSection::Features => self.render_feature_catalog(cx).into_any_element(),
+            SettingsSection::Spaces => self.render_spaces_settings(cx).into_any_element(),
             SettingsSection::Extensions => v_flex()
                 .gap_2()
                 .child(
@@ -669,6 +684,288 @@ impl BrowserShell {
                 .child("Re-run Welcome"),
         );
         body
+    }
+
+    /// Step 5 slice 6: Settings → Spaces management. One shared
+    /// name input for create/rename; delete is an inline confirm
+    /// naming the Space (no modal primitive exists). The last
+    /// Space cannot be deleted (core guard + hidden button).
+    fn render_spaces_settings(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let mut body = v_flex()
+            .id("spaces-settings-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Spaces"),
+            )
+            .child(div().text_size(px(12.0)).text_color(muted).child(
+                "Spaces keep separate tabs. Renaming is free — storage keys \
+                         follow the stable Space id.",
+            ));
+        // Editor views (create/rename share the name input).
+        match self.space_editor() {
+            super::SpaceEditor::Create => {
+                body = body.child(self.space_name_editor(cx, "Create Space"));
+            }
+            super::SpaceEditor::Rename(space_id) => {
+                if self.session.spaces.iter().any(|space| space.id == space_id) {
+                    body = body.child(self.space_name_editor(cx, "Rename Space"));
+                }
+            }
+            super::SpaceEditor::DeleteConfirm(space_id) => {
+                if let Some(index) = self
+                    .session
+                    .spaces
+                    .iter()
+                    .position(|space| space.id == space_id)
+                {
+                    let name = self.session.spaces[index].name.clone();
+                    body = body.child(
+                        v_flex()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(crate::theme::RADIUS_PANEL))
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(div().child(format!(
+                                "Delete Space “{name}”? Its tabs close; cached pages, \
+                                 permissions, and history rows are not erased."
+                            )))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("space-delete-confirm")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(theme.sidebar_accent))
+                                            .on_click(cx.listener(move |this, _e, window, cx| {
+                                                if this.delete_space_at(index) {
+                                                    this.show_toast("Space deleted".to_owned());
+                                                    this.focus_root(window, cx);
+                                                    this.sync_space_after_editor(window, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(format!("Delete “{name}”")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("space-delete-cancel")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(theme.sidebar_accent))
+                                            .on_click(cx.listener(move |this, _e, window, cx| {
+                                                this.cancel_space_editor();
+                                                this.focus_root(window, cx);
+                                                this.sync_engine_focus(false);
+                                                cx.notify();
+                                            }))
+                                            .child("Cancel"),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            super::SpaceEditor::None => {}
+        }
+        // Create entry point (hidden at the restore-safe cap).
+        if self.space_editor() == super::SpaceEditor::None
+            && self.session.spaces.len() < tessera_browser::core::MAX_SPACES
+        {
+            body = body.child(
+                div()
+                    .id("space-create-open")
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _e, window, cx| {
+                        this.open_space_create();
+                        this.seed_space_input(window, cx);
+                        cx.notify();
+                    }))
+                    .child("New Space"),
+            );
+        }
+        // Space rows.
+        let can_delete = self.session.spaces.len() > 1;
+        for (index, space) in self.session.spaces.iter().enumerate() {
+            let is_active = index == self.session.active_space;
+            let mut row = h_flex().items_center().gap_2().px_2().py_1();
+            let mut dot = crate::theme::space_dot(space.color);
+            if !is_active {
+                dot.a *= 0.45;
+            }
+            row = row
+                .child(div().size(px(8.0)).rounded_full().bg(dot).flex_none())
+                .child(div().flex_1().min_w_0().child(div().child(format!(
+                    "{}{}",
+                    space.name,
+                    if is_active { " (active)" } else { "" }
+                ))))
+                .child(div().text_size(px(12.0)).text_color(muted).child(
+                    if space.tabs.len() == 1 {
+                        "1 tab".to_owned()
+                    } else {
+                        format!("{} tabs", space.tabs.len())
+                    },
+                ))
+                .child(
+                    div()
+                        .id(format!("space-rename-{}", space.id))
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _e, window, cx| {
+                            this.open_space_rename(index);
+                            this.seed_space_input(window, cx);
+                            cx.notify();
+                        }))
+                        .child("Rename"),
+                );
+            if can_delete {
+                row = row.child(
+                    div()
+                        .id(format!("space-delete-{}", space.id))
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _e, window, cx| {
+                            let unmounts_input = matches!(
+                                this.space_editor(),
+                                super::SpaceEditor::Create | super::SpaceEditor::Rename(_)
+                            );
+                            this.open_space_delete_confirm(index);
+                            if unmounts_input {
+                                // Editor→DeleteConfirm unmounts the
+                                // focused name Input; restore root focus.
+                                this.focus_root(window, cx);
+                                this.sync_engine_focus(false);
+                            }
+                            cx.notify();
+                        }))
+                        .child("Delete"),
+                );
+            }
+            if !is_active {
+                row = row.child(
+                    div()
+                        .id(format!("space-switch-{}", space.id))
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _e, window, cx| {
+                            let was_editing = this.omnibox_editing;
+                            this.switch_space(index);
+                            this.sync_omnibox_to_active_tab(window, cx);
+                            if was_editing {
+                                this.leave_omnibox(window, cx);
+                            }
+                            this.sync_engine_host_focus();
+                            cx.notify();
+                        }))
+                        .child("Switch"),
+                );
+            }
+            body = body.child(row);
+        }
+        body
+    }
+
+    /// Shared create/rename editor: name input + submit/cancel.
+    /// Submit reads the input value at click time and goes through
+    /// the single `submit_space_editor` path (Enter shares it).
+    /// On success the Input unmounts, so focus returns to root and
+    /// the omnibox/host seam resyncs (create changed the tab).
+    fn space_name_editor(
+        &self,
+        cx: &mut Context<Self>,
+        submit_label: &str,
+    ) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme().clone();
+        let mut editor = v_flex().gap_2();
+        if let Some(input) = &self.space_input {
+            editor = editor.child(div().w(px(320.0)).child(Input::new(input)));
+        }
+        editor = editor.child(
+            h_flex().items_center().gap_2().child(
+                div()
+                    .id("space-editor-submit")
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _e, window, cx| {
+                        let text = this
+                            .space_input
+                            .as_ref()
+                            .map_or_else(String::new, |input| input.read(cx).value().to_string());
+                        if this.submit_space_editor(&text) {
+                            this.focus_root(window, cx);
+                            this.sync_engine_focus(false);
+                            this.sync_space_after_editor(window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(submit_label.to_owned()),
+            ),
+        );
+        editor = editor.child(
+            div()
+                .id("space-editor-cancel")
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.sidebar_accent))
+                .on_click(cx.listener(move |this, _e, window, cx| {
+                    this.cancel_space_editor();
+                    this.focus_root(window, cx);
+                    this.sync_engine_focus(false);
+                    cx.notify();
+                }))
+                .child("Cancel"),
+        );
+        editor
     }
 
     /// New-tab page (M3b): date line, honest search hint, Space

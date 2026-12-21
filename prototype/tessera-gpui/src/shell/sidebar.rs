@@ -669,6 +669,27 @@ impl BrowserShell {
                     .child(div().size(px(8.0)).rounded_full().bg(dot)),
             );
         }
+        // Step 5 slice 6: add-Space affordance beside the dots
+        // (keeps gear left / downloads right flush; management
+        // lives in Settings → Spaces, label row untouched).
+        if self.session.spaces.len() < tessera_browser::core::MAX_SPACES {
+            dots = dots.child(Self::toolbar_button(
+                "space-add",
+                crate::tarn_icon::Icon::Plus,
+                "New Space",
+                false,
+                cx,
+                |this, window, cx| {
+                    this.open_settings_section(super::SettingsSection::Spaces);
+                    this.open_space_create();
+                    this.open_internal_page("tessera://settings", window, cx);
+                    // Seed AFTER navigating: open_internal_page may
+                    // leave_omnibox → focus_root, which would steal
+                    // the focus seed_space_input just set.
+                    this.seed_space_input(window, cx);
+                },
+            ));
+        }
         footer = footer.child(dots).child(Self::toolbar_button(
             "footer-downloads",
             crate::tarn_icon::Icon::FileDown,
