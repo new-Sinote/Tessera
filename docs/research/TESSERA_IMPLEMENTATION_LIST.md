@@ -1,294 +1,186 @@
-# Tessera — Implementation List (all sources merged)
+# Tessera — Implementation List (GPUI Final, De-duplicated)
 
-**Date:** 2026-12-20 · **Sources:** `THORIUM_RESEARCH.md`, `ARDIA_RESEARCH.md`,
-`CRABROWSER_RESEARCH.md`, `browser_feature_checklist_v2.txt`, review bundle
-(`Tessera_Architecture_Review.md`, `Tessera_Master_Plan_Revised.md`,
-`Tessera_Coding_Agent_Backlog.md`, `Tessera_Widevine_DRM_Decision_Brief.md`),
-repo research (`docs/research/*`: REPOSITORY_AUDIT, BROWSER_PROJECTS,
-OPEN_SOURCE_LIBRARIES, LICENSING, BENCHMARKS, IMPLEMENTATION_OPPORTUNITIES,
-IMPLEMENTATION_ROADMAP, DECISION_LOG, ARCHITECTURAL_ALTERNATIVES, CEF_*,
-SUBSYSTEM_INTEGRATION, OPEN_SOURCE_SOURCE_REVIEW, DEEP_SOURCE_REVIEW_2,
-VERIFICATION; `docs/knowledge-base/`: numbered docs 01–17 + `research/*`
-(COMPETITIVE_LESSONS, PEER_SOURCE_IMPLEMENTABLES, per-peer notes)).
-**Name note:** `ARCHITECTURE.md`/`SECURITY.md`/`PRIVACY.md`/etc. do not exist
-under those names; equivalents are `knowledge-base/04_*`–`15_*` + `CEF_*` files.
-**Rules applied:** no AI product features, no telemetry, local-first, Pure
-Black, security-sensitive opt-ins off-by-default, honest copy. Priority:
-P0 foundation → P1 signature → P2 depth. Items marked **[done]** already ship.
+**Date:** 2026-12-21 · **Synced with:** `ULTIMATE_TESSERA_f8b52543.md`
+**Shell decision (final):** **GPUI Kit** (`prototype/tessera-gpui/`) is the
+official shell; **egui** is legacy/retiring (parity reference only, removed
+once §9.4 parity lands). **Visual system:** Tarn Solid tokens (dark/light +
+10% Space tint) + Zen/Arc IA. **Engine:** CEF 158.1.1 only. **Platform:**
+Windows first (macOS/Linux later, mobile out of scope).
 
-## P0 — Foundation & trust (adopt from bundle review)
+**North star (owner, 2026-12-21):**
+1. **Pleasant UX** — Zen & Arc (sidebar-first Spaces, Essentials, Glance, splits, command bar).
+2. **Privacy** — Brave, Helium & Tor-inspired local principles *(no telemetry, closed network inventory, deterministic reduction; honest note: no bundled Tor onion routing/ISP anonymity)*.
+3. **Very low RAM & fast startup** — *measured-not-claimed* (discarded restore, lazy Spaces, idle Memory Saver, strict off-means-dead lifecycle, shell-first paint).
+4. **Stability** — MISTAKES 30–41 engine contracts, single modal owner, safe SQLite WAL migrations, Job-object cleanup, pre-wait flush, regression tests.
+5. **Everything discoverable, zero bloat** — First-run **Browser-Origin Picker** (or preset) + **Feature Registry** ("off = zero UI, zero init, zero timers/handlers") + **Settings Feature Catalog** + **Command Bar discovery**.
 
-1. **Feature classes + lifecycle contract** (ADR): core invariants (sandbox,
-   cert validation, updater sig checks — never tier toggles) / optional /
-   security-sensitive opt-ins. "Off" = no UI, no init, no handlers/timers/
-   observers, resources released; data retained unless explicitly deleted. [bundle §4]
-2. **Settings-change log** (local-only): every mutation recorded (time, old/new,
-   source tier/user/import), visible in Settings, clearable. No silent writes —
-   route all toggles through one service. [bundle T4/T5]
-3. **Settings search + tier presets** (Simple/Standard/Everything over one
-   registry; deterministic tests). Security-sensitive stays off in Everything
-   until separately confirmed. [bundle T6]
-4. **Repository status matrix refresh** in CONTEXT.md (done 2026-12-20; keep current).
-5. **Media compatibility report**: separate rows for codecs (H.264/AAC status in
-   our CEF build — verify), EME, Widevine. No copied CDM, ever. Widevine =
-   formal inquiry only (bundle brief); "Open in default browser" for blocked
-   protected media (user-initiated only). [bundle T9/T10]
-6. **Release pipeline rehearsal** (R7): signed artifacts, rollback, severity SLA
-   published only after rehearsal. Opt-in crash reporting default-off with
-   payload disclosure when built. [bundle T11/T12]
+**Status tags:** `[done]` shipped & tested · `[partial]` ships with gap ·
+`[todo]` planned · `[blocked]` upstream/CEF/human/hardware gated.
+**Sources:** `ULTIMATE_TESSERA`, `docs/QA.md`, `docs/research/G4_SPIKES.md`,
+`docs/research/GPUI_UI_REPLICATION.md`, `THORIUM_RESEARCH.md`,
+`ARDIA_RESEARCH.md`, `CRABROWSER_RESEARCH.md`, `browser_feature_checklist_v2.txt`,
+review bundle, and repo research (`docs/research/*`, `docs/knowledge-base/*`).
+**Doc note:** `PRIVACY.md`, `SECURITY.md`, `docs/QA.md`, `docs/RELEASE.md`,
+`docs/PERFORMANCE.md`, and `docs/WINDOWS.md` exist and are cited directly by
+`ULTIMATE_TESSERA`.
 
-## P1 — Signature interface (Spaces/tabs, from Ardia+Cra parity)
+> **Repo sync note (added on install, 2026-12-21).** This file replaces the
+> 2026-12-20 revision and was installed from the owner-supplied export
+> (`TESSERA_IMPLEMENTATION_LIST_53824376.md`). Verified against code at
+> `agent/overnight-2026-12-20` after the GPUI cutover commit `f9f9c57`:
+>
+> - **G-05 is done, not `[todo]`** — the egui §9.4 surfaces were re-implemented
+>   in GPUI before retirement; `tessera-browser/src/` now holds only
+>   `core/`, `engine/`, `platform/`.
+> - **G-06 is done, not `[todo]`** — `app.rs`, `gl_context.rs`, `theme.rs`, and
+>   `ui/` are deleted; `egui`/`winit`/`glow`/`glutin` deps removed; shared
+>   crates split out as above.
+> - **G-03 is partially done** — `docs/prototype/bundle-sandbox.ps1` takes
+>   `-SourceRoot/-DllName/-ExeName` and the GPUI bundle was live-verified;
+>   its defaults still point at `tessera_browser.*`.
+> - **G-02 still open** — `prototype/tessera-gpui/src/shell.rs` is 6,082
+>   lines today (not 2,929); split by surface before the next parity slice.
+> - **Counts:** `tessera-browser/src` 140 `#[test]`, `tessera-gpui/src` 53;
+>   `SCHEMA_VERSION = 7` confirmed. Rerun gates, do not cite these numbers.
+> - Item numbering here is 1–75 plus `G-01..G-08`; older docs that say
+>   "95-item merged backlog" refer to the previous numbering.
 
-7. **Command bar / quick switcher** (⌘T-equivalent): search open tabs, archive,
-   history, bookmarks, actions; learned ranking from picks. [Cra 02]
-8. **Pinned tabs reset to home URL** ("Back to Pinned URL" + wandered marker). [Cra]
-9. **Today tabs + auto-archive tuning** (12h–30d window choice; archive is
-   searchable Library, one-click restore). Core exists — add the window UX. [Cra 03]
-10. **Favorites grid per Space** + nested folders (move folders between Spaces,
-    archive folder in one go, folder icons). [Cra/Ardia]
-11. **Essentials**: pinned tabs shared across all Spaces, kept after restart. [checklist]
-12. **Glance/Peek**: ⇧-click link preview pop-over, dismiss without adding a tab;
-    keyboard preview (hold Shift/⌥/⌘ shows what a click does). [Cra/Ardia]
-13. **Little Windows**: external-app links open mini-window; keep-in-Space action;
-    remembers size. [Cra]
-14. **Air Traffic Control**: site→Space routing rules (incl. import from Arc). [Cra/Ardia]
-15. **Tab search + Ctrl+Tab MRU + cross-Space tab switcher** with previews. [Thorium/Cra]
-16. **Drag-and-drop tab reorder**, drag tab onto page → split, drag tab out →
-    new window (needs P2 multi-window; sidebar-internal drags now). [Cra]
-17. **Tab groups** (neutral styling — no colour accents), **tab stacks**,
-    **tree tabs** (opener indented), **live folders** (GitHub PRs, RSS, GitLab).
-18. **Duplicate-tab detection**, **browser-wide mute + per-tab mute**,
-    **tab hover cards**, **unread dots on favorites**, **sleeping-tab fade**.
-19. **Split view polish**: pin a split as one tab, swap panes, 2×2 grid option,
-    expand-pane-to-window, open-link-in-split context action. Core exists. [Cra]
-20. **Auto-routing + container tabs**: extra request contexts as lightweight
-    identities (Personal/Work/Banking/Shopping presets) inside one profile. [Cra]
-21. **Import wizard** (Chrome/Edge/Firefox/Safari/Opera/Brave/Arc/Dia/Zen):
-    read-only preview → selective apply; Arc spaces/pinned/nested folders/
-    archive/rules first; passwords only via supported flows with consent. [Ardia/Cra]
-22. **Spellcheck** in text fields (Chromium native + dictionaries). [bundle P1]
+---
 
-## P1 — Privacy depth
+## P0 — GPUI Final Shell Parity & Retirement
 
-23. **Tracking-parameter stripping** (curated list, per-site exceptions, breakage
-    reporting) on navigations + pasted/external links. [checklist §5]
-24. **Privacy report widget**: local counters (ads/trackers/cookies blocked,
-    upgrades), per-site view. Data exists — surface it. [Cra/Ardia pattern]
-25. **Cookie-banner + social-embed blocking** (filter rules + toggles). [checklist]
-26. **Fingerprint farbling → keep reduction, test before randomizing**
-    (randomization can increase distinguishability; bundle warning). [bundle §3]
-27. **Wayback prompt on 404/dead page** (user-initiated lookup). [checklist]
-28. **Locked private windows** (Hello re-open; document as convenience lock,
-    not OS-compromise protection). Clear-on-close with per-site exceptions. [Cra]
-29. **DoH settings** (provider choice, fallback visibility) + **proxy**
-    (system/custom, per-Space rules). [Thorium patches as reference]
-30. **Custom block lists** (add your own EasyList URL/file on top). [Cra]
+- **G-01 `[partial]` Forward / session-URL sync** — diagnose, per-frame sync parity, regression test, live `submit → Back → Forward → Back`.
+- **G-02 `[todo]` Split `prototype/tessera-gpui/src/shell.rs`** (2,929 lines / 91 fns) by surface (sidebar, toolbar, internal pages, dialogs/prompts, find/toasts) before porting parity slices.
+- **G-03 `[todo]` GPUI sandbox bundling** — `RunWinMain` entry + `bundle-sandbox.ps1` parity so `tessera-gpui` launches in sandbox-ON bundle mode (currently targets `tessera_browser.exe` only).
+- **G-04 `[partial]` GPUI live closure proofs** — tab create/switch/close bounds & zero orphans, OS-level page-click focus handoff, end-to-end dialogs (`alert` → permission; `prompt()` text entry M5 gap; M6 background-tab prompt must not steal focus & strip becomes modal), graceful shutdown (or WM_CLOSE-only note), 150% DPI re-check.
+- **G-05 `[todo]` GPUI §9.4 parity slices** — port Settings, Downloads, Bookmarks, History, New Tab, Dialogs, Split View, Find, Zoom, and A11y to GPUI (same behaviour as legacy egui).
+- **G-06 `[todo]` Crate-split & egui retirement** — extract shared `core/` + `engine/` + `platform/` (or delete `app.rs`/`gl_context.rs`/`theme.rs`/`ui/` and drop `winit`/`glutin`/`glow`/`egui`) once §9.4 lands; document `reference/tarn-ui/`, `reference/orbit-ui/`, and `vendor/gpui-platform-web` repo hygiene.
+- **G-07 `[todo]` Move E2E harness into repo** — commit `%TEMP%\opencode\tessera-engine-test.ps1` (21 checks) into `scripts/` or `tests/` so temp cleanup cannot wipe it; add locked regression test per fix.
+- **G-08 `[todo]` Doc & copy drift cleanup** — update `CONTEXT.md`/`README.md` DB version (v7, not v4), `core/vault.rs` stale header, `ui/content.rs` stale Engine limits copy, `GPUI_UI_REPLICATION.md` §9 pre-decision wording; verify Geist vs `gpui-kit` font bundling and `webdriver=undefined` vs `false` + `languages` vs UI language in `FINGERPRINT_TEST_METHOD.md`.
 
-## P2 — Productivity & customization
+## P0 — Anti-Bloat Core & First-Run Feature-Pack Model
 
-31. **Reader mode** (DomDistiller in CEF) + text controls; **Read Aloud** via
-    Windows voices (SAPI) — no AI voices, no cloud TTS. [Thorium/Cra]
-32. **PiP / floating video pop-out** (reverse PiP cancellation; auto-pop on
-    tab switch, slides home). [Cra]
-33. **Screenshots** (window/region capture) + capture-to-Library; **Easels**
-    (canvas with shapes/text/links) later. [Cra]
-34. **Boosts**: per-site CSS/JS restyling + Zap element remover — security-
-    sensitive opt-in class, off until confirmed. [Cra/Ardia]
-35. **Force dark mode** for light-only pages. [checklist]
-36. **PWA install + side-panel web apps** (feasibility first). [checklist]
-37. **Bangs + custom search engines/shortcuts**, per-Space search engine,
-    paste-and-go vs paste-and-search. [Cra/Ardia]
-38. **Reading list + Collections** (research gathering), permanent highlights/
-    annotations, page minimap, link-type indicators. [checklist]
-39. **Remappable shortcuts** (reference sheet; page-first-chance keys preserved)
-    + **mouse gestures**. [Cra/Thorium]
-40. **WebAuthn/passkeys** (platform authenticator via Windows Hello) + in-page
-    autofill UI + save-on-submit (vault capture consent flow). [bundle §5.3]
-41. **Download depth**: speed display, scheduling, concurrency caps, checksums,
-    rules/categories, OS toast on complete. [checklist §10]
-42. **PDF tools** (split/merge): evaluate crate vs system tool — dependency
-    decision required. [bundle decision #3]
+- **1 `[done]` Feature classes + lifecycle contract** (ADR-0003, `core/settings.rs` `FEATURES` registry) — core invariants / optional / security-sensitive opt-ins; "off" = no UI, no init, no handlers/timers/observers, data retained unless deleted.
+- **2 `[done]` Settings-change log** (local-only, 200 cap) — single writer service, visible in Settings, clearable; records seal events.
+- **3 `[done]` Settings search + tier presets** (`Simple` / `Standard` / `Everything`) — deterministic tests; security-sensitive stays off in all presets.
+- **4 `[todo]` Immutable Space IDs (data-model prerequisite)** — Spaces are currently keyed by display name; migrate to immutable `id` (slug/UUID) before building Space rename, Space lock, site→Space routing, or browser-origin Space presets.
+- **5 `[todo]` Feature Registry v2 (modular packs)** — extend `FEATURES` with category, cost/network badge (`UI only` / `Local only` / `User endpoint`), `from_browser` preset tags, and real enable/disable lifecycle hooks. Keep heavy optional tools behind lean compile/runtime boundaries.
+- **6 `[todo]` First-run Welcome & Browser-Origin Picker (GPUI)** — reads zero profiles and makes zero network requests until confirmed. Local existence check of installed browsers (Windows paths / Registry) offers matching feature packs (*Arc/Zen*, *Chrome/Edge*, *Firefox/Floorp*, *Vivaldi*, *Brave/Privacy*) **or** presets (*Calm*, *Balanced*, *Workspace*, *Privacy-First*, *Everything*). Only exposes built features; abandonment writes nothing; re-runnable anytime.
+- **7 `[todo]` Settings → Feature Catalog** — searchable gallery showing every optional feature's `On/Off` state, cost/privacy badge, one-click toggle, and *Switch Preset / Re-run Welcome*. Zero nags/popups elsewhere.
+- **8 `[todo]` Repository status matrix refresh** — keep `CONTEXT.md` synced to `SCHEMA_VERSION = 7`, GPUI-final status, and rerun test counts.
+- **9 `[partial]` Media compatibility report** — separate rows for codecs (H.264/AAC unverified live — G2), EME, and Widevine. No copied CDM; "Open in default browser" (user-initiated) for blocked protected media.
 
-## P2 — Windows, platform, ops
+## P0 — Security Hardening & Trust Baseline
 
-43. **Multi-window refactor** (one `Rc<Window>` → tracked windows; single-
-    instance guard becomes multi-instance-aware). Unlocks: move tabs between
-    windows, always-on-top, PiP windows, window-specific profiles. Big — do last.
-44. **Folder-based encrypted sync as an opt-in decision** (user-chosen folder,
-    recovery phrase, per-profile opt-in — Ardia model; spec before building;
-    includes conflict/locking rules). No server, no account. [Ardia]
-45. **CDP E2E harness** (dev-only; drive real browser, assert page state) +
-    **locked regression tests per fix** (Cra "promises" pattern). [Cra]
-46. **Default-browser**: detect + OS-supported prompt only (never silently
-    re-assert). Protocol handlers with consent UX. [bundle P0]
-47. **Media keys / SMTC** global play-pause + browser-wide mute. [checklist]
-48. **Performance**: startup-to-paint and idle-wakeup budgets (Ardia/Cra publish
-    methodology + losing rows — copy the honesty); memory-budget discarding
-    (LRU past threshold) once measurement exists. Performance validation stays
-    owner-gated before R7 claims. [Ardia/Cra benchmarks]
-49. **macOS/Linux builds**: later, separate packaging/signing reviews. Windows
-    first (Hello, DPAPI assumptions). [bundle §6.1]
+- **10 `[done]` Settings tamper seal (F3)** — `settings.json` (schema v2) + `.trusted` copy + HMAC-SHA256 `.seal` keyed by DPAPI-protected `.sealkey`; mismatch keeps trusted copy + notice.
+- **11 `[partial]` Startup DLL hardening (S1)** — `SetDllDirectoryW("")`, `SetDefaultDllDirectories(SYSTEM32 | APPLICATION_DIR)`, unexpected-DLL scan + allowlist, full `%SystemRoot%\explorer.exe` path; `ProcessImageLoadPolicy` pending GPU/sandbox proof.
+- **12 `[partial]` Profile-dir ACL + vault auto-lock (S2)** — refuse world-writable profile dir; workstation-lock/idle auto-lock state machine built (live lock untested — human needed).
+- **13 `[done]` Job-object containment (S3)** — `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`, live-verified force-kill reaps CEF helpers.
+- **14 `[done]` Network inventory & claim docs (S5)** — `PRIVACY.md` + `core/network.rs` `NETWORK_ENDPOINTS` rendered in Settings (every `https://` literal audited). Note: weekly update check and filter-list refresh are **not implemented** today (send nothing).
+- **15 `[done]` Local-only crash dumps (S8)** — `crash_reporter.cfg` with no `ServerURL`, redaction helpers, `can_upload` permanently false.
+- **16 `[done]` Default-browser detection & protocol allowlist (S6)** — read-only UserChoice ProgID; `OnProtocolExecution` denies by default, only `mailto`/`tel`/`webcal` offerable with exact URL + target app prompt and `Block` primary.
+- **17 `[done]` Private-tab writer audit (F21)** — enumeration test confirming private tabs write to zero persistent stores.
+- **18 `[todo]` Dependency hygiene & SBOM** — `cargo deny` / `cargo audit` in CI, `THIRD_PARTY_NOTICES` shipped with runtime, permissive-only dependency check (`adblock-rust` MPL-2.0 link-unmodified).
+- **19 `[todo]` Fuzz harnesses** *(later)* — omnibox parser + download-name sanitizer.
 
-## P0 additions — security hardening, release ops, licensing & process (from repo research)
+## P1 — Signature UX (Zen & Arc)
 
-50. **Tamper seal for settings.json** (Oya E1): write file + `.trusted` copy +
-    HMAC-SHA256 `.seal` keyed by DPAPI-protected key; mismatch keeps trusted
-    copy, surfaces external edit for approval. Protects enforceable toggles.
-    *(Also item 2's log should record seal events.)*
-51. **Startup DLL hardening** (Oya E3 / IMC E8): `SetDllDirectoryW("")`,
-    `SetDefaultDllDirectories(SYSTEM32 | APPLICATION_DIR)`,
-    `ProcessImageLoadPolicy`, scan for unexpected DLLs beside exe; Downloads
-    "open folder" via `%SystemRoot%\explorer.exe` full path, never PATH.
-52. **Profile-dir ACL checks + vault auto-lock** (Oya E5): refuse world-writable
-    profile dir; auto-lock vault when Windows workstation locks / idle timeout
-    (Zen space-locking pattern). [Competitive Lessons §2/§6]
-53. **Job-object containment** (Oya/IMC E4): `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`
-    so no orphaned CEF helpers survive exit. Evaluate vs Chromium's own jobs.
-54. **Signed self-update manifest** (IMC R1): Ed25519 `update.json` + `.sig`,
-    compiled-in public key, SHA-256 + size verify before install; key
-    rotation/revocation + monotonic rollback counter (KB doc 12). [R7]
-55. **Hello-consented privacy-changing settings** (Oya/Zen): search engine,
-    startup page, download folder, privacy toggles behind Windows Hello/PIN
-    with per-change confirmation; space locking behind Hello with auto-relock.
-56. **Claim-by-claim PRIVACY doc + endpoint disclosure** (RustChrome P1):
-    verified/partial/not-implemented labels per claim; Settings → Privacy →
-    Network activity lists every endpoint (updates, filter lists). Docs set:
-    PRIVACY / QA / SECURITY-REVIEW / PERFORMANCE / RELEASE / WINDOWS. [Ferrite]
-57. **Licensing discipline**: permissive-only deps (Apache-2.0/MIT; adblock-rust
-    MPL-2.0 link-unmodified); `THIRD_PARTY_NOTICES` shipped with runtime;
-    per-citation record (URL/commit/license/reused snippet); `cargo deny`
-    licenses + `cargo audit` in CI; SBOM. No-license/EUPL/GPL = study only. [LICENSING.md]
-58. **Ed25519 manifest + staged `dist/`** cross-check vs `bundle-sandbox.ps1`
-    file list (IMC R1/R2); winget package (Floorp) at release.
-59. **Fuzz harnesses** for omnibox parser + download-name sanitizer (Ferrite). [Later]
-60. **Benchmark protocol** (BENCHMARKS.md): startup-to-first-paint, idle CPU,
-    RAM/tab at 1/5/10/20, freeze/discard savings vs revive latency, SQLite
-    latencies, adblock parse/match cost, `puffin` frame profiling; one variable
-    per run, median+spread, raw output saved. Owner-gated before claims.
+- **20 `[todo]` Command bar / quick switcher (`Ctrl+K` / `Ctrl+T`-class)** — search open tabs, archive, history, bookmarks, actions, **and disabled Feature Catalog items** (*"Enable Reader mode"*); learned ranking. *Needs G1 native `WS_POPUP` overlay over CEF child HWND.*
+- **21 `[todo]` Pinned tabs reset to home URL** — "Back to Pinned URL" + wandered marker.
+- **22 `[partial]` Today tabs + auto-archive tuning** — archive/discard core done (R4a); add `Off` / `12 h–30 d` window UX (so tab hoarders can disable auto-archive) and searchable Library restore.
+- **23 `[todo]` Essentials (shared pinned ≤12)** — cross-Space pinned apps, persists across restarts.
+- **24 `[todo]` Space rename, icon, separate history & nested tab folders** — depends on **#4 Immutable Space IDs**; move folders between Spaces, archive folder in one go, optional per-Space history isolation, zero-server **JSON export/import** of Spaces/folders/pinned tabs.
+- **25 `[todo]` Live folders (RSS / GitHub / REST)** — user-configured named endpoints only (no default background polling; respects closed network inventory).
+- **26 `[todo]` Glance / Peek** — `Shift`-click link preview overlay without creating a tab, `Ctrl+O` expand to tab; keyboard modifier hint. *Needs G1 native `WS_POPUP` overlay.*
+- **27 `[todo]` Air Traffic Control (site→Space routing)** — domain rules → Space/context (depends on #4).
+- **28 `[todo]` Tab search + `Ctrl+Tab` MRU + cross-Space switcher** with previews.
+- **29 `[partial]` Drag-and-drop tabs + never-reload-moved-tabs** — sidebar-internal reorder now; drag-onto-page → split; drag-out → new window needs #59 multi-window. Guarantee moving tabs never forces reload (top Zen poll).
+- **30 `[todo]` Tab polish pack + layout options** — **optional Horizontal Tab Bar layout** (default in *Chrome/Edge* preset; eliminates vertical-tab muscle-memory shock), optional Floorp-style multi-row tabs, neutral tab groups, two-level tab stacks, tree tabs (opener-indented), duplicate detection, per-tab + browser-wide mute, hover cards, unread dots, sleeping-tab fade, vertical-tab auto-scroll to active tab, keep-new-tab-button-at-top toggle.
+- **31 `[partial]` Split view polish** — core done (R4b: ≤4 panes, divider drag, persists); add pin-split-as-one, hide per-pane toolbars, swap panes, 2×2 grid, expand-pane-to-window, open-link-in-split.
+- **32 `[todo]` Compact mode (hover-reveal chrome)** — auto-hide sidebar/toolbar (Zen timers), hide individual elements, Arc-style hover-to-expand downloads/history in sidebar, Win11 DWM corners/borders optional. *Hover chrome over page needs G1 native `WS_POPUP` overlay.*
+- **33 `[todo]` Import wizard** — per-browser modules + `ImportError` classification + read-only preview → selective apply (Chrome, Edge, Firefox, Brave, Arc, Zen, etc.); passwords only via supported CSV/consent flows. *(Connected to #6 Browser-Origin Picker.)*
+- **34 `[todo]` Unified Library surface** — one GPUI surface for history, downloads, bookmarks, media, spaces, and site routing.
+- **35 `[todo]` Space lock (Windows Hello / PIN)** — build on vault lock state machine (S2), depends on #4; auto-relock.
+- **36 `[todo]` Little Windows** — external-app links open mini-window; keep-in-Space action; remembers placement (needs #59 multi-window).
+- **36b `[todo]` Vivaldi QoL micro-pack** — find-in-page as you type, finer zoom steps (±5%), auto-close idle tabs rules, mouse/rocker gestures (opt-in).
 
-## P1 additions — engine/platform correctness (from CEF research + KB)
+## P1 — Privacy Depth (Brave, Helium & Tor-Inspired Local Principles)
 
-61. **Honest certificate-error surface**: use `ssl_info` (subject/issuer/expiry);
-    own no-Proceed page or reword to match Chromium interstitial (no overstated
-    "blocked"). Remember denied hosts, cancel in `OnBeforeBrowse`. [CEF_PRIVACY]
-62. **Storage ownership split**: CEF owns cookies/localStorage/IndexedDB/cache/
-    cert exceptions/HSTS (clearable as unit via `DeleteCookies`/`ClearHttpCache`/
-    `ClearCertificateExceptions`/`ClearHttpAuthCredentials`/`CloseAllConnections`);
-    Tessera owns history/bookmarks/downloads/permissions/settings in profile.db.
-63. **Permissions source of truth in SQLite** (exportable, survives CEF upgrades);
-    write-through to CEF content settings only where Chromium needs it;
-    enum-generated label table. Permission kinds: camera/mic/location/
-    notifications/clipboard/screen-capture/MIDI/USB/Bluetooth/serial/HID/
-    filesystem/motion/autoplay-with-sound — default-deny/ask-first, temporary
-    grants with expiry, in-use indicator chips, instant revoke, global dashboard. [KB 07]
-64. **Crash reporting (opt-in)**: `crash_reporter.cfg` + Crashpad keys +
-    `OnBeforeChildProcessLaunch`; payload preview/redaction, no URLs/credentials
-    by default; local dumps first. [CEF_PRIVACY]
-65. **Single shell-modal owner** (counter + one suspension/focus path) replacing
-    parallel registries (MISTAKES 41 class). [CEF_INTEGRATION]
-66. **Download-reservation fix**: temp `.crdownload` name, delete 0-byte on
-    cancel/interrupt, rename on completion; preserve/verify Mark-of-the-Web
-    (`Zone.Identifier`) after re-pathing. [CEF_INTEGRATION]
-67. **GPU path**: try GPU first, `--disable-gpu` only on logged failure/env;
-    measure before claims. [CEF_INTEGRATION] *(done by default; keep fallback)*
-68. **Shutdown**: always reach `cef::shutdown()` (cache/cookie flush); logged
-    deadline before any `process::exit(0)` fallback. [CEF_INTEGRATION]
-69. **`log_severity: WARNING` in debug** (DISABLE hides CEF warnings). [CEF_INTEGRATION]
-70. **Engine-owned state**: replace global `OnceLock<Mutex<…>>` registries with
-    engine-owned state; split `cef.rs` into focused modules. [REPOSITORY_AUDIT]
-71. **Storage worker discipline**: one writer thread + read-only connection;
-    never DB on CEF IO thread; `wal_checkpoint(PASSIVE)` + `PRAGMA optimize`;
-    `user_version` migrations, one tx each, backup-before-migrate,
-    `quick_check` with rotating backups, corrupt→fallback (never crash-loop). [SUBSYSTEM]
-72. **Settings target**: versioned `settings.toml` (typed, validated/clamped,
-    per-section reset, export/import with preview, keyed migrations);
-    secrets excluded; policy-override layer read-only later. Safe mode
-    (`--safe-mode`: extensions/CSS off, software render fallback). [KB 11/13]
-73. **Cosmetic filtering**: inject adblock `hide_selectors`/scriptlets via
-    `frame.execute_java_script` at document-created, per-frame bookkeeping
-    (CEF has no CSS-injection API). Serialize adblock engine (flatbuffers cache). [SUBSYSTEM]
-74. **Accelerated downloads (optional)**: keep CEF downloader default; only for
-    large plain GETs, copy downloadcraft journal/segment design (crash-safe
-    `.dcjournal`, etag/If-Range, 206 validation); checksum verify is ours. [DECISION_LOG]
-75. **OSR thumbnails only if measured worthwhile** (`accelerated_osr` first);
-    stay windowed-child-HWND otherwise. Tab-preview pipeline reference:
-    cef-rs OSR example + TabRipple cover-screenshot revive. [CEF_INTEGRATION]
-76. **Message-router discipline**: one-shot `execute_java_script` by default;
-    `wrapper::message_router` only for async calls; allowlist origins, treat
-    results untrusted, never expose privileged functions to pages. [CEF_INTEGRATION]
-77. **FrameHandler** subframe lifecycle precision; **OnProtocolExecution**
-    allowlist for `mailto:`/`tel:` (gate OS execution by scheme/host). [CEF_INTEGRATION]
-78. **Search-template encoding test vectors** (`a&b=c#d`, `Straße`) vs S4 model;
-    **importer module split** (per-browser modules + `ImportError` denial
-    classification + snapshot intermediate) for item 21. [Magnetite S3/S4]
-79. **Session restore policy**: all tabs discarded (URL+title), load active only,
-    optional restore-all-now; scroll/form restore engine-dependent (unpromised
-    until proven). Debounced ~500 ms persistence. [KB 13]
-80. **Engine events/UI indicators**: tab crash state + reload, lifecycle
-    indicators (Active/Warm/Frozen/Discarded), favicon/title/loading UI,
-    error pages (DNS/TLS/offline/crash, plain language + retry + details),
-    omnibox autocomplete (history/bookmarks), security indicators (lock,
-    cert details, HTTP warning). [KB 04/09]
+- **37 `[todo]` Tracking-parameter stripping** — curated list (`fbclid`/`gclid`/`msclkid`/`utm_*`/`mtm_*`), copy-clean-link, per-site exceptions, breakage report.
+- **38 `[todo]` Privacy report widget** — surface real local counters (ads/trackers/cookies blocked, HTTPS upgrades), per-site view.
+- **39 `[todo]` Cookie-banner + social-embed blocking** — filter rules + toggles.
+- **40 `[todo]` Custom block lists** — user-added EasyList URL/file on top of bundled list (explicit user consent/endpoint).
+- **41 `[todo]` DoH + proxy settings** — DoH provider choice & fallback visibility; system/custom HTTP & SOCKS proxy + per-Space rules *(useful for users routing through an external Tor/proxy daemon without bundling Tor)*.
+- **42 `[todo]` Locked private windows + clear-on-close** — Hello re-open (documented as convenience lock, not OS-compromise protection); per-site exceptions.
+- **43 `[todo]` Wayback prompt on 404/dead page** — user-initiated lookup only.
+- **44 `[todo]` Cosmetic filtering** — inject adblock `hide_selectors`/scriptlets via `frame.execute_java_script` at document-created (CEF has no CSS API); serialize adblock engine (flatbuffers cache for fast startup).
+- **45 `[todo]` Hello-consented privacy-changing settings** — search engine, startup page, download folder, and privacy toggles behind Hello/PIN confirm.
+- **46 `[partial]` Fingerprint reduction (S7) & optional letterboxing** — deterministic reduction active; verify `webdriver=undefined` vs `false` and `languages: en-US,en` vs UI `language` setting. Keep reduction-only (no randomization); add **opt-in Tor/Mullvad-style letterboxing** (snapped viewport inside neutral margins, ON in *Privacy-First* preset only).
+- **46b `[todo]` WebRTC IP-leak prevention, strict Referrer trimming & bounce-tracking cleanup** — `disable_non_proxied_udp` policy knob for proxies/VPNs, cross-origin Referer origin-only/strip toggle, and redirect-tracker cookie/storage purging (Mullvad/LibreWolf parity).
+- **46c `[todo]` Granular per-site Shields quick-toggle** — toolbar shield popover allowing per-origin relaxation of a single layer (3p cookies, cosmetic filters, referrer, WebRTC) without dropping all blocking; fixes the #1 "broken site loop" switching churn.
+- **47 `[partial]` Document `Studio` global context exception** — non-legacy Spaces are isolated (`R4d`), `Studio` uses legacy global CEF context; account for this in clear-data/migration UX.
 
-## P2 additions — checklist-v2 leftovers not yet listed
+## P1 — Low RAM, Fast Startup & Stability
 
-81. **Compact mode extras**: auto-hide sidebar, hide-individual-elements,
-    custom tab sizing (have the metrics — expose), window corners/borders
-    (Win11 DWM attribute, optional), transparency/Mica **only if** Pure Black
-    default preserved + Win10 degrade. [KB 11]
-82. **Per-workspace visual identity within Pure Black**: icon/emoji per Space,
-    Space color = grayscale token only (no accent hues). Custom app icon. [Cra]
-83. **Web app shortcuts + side-panel web apps** (item 36) and **protocol-handler
-    registration with consent UX** (item 46) — `mailto:`/`webcal:` prompts show
-    exact URL+app, never silent launch. [KB 12]
-84. **Per-site zoom memory** (exists per-tab — make per-site option). [checklist §13]
-85. **Task manager** (per-tab/process memory+CPU, kill tab) — needs process
-    sampling (item 48); `sysinfo`/`GetProcessMemoryInfo`. [KB 09/05]
-86. **Memory dashboard** (`about:unloads`-style: priority, last access, per-tab
-    memory) + **Never-sleep-this-site / Keep-awake** controls. [KB 06]
-87. **History retention policy** (7/30/90d/none) + never-remember-site list +
-    per-site clear incl. FTS rebuild. [Magnetite/Cra pattern]
-88. **Ghost/private exclusions audit** (IMC S1): verify private tabs never reach
-    history/session/downloads/permissions/analytics (cross-check list). [IMC]
-89. **Download folder policy**: Known-Folder/redirect-safe destination choice,
-    per-site folders (item 41), open-file only on explicit click via
-    `ShellExecute` with type warnings. [REPOSITORY_AUDIT/KB 12]
-90. **Extension stance spike** (CEF has no extension handler in pinned headers —
-    verify before promising): MV3-only if feasible; capability matrix public;
-    per-extension quotas + kill switch; real-extension corpus tests. [KB 08]
-91. **Passkey store choice**: `passkey-rs` + CEF WebAuthn override → private keys
-    in Windows Credential Manager (keyring crate), never SQLite; password
-    generator + CSV import/export with warnings for item 40. [KB 07, DEEP_SOURCE_REVIEW_2]
-92. **Packaging choices**: `cargo-packager` (NSIS/WiX first; no MSIX) vs
-    `msixbundle-rs` only when Store distribution required; installer per-user
-    no-admin, HKCU-only, Authenticode + timestamp, uninstall preserves user
-    files option. [KB 12, DEEP_SOURCE_REVIEW_2]
-93. **Diagnostics surface**: `tessera://engine` status rows (backend, CEF/
-    Chromium version, switch state), network-activity endpoint list,
-    connection troubleshooting, cache-size control. [CEF/KB]
-94. **Real-site task matrix + WPT subset** as release gates (login, search, video,
-    calls, banking/2FA, upload/download, print) with published pass/fail. [KB 14]
-95. **Accessibility pass**: Tab traversal + visible focus rings, Narrator/NVDA
-    smoke, high-contrast/forced-colors following, UI zoom, WCAG audit;
-    AccessKit tree only if version skew resolves. [KB 10/14]
+- **48 `[todo]` Benchmark protocol (`BENCHMARKS.md`)** — startup-to-first-paint, idle CPU, RAM/tab at 1/5/10/20, discard savings vs revive latency, SQLite latencies, adblock parse/match cost, frame profiling; one variable per run, median+spread, raw output saved. Owner-gated before any performance claims.
+- **49 `[todo]` Startup critical-path audit & CEF low-RAM flags** — paint GPUI shell immediately, defer non-essential DB/adblock-cache init off first frame, lazy per-Space CEF request contexts (instantiate on first entry). Apply safe switches (`--disable-extensions`, `--disable-background-networking`, `--no-pings`, `--disable-sync`, keep background timer throttling ON; **do not** disable PDF plugin). Benchmark before enabling `--renderer-process-limit`, `--enable-low-end-device-mode`, or V8 `--max_old_space_size`.
+- **50 `[todo]` Memory dashboard + budget discarding** — `about:unloads`-style tab priority/memory view, per-site *Never sleep / Keep awake*, optional LRU discarding past threshold (after #48).
+- **51 `[todo]` Task manager** — per-tab/process memory & CPU, kill tab (`sysinfo` / `GetProcessMemoryInfo`).
+- **52 `[done]` Storage & session stability (F12, F13)** — SQLite WAL (`SCHEMA_VERSION = 7`), backup-before-migrate, `quick_check` + quarantine fallback; discarded-on-restore, active loads only, ~500 ms debounce, crash recovery marker (`clean_exit`).
+- **53 `[done]` Single shell-modal owner (F10) & shutdown sequence** — verify DB/session flush happens *before* entering the 5 s `process::exit(0)` fallback wait.
+- **54 `[partial]` Engine correctness & patch-cadence transparency** — honest certificate-error surface (`ssl_info`, remember denied hosts in `OnBeforeBrowse`); `log_severity: WARNING` in debug; replace global `OnceLock<Mutex<...>>` registries with engine-owned state & split `cef.rs`; `FrameHandler` subframe precision; search-template encoding test vectors (`a&b=c#d`, `Straße`); one-shot JS message-router discipline; **CEF version/age "Patch Cadence" row in `tessera://engine`** (answers #1 Helium security critique).
 
-## Already covered (no new item needed)
+## P1 — Library, Downloads & UI Correctness
 
-Engine sandbox/bundle ✅, GPU-by-default ✅, scheme allowlist ✅, find/zoom/
-print/drag ✅, adblock network blocking ✅, downloads UI partial ✅,
-freeze/discard + audible/pinned/split exemptions ✅, archive-on-close ✅,
-split view core ✅, session restore + rolling backups ✅, crash marker ✅,
-per-Space contexts ✅, scoped permissions ✅, 3p-cookie/HTTPS-first/
-fingerprinting ✅, vault DPAPI/Hello ✅, credential store ✅, clear-by-site ✅,
-DevTools gate ✅ (env-only; `devtools_resources.pak` unverified — item 45),
-profile DB v4 ✅.
+- **55 `[partial]` History & Bookmarks polish (F14)** — retention picker UI (`7/30/90 d/KeepAll`), never-remember hosts list, per-site clear + FTS rebuild; bookmark folder CRUD + move-to + HTML/JSON export.
+- **56 `[partial]` Downloads (F11) & depth** — `.crdownload` temp → same-volume rename, 0-byte cleanup, MOTW preserved, risky-type Keep done core; add live-UI pixel proof, speed/scheduling/caps/checksums/per-site Known-Folder destination/OS toast, optional segmented `downloadcraft` journal for large plain GETs.
+- **57 `[partial]` Error pages & omnibox trust (F7, F8)** — pixel proofs for DNS/TLS/offline/crash pages, autocomplete dropdown, lock/cert details/HTTP warning; `tessera://engine` diagnostics + cache-size control.
+- **58 `[partial]` Saved sign-ins & permissions UI (F9, F15, F23)** — vault DPAPI + Hello export + CSV import/export + password generator done; complete in-page autofill UI, permissions dashboard pixel/in-use chips (where CEF allows).
 
-## Explicitly NOT building
+## P2 — Productivity & Platform Depth
 
-- Widevine bundling/claims without written Google authorization (inquiry only).
-- Built-in AI assistant/agents in product (dev-only CDP harness allowed);
-  telemetry of any kind (daily pings included — we send nothing).
-- Firefox/Safari extensions; Chrome extensions beyond a future MV3 spike.
-- Mobile apps; accounts/cloud sync servers; Tor/VPN; hard CPU/bandwidth limiters.
-- Accent-colour/wallpaper/marketplace theming (Pure Black stands; light/system
-  mode = bundle decision #11, default black-only v1).
+- **59 `[todo]` Multi-window refactor** — tracked windows instead of single window; unlocks drag-tab-out, Little Windows (#36), always-on-top, PiP windows, window-specific profiles. Big — do last.
+- **60 `[todo]` Reader mode (own JS extraction → GPUI page) + Read Aloud (SAPI)** — DomDistiller absent (G4 §2); local Windows voices only, no AI/cloud TTS.
+- **61 `[todo]` PiP / floating video + SMTC media keys** — auto-pop on tab switch, global play/pause + mute.
+- **62 `[todo]` Screenshots & Easels** — window/region capture to Library; canvas later.
+- **63 `[todo]` Boosts (per-site CSS/JS + Zap)** — Security-Sensitive Opt-In class, off until individually confirmed.
+- **64 `[todo]` Force dark mode** for light-only pages; **per-site zoom memory** (per-tab exists).
+- **65 `[todo]` Bangs + custom search engines** — per-Space engine, paste-and-go vs paste-and-search.
+- **66 `[todo]` Reading list / Collections / highlights / minimap**.
+- **67 `[todo]` Remappable shortcuts + mouse gestures** — preserve page-first-chance keys & Tessera's `F6` focus cycling; per-key App-first / Page-first conflict policy (Magnetite model).
+- **68 `[todo]` Zero-upload share link** (Magnetite pattern) — local base64 link, caps 500 tabs / 512 KB, strict http(s), no server.
+- **69 `[todo]` PDF tools (split/merge)** — dependency/system-tool decision required.
+- **70 `[todo]` Folder-based encrypted sync (decision item)** — user-chosen folder, recovery phrase, no server/account; spec before building.
+- **71 `[todo]` OSR thumbnails** *(measured-first)* — classic OSR only (`accelerated_osr` absent per G4 §7); keep windowed child HWND default.
+- **72 `[todo]` CDP E2E client & real-site task matrix** — dev-only `chromiumoxide` client + login/search/video/calls/2FA/upload/download/print matrix (blocked on `devtools_resources.pak`, see G4 below).
+
+## P2 — Release Ops (R7, Owner-Gated)
+
+- **73 `[todo]` Packaging & signing** — `cargo-packager` (NSIS/WiX first; per-user, no-admin, HKCU-only, Authenticode + timestamp; MSIX deferred); winget package at release.
+- **74 `[todo]` Signed self-update manifest & pipeline rehearsal** — Ed25519 `update.json` + `.sig`, SHA-256 + size verify, monotonic rollback counter, staged `dist/` cross-check vs `bundle-sandbox.ps1`. Publish severity SLA only after two rehearsals.
+- **75 `[todo]` macOS / Linux ports** *(later, out of v1 Windows-only scope)*.
+
+---
+
+## Blocked (G4 Spikes / Upstream / Human / Hardware)
+
+- **`[blocked]` WebAuthn / passkeys (G4 §1)** — no CEF hook in pinned bindings (`passkey-rs` + Windows Credential Manager deferred).
+- **`[blocked]` Chrome/MV3 extensions (G4 §4)** — no extension-loading API in pinned CEF; honestly marked "Not implemented".
+- **`[blocked]` DevTools window & F17 CDP matrix (G4 §5, F18)** — `devtools_resources.pak` missing from distribution (confirm archive vs packaging).
+- **`[blocked]` Spellcheck enable/dictionaries (G4 §6)** — host replace API exists, no enable switch/dict path in pinned bindings.
+- **`[blocked]` PWA install & side-panel web apps (G4)** — `FAIL-PARTIAL` spike.
+- **`[blocked]` DomDistiller (G4 §2) & `accelerated_osr` (G4 §7)** — absent in pinned CEF (use own JS extraction for Reader #60; classic OSR only for #71).
+- **`[blocked]` Human/hardware QA gates** — Accessibility Narrator/NVDA smoke (F5), CJK IME / 150% DPI / Win10 / multi-monitor (F6), live-site logins (F9), Windows Hello live prompts (S4), live codec decode matrix (G2: H.264/AAC treated unsupported).
+
+---
+
+## Explicitly NOT Building
+
+- **Tor network / onion routing / built-in VPN** *(Tor inspiration = local privacy principles only, never ISP/IP anonymity claims)*.
+- **Safe Browsing lookups or shipped list (G5)**; **crash-report upload server (S8 — local-only permanently)**.
+- **Widevine/DRM bundling or claims** without written Google authorization (formal inquiry only).
+- **Built-in AI assistants / agents in product** (dev-only CDP harness allowed).
+- **Telemetry / analytics / pings of any kind**; **accounts / cloud sync servers**.
+- **Firefox / Safari extensions**; **hard CPU/bandwidth limiters**.
+- **User CSS marketplace / wallpaper theming** (Tarn Solid tokens on GPUI are fixed; semantic token discipline adopted).
+- **Mobile apps**; **non-CEF engines** (Servo/WebView2/Gecko/WebKit).
