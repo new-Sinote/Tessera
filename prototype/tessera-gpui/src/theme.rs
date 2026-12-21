@@ -37,9 +37,9 @@ pub const SIDEBAR_MARGIN: f32 = 0.;
 
 pub const HEADER_HEIGHT: f32 = 42.;
 pub const HEADER_BUTTON: f32 = 28.;
-pub const HEADER_LEFT_GAP: f32 = 14.;
-pub const HEADER_ARROW_GAP: f32 = 18.;
-pub const HEADER_RELOAD_GAP: f32 = 16.;
+/// Inter-button gap in the 42px sidebar header (row must fill the
+/// 271px sidebar exactly once Min/Max/Close are included).
+pub const HEADER_GAP: f32 = 8.;
 
 pub const URLBAR_HEIGHT: f32 = 36.;
 pub const URLBAR_RADIUS: f32 = 6.5;

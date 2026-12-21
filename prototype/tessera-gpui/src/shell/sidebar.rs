@@ -19,7 +19,8 @@ use super::{
 impl BrowserShell {
     /// Zen glass sidebar (measured geometry): borderless flush
     /// column from y=0 — 42px header (menu + sidebar toggle left,
-    /// back/forward/reload right), borderless 36px search/URL pill,
+    /// back/forward/reload + Min/Max/Close right), borderless 36px
+    /// search/URL pill,
     /// editing omnibox docked below the pill while editing
     /// (Option A: never hidden behind the native CEF child),
     /// equal-width 37px Essentials tiles, Space label, borderless
@@ -49,14 +50,17 @@ impl BrowserShell {
             .bg(sidebar_bg)
             .text_color(theme.sidebar_foreground);
 
-        // Header (42px): menu + sidebar toggle left, nav right.
-        // Space switching lives in the footer centre dots.
+        // Header (42px): menu + sidebar toggle left, nav + window
+        // controls right. Space switching lives in the footer centre dots.
         let can_back = self.session.can_go_back();
         let can_forward = self.session.can_go_forward();
         let header = h_flex()
             .h(px(crate::theme::HEADER_HEIGHT))
             .flex_none()
             .items_center()
+            // Whole header strip drags (buttons occlude their own areas);
+            // with Min/Max/Close added the row exactly fills the sidebar.
+            .window_control_area(WindowControlArea::Drag)
             .child(Self::toolbar_button(
                 "sidebar-menu",
                 crate::tarn_icon::Icon::Ellipsis,
@@ -67,7 +71,7 @@ impl BrowserShell {
                     this.open_internal_page("tessera://settings", window, cx);
                 },
             ))
-            .child(div().w(px(crate::theme::HEADER_LEFT_GAP)).flex_none())
+            .child(div().w(px(crate::theme::HEADER_GAP)).flex_none())
             .child(Self::toolbar_button(
                 "toggle-sidebar",
                 crate::tarn_icon::Icon::Sidebar,
@@ -79,7 +83,7 @@ impl BrowserShell {
                     cx.notify();
                 },
             ))
-            .child(div().flex_1().window_control_area(WindowControlArea::Drag))
+            .child(div().flex_1())
             .child(Self::toolbar_button(
                 "go-back",
                 crate::tarn_icon::Icon::Back,
@@ -93,7 +97,7 @@ impl BrowserShell {
                     cx.notify();
                 },
             ))
-            .child(div().w(px(crate::theme::HEADER_ARROW_GAP)).flex_none())
+            .child(div().w(px(crate::theme::HEADER_GAP)).flex_none())
             .child(Self::toolbar_button(
                 "go-forward",
                 crate::tarn_icon::Icon::Forward,
@@ -107,7 +111,7 @@ impl BrowserShell {
                     cx.notify();
                 },
             ))
-            .child(div().w(px(crate::theme::HEADER_RELOAD_GAP)).flex_none())
+            .child(div().w(px(crate::theme::HEADER_GAP)).flex_none())
             .child(Self::toolbar_button(
                 "reload-tab",
                 crate::tarn_icon::Icon::Reload,
@@ -119,7 +123,7 @@ impl BrowserShell {
                     cx.notify();
                 },
             ))
-            .child(div().w(px(crate::theme::HEADER_RELOAD_GAP)).flex_none())
+            .child(div().w(px(crate::theme::HEADER_GAP)).flex_none())
             .child(Self::window_controls(window_is_maximized, cx));
         column = column.child(header);
 

@@ -470,20 +470,6 @@ struct DensityMetrics {
     sidebar_title: f32,
 }
 
-/// Window-control tags carried by the custom chrome: the empty header
-/// strip drags the window; the three buttons map to the OS commands.
-/// Test-only contract surface (rendering tags the areas directly).
-#[cfg(test)]
-fn header_control_areas() -> [gpui_kit::WindowControlArea; 4] {
-    use gpui_kit::WindowControlArea;
-    [
-        WindowControlArea::Drag,
-        WindowControlArea::Min,
-        WindowControlArea::Max,
-        WindowControlArea::Close,
-    ]
-}
-
 fn density_metrics(density: Density) -> DensityMetrics {
     match density {
         Density::Comfortable => DensityMetrics {
@@ -5277,20 +5263,6 @@ mod tests {
         ];
         assert_eq!(permission_rows_for(&rows, "example.com").len(), 1);
         assert_eq!(permission_rows_for(&rows, "").len(), 2);
-    }
-
-    #[test]
-    fn header_control_areas_cover_drag_min_max_close() {
-        use gpui_kit::WindowControlArea;
-        assert_eq!(
-            header_control_areas(),
-            [
-                WindowControlArea::Drag,
-                WindowControlArea::Min,
-                WindowControlArea::Max,
-                WindowControlArea::Close,
-            ]
-        );
     }
 
     #[test]

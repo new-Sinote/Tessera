@@ -8,6 +8,16 @@ fn main() {
         // Link into every artifact (bin + cdylib) so the plain exe and
         // the sandbox client DLL both carry the icon group; the bundle
         // bootstrap exe keeps whatever icon CEF ships (honest limit).
-        let _ = embed_resource::compile_for_everything("assets/app.rc", embed_resource::NONE);
+        // Path bases differ by design: rerun-if-changed is crate-root
+        // relative (build.rs cwd), the .rc ICON path is rc-file relative
+        // (assets/app.rc -> ../../../assets/app.ico). Do not "align" them.
+        match embed_resource::compile_for_everything("assets/app.rc", embed_resource::NONE) {
+            embed_resource::CompilationResult::Ok
+            | embed_resource::CompilationResult::NotWindows
+            | embed_resource::CompilationResult::NotAttempted(_) => {}
+            embed_resource::CompilationResult::Failed(err) => {
+                panic!("icon resource compilation failed: {err}");
+            }
+        }
     }
 }
