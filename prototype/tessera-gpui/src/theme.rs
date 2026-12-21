@@ -2,34 +2,134 @@
 //!
 //! Palettes are Zen's transparent-glass values (owner screenshots
 //! plus `desktop-dev` tokens): a dark translucent chrome; the
-//! sidebar and window ground are translucent dark tints over the
-//! desktop, the page ground is a deeper tint, and popovers are
-//! near-opaque dark panels. Raw values live only here. gpui-kit
-//! has no backdrop blur, so translucency is layered alpha fills
-//! over the window ground (documented deviation, GPUI_UI_REPLICATION §11).
+//! sidebar and window ground are translucent dark tints, the page
+//! ground is a deeper tint, and popovers are near-opaque dark
+//! panels. Raw values live only here.
+//!
+//! Blur is window-level, not per-panel: the run entry selects a
+//! `WindowBackgroundAppearance` (Acrylic by default, Mica/Mica Alt
+//! via `TESSERA_BACKDROP`), and `window_ground` makes the root
+//! transparent while that backdrop is active so the OS blur shows
+//! through the chrome and page inset. GPUI has no per-element
+//! backdrop-blur filter; panels use translucent tints over the
+//! window backdrop. In opaque mode the themed ground remains the
+//! fallback.
 //!
 //! Zen metrics: urlbar 36 px pill, workspaces 30 px buttons.
 //! Toolbox padding 5-6 px; tab rows ~32 px; essentials tiles
 //! 32 px icon-only in the tab column.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{rgba, App, Hsla};
 use tessera_browser::core::SpaceColor;
 
-/// Zen chrome metrics.
-pub const TOOLBAR_HEIGHT: f32 = 44.;
-pub const SIDEBAR_WIDTH: f32 = 280.;
+/// Measured Zen chrome metrics (logical px; see
+/// `ZEN_UI_IMPLEMENTATION_GUIDE.md`). The sidebar owns navigation and
+/// the search/URL pill; there is no separate top toolbar strip.
+pub const SIDEBAR_WIDTH: f32 = 271.;
+pub const SIDEBAR_PAD_LEFT: f32 = 7.;
+pub const SIDEBAR_PAD_RIGHT: f32 = 8.;
+pub const SIDEBAR_PAD_TOP: f32 = 0.;
+pub const SIDEBAR_PAD_BOTTOM: f32 = 0.;
 #[allow(dead_code)] // kept for the floating-card geometry option.
 pub const SIDEBAR_MARGIN: f32 = 0.;
-#[allow(dead_code)] // Comfortable-density row height; density_metrics owns live values (M7).
-pub const TAB_ROW_HEIGHT: f32 = 32.;
-pub const RADIUS_ROW: f32 = 8.;
-#[allow(dead_code)]
-pub const RADIUS_TILE: f32 = 10.;
-pub const RADIUS_PANEL: f32 = 12.;
-pub const HEADER_HEIGHT: f32 = 32.;
+
+pub const HEADER_HEIGHT: f32 = 42.;
+pub const HEADER_BUTTON: f32 = 28.;
+pub const HEADER_LEFT_GAP: f32 = 14.;
+pub const HEADER_ARROW_GAP: f32 = 18.;
+pub const HEADER_RELOAD_GAP: f32 = 16.;
+
 pub const URLBAR_HEIGHT: f32 = 36.;
-pub const WORKSPACE_BUTTON: f32 = 30.;
-pub const ESSENTIAL_TILE: f32 = 32.;
+pub const URLBAR_RADIUS: f32 = 6.5;
+pub const URLBAR_PAD_LEFT: f32 = 9.;
+pub const URLBAR_PAD_RIGHT: f32 = 8.;
+pub const URLBAR_ICON_GAP: f32 = 12.;
+
+pub const ESSENTIAL_TILE_HEIGHT: f32 = 37.;
+pub const ESSENTIAL_TILE_GAP: f32 = 7.;
+pub const ESSENTIAL_TILE_RADIUS: f32 = 6.5;
+pub const URLBAR_TO_TILES_GAP: f32 = 7.;
+pub const URLBAR_TO_SPACE_GAP: f32 = 21.;
+pub const TILES_TO_SPACE_GAP: f32 = 23.;
+pub const SPACE_TO_FIRST_ROW_GAP: f32 = 15.;
+pub const FOLDER_PAD_LEFT: f32 = 11.;
+pub const FOLDER_ICON_W: f32 = 24.;
+pub const FOLDER_ICON_H: f32 = 17.;
+pub const FOLDER_ICON_GAP: f32 = 6.;
+pub const FOLDER_TO_TAB_GAP: f32 = 14.;
+
+#[allow(dead_code)] // Comfortable measured row height; density_metrics owns live values.
+pub const TAB_ROW_HEIGHT: f32 = 36.;
+pub const TAB_CHILD_INDENT: f32 = 14.;
+pub const TAB_PAD_LEFT: f32 = 8.;
+pub const TAB_FAVICON_SIZE: f32 = 16.;
+pub const TAB_ICON_GAP: f32 = 10.;
+pub const TAB_ROW_GAP: f32 = 4.;
+pub const TAB_TO_DIVIDER_GAP: f32 = 13.;
+pub const DIVIDER_TO_NEWTAB_GAP: f32 = 24.;
+
+pub const FOOTER_HEIGHT: f32 = 38.;
+pub const FOOTER_PAD_BOTTOM: f32 = 11.;
+pub const FOOTER_BUTTON: f32 = 24.;
+
+pub const RADIUS_ROW: f32 = 6.5;
+pub const RADIUS_TILE: f32 = 6.5;
+pub const RADIUS_PANEL: f32 = 12.;
+pub const RADIUS_CARD: f32 = 5.;
+/// Gap of glass around the page card on top/right/bottom (Zen's inset
+/// canvas). The left gap is handled by the caller.
+pub const PAGE_INSET: f32 = 8.;
+pub const WORKSPACE_BUTTON: f32 = 24.;
+/// Top strip removed; kept as a named zero so call sites and tests can
+/// assert the single-chrome layout explicitly.
+pub const TOOLBAR_HEIGHT: f32 = 0.;
+pub const ESSENTIAL_TILE: f32 = ESSENTIAL_TILE_HEIGHT;
+
+// Measured colours (`0xRRGGBBAA`). Opaque dark fallback from the
+// maximized reference; glass composites from the floating reference.
+pub const BG_SIDEBAR_OPAQUE: u32 = 0x131313FF;
+pub const BG_CARD_OPAQUE: u32 = 0x1F1F1FFF;
+pub const BG_SIDEBAR_GLASS: u32 = 0x24271D5C;
+pub const BG_CARD_GLASS: u32 = 0x474141A8;
+pub const SURFACE_URLBAR: u32 = 0xFFFFFF1D;
+pub const SURFACE_TILE: u32 = 0xFFFFFF1A;
+pub const SURFACE_TAB_ACTIVE: u32 = 0xFFFFFF21;
+pub const SURFACE_DIVIDER: u32 = 0xFFFFFF1A;
+pub const SHADOW_CARD_EDGE: u32 = 0x00000014;
+pub const TEXT_PRIMARY: u32 = 0xCBD0D4FF;
+pub const TEXT_SECONDARY: u32 = 0xC8CDD1FF;
+pub const TEXT_MUTED: u32 = 0x929598FF;
+pub const TEXT_MICRO: u32 = 0x6E7072FF;
+pub const ICON_ACTIVE: u32 = 0x979797FF;
+pub const ICON_DISABLED: u32 = 0x555555FF;
+pub const ICON_FOOTER_ADD: u32 = 0x8C8C8CFF;
+
+static GLASS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the selected window backdrop should show through
+/// the transparent root ground.
+pub fn set_glass_active(on: bool) {
+    GLASS_ACTIVE.store(on, Ordering::Relaxed);
+}
+
+/// Whether an OS backdrop (Acrylic/Mica) is active. Set once at
+/// startup in `lib.rs` before the first render; opaque mode keeps
+/// the measured solid grounds.
+pub fn is_glass_active() -> bool {
+    GLASS_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Window ground: fully clear when an OS backdrop (Acrylic/Mica) is
+/// showing through, otherwise the themed ground.
+pub fn window_ground(fallback: Hsla) -> Hsla {
+    if GLASS_ACTIVE.load(Ordering::Relaxed) {
+        rgba(0x00000000).into()
+    } else {
+        fallback
+    }
+}
 
 /// Space colours (Zen workspace accent dots; Tessera's three).
 fn profile_color(color: SpaceColor) -> u32 {
@@ -47,24 +147,39 @@ pub fn space_dot(color: SpaceColor) -> Hsla {
     rgba((profile_color(color) << 8) | 0xff).into()
 }
 
-/// Sidebar ground wash for a Space: the glass tint mixed toward
-/// the Space colour (Zen's themed toolbox), kept translucent.
+/// Sidebar ground: neutral glass composite (or opaque `#131313`).
+/// The Space colour is mixed lightly (6%) so the sidebar stays
+/// neutral instead of washing heavily brown/orange.
 pub fn space_backdrop(color: SpaceColor, dark: bool) -> Hsla {
-    let ground = if dark { 0x1c1a18 } else { 0xf4f4f6 };
+    if !dark {
+        let alpha = if is_glass_active() { 0xB8 } else { 0xFF };
+        return rgba((0xF4F4F6 << 8) | alpha).into();
+    }
+    if !is_glass_active() {
+        return rgba(BG_SIDEBAR_OPAQUE).into();
+    }
+    let ground = 0x24271D_u32;
     let tint = profile_color(color);
     let mix = |shift: u32| -> u32 {
-        let g = (ground >> shift) & 0xff;
-        let t = (tint >> shift) & 0xff;
-        (g * 88 + t * 12) / 100
+        let g = (ground >> shift) & 0xFF;
+        let t = (tint >> shift) & 0xFF;
+        (g * 94 + t * 6) / 100
     };
     let rgb = (mix(16) << 16) | (mix(8) << 8) | mix(0);
-    let alpha = if dark { 0x99 } else { 0xf2 };
-    rgba((rgb << 8) | alpha).into()
+    rgba((rgb << 8) | 0x5C).into()
 }
 
-/// Page-area ground (deeper glass tint than the sidebar).
+/// Page-area ground (internal GPUI pages only; CEF is opaque).
 pub fn page(dark: bool) -> Hsla {
-    rgba(if dark { 0x2a2320b3 } else { 0xffffff }).into()
+    if !dark {
+        return rgba(0xFFFFFFFF).into();
+    }
+    rgba(if is_glass_active() {
+        BG_CARD_GLASS
+    } else {
+        BG_CARD_OPAQUE
+    })
+    .into()
 }
 
 /// One glass palette mapped onto `ThemeColor` fields.
@@ -90,23 +205,29 @@ struct GlassRoles {
 }
 
 fn dark_roles() -> GlassRoles {
+    let glass = is_glass_active();
     GlassRoles {
-        backdrop: rgba(0x2a2320b3).into(),
-        sidebar: rgba(0x1c1a1899).into(),
-        panel: rgba(0x1c1b19f2).into(),
-        panel_row: rgba(0x2b2b33ff).into(),
-        control: rgba(0xffffff14).into(),
-        selected: rgba(0xffffff21).into(),
-        hover: rgba(0xffffff10).into(),
-        pressed: rgba(0xffffff24).into(),
-        hairline: rgba(0xffffff1a).into(),
-        sidebar_edge: rgba(0xffffff14).into(),
-        lit: rgba(0xffffff26).into(),
-        text: rgba(0xf2ede8ff).into(),
-        muted: rgba(0xc9bbaecc).into(),
-        faint: rgba(0xc9bbaeb3).into(),
-        accent: rgba(0xff8a5cff).into(),
-        on_accent: rgba(0x1c1a18ff).into(),
+        backdrop: rgba(if glass { BG_CARD_GLASS } else { BG_CARD_OPAQUE }).into(),
+        sidebar: rgba(if glass {
+            BG_SIDEBAR_GLASS
+        } else {
+            BG_SIDEBAR_OPAQUE
+        })
+        .into(),
+        panel: rgba(0x1C1B19F2).into(),
+        panel_row: rgba(0x2B2B33FF).into(),
+        control: rgba(SURFACE_URLBAR).into(),
+        selected: rgba(SURFACE_TAB_ACTIVE).into(),
+        hover: rgba(0xFFFFFF10).into(),
+        pressed: rgba(0xFFFFFF24).into(),
+        hairline: rgba(SURFACE_DIVIDER).into(),
+        sidebar_edge: rgba(0x00000000).into(),
+        lit: rgba(0xFFFFFF26).into(),
+        text: rgba(TEXT_PRIMARY).into(),
+        muted: rgba(TEXT_MUTED).into(),
+        faint: rgba(TEXT_MICRO).into(),
+        accent: rgba(0xFF8A5CFF).into(),
+        on_accent: rgba(0x131313FF).into(),
         scrim: rgba(0x00000080).into(),
     }
 }

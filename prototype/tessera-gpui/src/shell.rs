@@ -4952,6 +4952,9 @@ impl Render for BrowserShell {
                 .h_full()
                 .justify_start()
                 .items_stretch()
+                .pr(px(crate::theme::PAGE_INSET))
+                .pb(px(crate::theme::PAGE_INSET))
+                .pt(px(crate::theme::PAGE_INSET))
                 .child(self.render_page_area(cx).into_any_element()),
         );
 
@@ -5080,7 +5083,7 @@ impl Render for BrowserShell {
             .flex()
             .flex_col()
             .size_full()
-            .bg(background)
+            .bg(crate::theme::window_ground(background))
             .text_color(foreground)
             .child(
                 // Zen single-toolbar strip: the sidebar owns
@@ -5507,6 +5510,9 @@ mod tests {
     #[test]
     fn space_backdrops_differ_per_space_and_mode() {
         use tessera_browser::core::SpaceColor;
+        // Glass mode is where per-Space tints exist; opaque mode is
+        // intentionally neutral (#131313 for every Space).
+        crate::theme::set_glass_active(true);
         let amber_dark = crate::theme::space_backdrop(SpaceColor::Amber, true);
         let teal_dark = crate::theme::space_backdrop(SpaceColor::Teal, true);
         let violet_dark = crate::theme::space_backdrop(SpaceColor::Violet, true);
@@ -5516,6 +5522,12 @@ mod tests {
             amber_dark,
             crate::theme::space_backdrop(SpaceColor::Amber, false),
             "light wash differs from dark wash"
+        );
+        crate::theme::set_glass_active(false);
+        assert_eq!(
+            crate::theme::space_backdrop(SpaceColor::Amber, true),
+            crate::theme::space_backdrop(SpaceColor::Teal, true),
+            "opaque mode stays neutral per the measured Zen palette"
         );
         assert_ne!(
             crate::theme::space_dot(SpaceColor::Amber),
