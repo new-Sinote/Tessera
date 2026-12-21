@@ -626,8 +626,8 @@ impl Engine {
 
     /// R6 privacy switches (synced from PrivacySettings each frame).
     /// Delete CEF-side cookies for one origin (R6 step 10).
-    pub fn clear_site_data(&mut self, origin: &str) -> bool {
-        self.inner.clear_site_data(origin)
+    pub fn clear_site_data(&mut self, origin: &str, space_key: &str) -> bool {
+        self.inner.clear_site_data(origin, space_key)
     }
 
     pub fn set_block_third_party_cookies(&self, enabled: bool) {

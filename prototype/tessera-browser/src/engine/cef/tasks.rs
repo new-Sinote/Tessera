@@ -217,27 +217,31 @@ wrap_task! {
 wrap_task! {
     pub(super) struct ClearSiteDataTask {
         origin: String,
+        space_key: String,
         state: Arc<CefState>,
     }
 
     impl Task {
         fn execute(&self) {
-            // R6 step 10 (engine side): delete cookies for the origin
-            // in the global + per-Space contexts. Runs on CEF UI thread.
+            // F3 scoped forget: cookies for ONE origin in ONE Space
+            // context only (global for ""/id:0, else that Space's
+            // id-keyed context). Runs on CEF UI thread. Best-effort.
             let url = CefString::from(self.origin.as_str());
-            if let Some(manager) = cookie_manager_get_global_manager(None) {
+            let context = if self.space_key.is_empty() || self.space_key == "id:0" {
+                cef::request_context_get_global_context()
+            } else {
+                self.state.contexts.space_context(&self.space_key)
+            };
+            if let Some(context) = &context {
+                context.clear_http_cache(None);
+            }
+            let manager = match &context {
+                Some(context) => context.cookie_manager(None),
+                None => cookie_manager_get_global_manager(None),
+            };
+            if let Some(manager) = manager {
                 let _ = manager.delete_cookies(Some(&url), None, None);
                 let _ = manager.flush_store(None);
-            }
-            // Per-Space managers: create_context returns the shared
-            // instance for that cache path; deleting there covers
-            // non-legacy Spaces. Errors are ignored (best-effort).
-            for space_name in ["Research", "Personal"] {
-                if let Some(context) = self.state.contexts.space_context(space_name) {
-                    if let Some(manager) = context.cookie_manager(None) {
-                        let _ = manager.delete_cookies(Some(&url), None, None);
-                    }
-                }
             }
         }
     }

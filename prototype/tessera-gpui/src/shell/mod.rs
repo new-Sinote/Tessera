@@ -213,6 +213,7 @@ pub(crate) enum ContextMenuChoice {
     OpenLinkInArea(usize),
     DuplicateTab,
     CloseOtherTabs,
+    ForgetSite,
     FillSaved,
     GenerateFill,
     SaveSignIn,
@@ -236,6 +237,7 @@ impl ContextMenuChoice {
             Self::OpenLinkInArea(_) => "Open link in workspace",
             Self::DuplicateTab => "Duplicate Tab",
             Self::CloseOtherTabs => "Close Other Tabs",
+            Self::ForgetSite => "Forget this site",
             Self::FillSaved => "Fill saved sign-in",
             Self::GenerateFill => "Generate password & fill",
             Self::SaveSignIn => "Save sign-in",
@@ -269,6 +271,7 @@ fn context_menu_rows(
         ContextMenuChoice::ToggleSplit,
         ContextMenuChoice::DuplicateTab,
         ContextMenuChoice::CloseOtherTabs,
+        ContextMenuChoice::ForgetSite,
     ];
     if has_link {
         rows.push(ContextMenuChoice::OpenLink);
@@ -2259,7 +2262,22 @@ impl BrowserShell {
                 );
             }
             UserEvent::PermissionPrompt(event) => {
-                self.queue_prompt(PendingPrompt::Permission(event));
+                // F3: a stored Space-scoped decision auto-answers
+                // without prompting (private tabs never consult).
+                if let Some(decision) =
+                    self.stored_permission_decision(event.tab_id, &event.origin, event.permissions)
+                {
+                    if let Some(engine) = &mut self.engine {
+                        engine.answer_permission_prompt(
+                            event.request_id,
+                            event.tab_id,
+                            decision,
+                            event.permissions,
+                        );
+                    }
+                } else {
+                    self.queue_prompt(PendingPrompt::Permission(event));
+                }
             }
             UserEvent::PermissionCancelled(request_id) => {
                 self.retain_prompts(|prompt| {
@@ -2564,6 +2582,15 @@ impl BrowserShell {
         approve: bool,
         input: Option<String>,
     ) {
+        // F3: persist permission decisions before the engine borrow.
+        if let PendingPrompt::Permission(event) = &prompt {
+            self.record_permission_decision(
+                event.tab_id,
+                &event.origin.clone(),
+                event.permissions,
+                approve,
+            );
+        }
         if let Some(engine) = &mut self.engine {
             match &prompt {
                 PendingPrompt::Js(event) => {
@@ -2597,6 +2624,90 @@ impl BrowserShell {
     /// engine with the CEF command id (edit commands) or `None`
     /// for shell-handled rows (pin/split/link/image/sign-in).
     #[allow(dead_code)] // wired into the M4 menu render.
+    /// F3: permission host key for a tab (Space-scoped via
+    /// `permission_db_host`; verbatim origin for the global slot).
+    fn permission_host_for_tab(&self, tab_id: u64, origin: &str) -> String {
+        let key = self.session.space_key_of_tab(tab_id);
+        tessera_browser::core::permission_db_host(&key, origin)
+    }
+
+    /// F3: look up a stored decision; `Some` auto-answers without
+    /// prompting. Private tabs never consult storage (session-only).
+    fn stored_permission_decision(
+        &self,
+        tab_id: u64,
+        origin: &str,
+        permissions: u32,
+    ) -> Option<bool> {
+        if self
+            .session
+            .tab_by_id(tab_id)
+            .is_some_and(|tab| tab.private)
+        {
+            return None;
+        }
+        let host = self.permission_host_for_tab(tab_id, origin);
+        self.profile.as_ref().and_then(|store| {
+            store
+                .permission_decision_at(&host, 1, permissions, now_ms())
+                .ok()
+                .flatten()
+        })
+    }
+
+    /// F3: persist an answered decision (Space-scoped host).
+    /// Private tabs are never persisted (F21).
+    fn record_permission_decision(
+        &mut self,
+        tab_id: u64,
+        origin: &str,
+        permissions: u32,
+        granted: bool,
+    ) {
+        if self
+            .session
+            .tab_by_id(tab_id)
+            .is_some_and(|tab| tab.private)
+        {
+            return;
+        }
+        let host = self.permission_host_for_tab(tab_id, origin);
+        if let Some(store) = self.profile.as_mut() {
+            let _ = store.record_permission(&host, 1, permissions, granted, now_ms());
+        }
+    }
+
+    /// F3 "Forget this site": clear cookies + HTTP cache (scoped
+    /// context), stored permission decisions, and history visits
+    /// for the tab's current origin + Space only.
+    pub(crate) fn forget_site_for_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.session.tab_by_id(tab_id) else {
+            return;
+        };
+        let origin = tessera_browser::core::host_of(&tab.url);
+        if origin.is_empty() || Engine::is_internal(&tab.url) {
+            self.show_toast("Nothing to forget on this page".to_owned());
+            return;
+        }
+        let space_key = self.session.space_key_of_tab(tab_id);
+        let host = self.permission_host_for_tab(tab_id, &origin);
+        if let Some(engine) = &mut self.engine {
+            engine.clear_site_data(&origin, &space_key);
+        }
+        if let Some(store) = self.profile.as_mut() {
+            let _ = store.delete_permissions_for_host(&host);
+            let _ = store.delete_visits_with_prefix(&origin);
+        }
+        self.show_toast(format!("Forgot {origin} in this workspace"));
+        self.sync_omnibox_to_active_tab(window, cx);
+        self.sync_engine_host_focus();
+    }
+
     /// Files `tab_id` into `target_area` (core move + toast +
     /// forced dirty + reconcile). Context-changing moves toast the
     /// reload honesty note (the live browser keeps its creation
@@ -2745,6 +2856,10 @@ impl BrowserShell {
                 self.sync_engine_host_focus();
                 None
             }
+            ContextMenuChoice::ForgetSite => {
+                self.forget_site_for_tab(tab_id, window, cx);
+                None
+            }
             ContextMenuChoice::OpenImage => None,
             ContextMenuChoice::CopyLink => {
                 // F1: clean-copy the link (tracking params stripped
@@ -2836,6 +2951,14 @@ impl BrowserShell {
         let Some(prompt) = self.pending_prompts.pop_front() else {
             return;
         };
+        if let PendingPrompt::Permission(event) = &prompt {
+            self.record_permission_decision(
+                event.tab_id,
+                &event.origin.clone(),
+                event.permissions,
+                approve,
+            );
+        }
         if let Some(engine) = &mut self.engine {
             match &prompt {
                 PendingPrompt::Js(event) => {
@@ -5699,6 +5822,26 @@ mod tests {
             shell.letterboxed((0, 0, 801, 601)),
             (0, 0, 800, 600),
             "small remainders snap down"
+        );
+    }
+
+    #[test]
+    fn permission_host_scopes_by_space_key() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let id = shell.session.default_tabs[0].id;
+        assert_eq!(
+            shell.permission_host_for_tab(id, "https://example.com"),
+            "https://example.com",
+            "global slot keeps plain origin"
+        );
+        let area = shell.session.create_space("Research").expect("creates");
+        shell.session.switch_space(area);
+        shell.new_tab();
+        let named_id = shell.session.active_tab().expect("tab").id;
+        let host = shell.permission_host_for_tab(named_id, "https://example.com");
+        assert!(
+            host.starts_with("id:") && host.ends_with("\u{1f}https://example.com"),
+            "named Space prefixes its stable key: {host:?}"
         );
     }
 

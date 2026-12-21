@@ -1292,8 +1292,12 @@ impl CefEngine {
     /// false when no live browser exists yet (nothing to print).
     /// Delete CEF-side cookies for one origin (R6 step 10). Posted to
     /// the CEF UI thread; returns whether the task was queued.
-    pub fn clear_site_data(&mut self, origin: &str) -> bool {
-        let mut task = ClearSiteDataTask::new(origin.to_owned(), Arc::clone(&self.state));
+    pub fn clear_site_data(&mut self, origin: &str, space_key: &str) -> bool {
+        let mut task = ClearSiteDataTask::new(
+            origin.to_owned(),
+            space_key.to_owned(),
+            Arc::clone(&self.state),
+        );
         post_task(ThreadId::UI, Some(&mut task)) != 0
     }
 
