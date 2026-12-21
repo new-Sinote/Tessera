@@ -6,8 +6,8 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
-    WindowControlArea,
+    div, px, AppContext, Context, InteractiveElement, ParentElement, StatefulInteractiveElement,
+    Styled, WindowControlArea,
 };
 use tessera_browser::engine::Engine;
 
@@ -15,6 +15,34 @@ use super::{
     density_metrics, download_label, download_percent, sidebar_sections, BrowserShell,
     SIDEBAR_WIDTH,
 };
+
+/// Drag payload for filing a tab onto a workspace dot (Slice B4):
+/// tab id (identity) + title (drag-ghost display only; the move
+/// itself re-reads state by id).
+#[derive(Clone)]
+struct DraggedTab {
+    tab_id: u64,
+    title: String,
+}
+
+/// Drag ghost rendered while filing a tab: a small title chip.
+struct DraggedTabGhost(String);
+
+impl gpui_kit::Render for DraggedTabGhost {
+    fn render(
+        &mut self,
+        _window: &mut gpui_kit::Window,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(crate::theme::RADIUS_ROW))
+            .bg(gpui_kit::rgba(crate::theme::SURFACE_TAB_ACTIVE))
+            .text_size(px(12.0))
+            .child(self.0.clone())
+    }
+}
 
 impl BrowserShell {
     /// Zen glass sidebar (measured geometry): borderless flush
@@ -423,89 +451,101 @@ impl BrowserShell {
                     .next()
                     .map(|c| c.to_uppercase().collect::<String>())
                     .unwrap_or_default();
-                column = column.child(
-                    div()
-                        .id(format!("tab-{tab_id}"))
-                        .mt(px(if seen_separator || has_pinned {
-                            crate::theme::TAB_ROW_GAP
-                        } else {
-                            crate::theme::SPACE_TO_FIRST_ROW_GAP
-                        }))
-                        .h(px(metrics.tab_row))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(crate::theme::TAB_ICON_GAP))
-                        .pl(px(crate::theme::TAB_PAD_LEFT))
-                        .pr(px(4.0))
-                        .rounded(px(crate::theme::RADIUS_ROW))
-                        .cursor_pointer()
-                        .when(is_active, |this| {
-                            this.bg(gpui_kit::rgba(crate::theme::SURFACE_TAB_ACTIVE))
-                                .text_color(theme.sidebar_primary_foreground)
-                        })
-                        .hover(|style| style.bg(theme.sidebar_accent))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            let was_editing = this.omnibox_editing;
-                            if this.activate_tab_by_id(tab_id) {
+                let mut tab_row = div()
+                    .id(format!("tab-{tab_id}"))
+                    .mt(px(if seen_separator || has_pinned {
+                        crate::theme::TAB_ROW_GAP
+                    } else {
+                        crate::theme::SPACE_TO_FIRST_ROW_GAP
+                    }))
+                    .h(px(metrics.tab_row))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(crate::theme::TAB_ICON_GAP))
+                    .pl(px(crate::theme::TAB_PAD_LEFT))
+                    .pr(px(4.0))
+                    .rounded(px(crate::theme::RADIUS_ROW))
+                    .cursor_pointer()
+                    .when(is_active, |this| {
+                        this.bg(gpui_kit::rgba(crate::theme::SURFACE_TAB_ACTIVE))
+                            .text_color(theme.sidebar_primary_foreground)
+                    })
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let was_editing = this.omnibox_editing;
+                        if this.activate_tab_by_id(tab_id) {
+                            this.sync_omnibox_to_active_tab(window, cx);
+                            if was_editing {
+                                this.leave_omnibox(window, cx);
+                            }
+                            this.sync_engine_host_focus();
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(crate::theme::TAB_FAVICON_SIZE))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(avatar_bg)
+                            .text_size(px(10.0))
+                            .text_color(active_dot)
+                            .child(initial),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
+                    .when(tab.pinned, |this| {
+                        this.child(crate::tarn_icon::icon(
+                            crate::tarn_icon::Icon::Pin,
+                            crate::tarn_icon::ICON_SMALL,
+                            theme.muted_foreground.into(),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .id(format!("tab-close-{tab_id}"))
+                            .flex_shrink_0()
+                            .size(px(18.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                let was_editing = this.omnibox_editing;
+                                this.close_tab_by_id(tab_id);
                                 this.sync_omnibox_to_active_tab(window, cx);
                                 if was_editing {
                                     this.leave_omnibox(window, cx);
                                 }
                                 this.sync_engine_host_focus();
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(crate::theme::TAB_FAVICON_SIZE))
-                                .rounded(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(avatar_bg)
-                                .text_size(px(10.0))
-                                .text_color(active_dot)
-                                .child(initial),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
-                        .when(tab.pinned, |this| {
-                            this.child(crate::tarn_icon::icon(
-                                crate::tarn_icon::Icon::Pin,
-                                crate::tarn_icon::ICON_SMALL,
+                                cx.notify();
+                            }))
+                            .child(crate::tarn_icon::icon(
+                                crate::tarn_icon::Icon::Close,
+                                11.0,
                                 theme.muted_foreground.into(),
-                            ))
-                        })
-                        .child(
-                            div()
-                                .id(format!("tab-close-{tab_id}"))
-                                .flex_shrink_0()
-                                .size(px(18.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.sidebar_accent))
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    cx.stop_propagation();
-                                    let was_editing = this.omnibox_editing;
-                                    this.close_tab_by_id(tab_id);
-                                    this.sync_omnibox_to_active_tab(window, cx);
-                                    if was_editing {
-                                        this.leave_omnibox(window, cx);
-                                    }
-                                    this.sync_engine_host_focus();
-                                    cx.notify();
-                                }))
-                                .child(crate::tarn_icon::icon(
-                                    crate::tarn_icon::Icon::Close,
-                                    11.0,
-                                    theme.muted_foreground.into(),
-                                )),
-                        ),
-                );
+                            )),
+                    );
+                // Drag-to-file: only non-private tabs, and never a
+                // sole tab (core refuses both; no dead drag surface).
+                if !tab.private && active_tabs.len() > 1 {
+                    tab_row = tab_row.on_drag(
+                        DraggedTab {
+                            tab_id,
+                            title: tab.title.clone(),
+                        },
+                        |dragged, _pos, _window, cx| {
+                            cx.new(|_| DraggedTabGhost(dragged.title.clone()))
+                        },
+                    );
+                }
+                column = column.child(tab_row);
             }
 
             // Divider + New Tab row.
@@ -689,6 +729,9 @@ impl BrowserShell {
                     .rounded(px(crate::theme::RADIUS_ROW))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                        this.file_tab_by_drag(dragged.tab_id, 0, window, cx);
+                    }))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         let was_editing = this.omnibox_editing;
                         this.switch_space(0);
@@ -722,6 +765,9 @@ impl BrowserShell {
                     .rounded(px(crate::theme::RADIUS_ROW))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                        this.file_tab_by_drag(dragged.tab_id, area, window, cx);
+                    }))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         let was_editing = this.omnibox_editing;
                         this.switch_space(area);

@@ -205,6 +205,8 @@ pub(crate) enum ContextMenuChoice {
     ViewSource,
     TogglePin,
     ToggleSplit,
+    MoveTabToArea(usize),
+    OpenLinkInArea(usize),
     FillSaved,
     GenerateFill,
     SaveSignIn,
@@ -224,6 +226,8 @@ impl ContextMenuChoice {
             Self::ViewSource => "View source",
             Self::TogglePin => "Pin tab",
             Self::ToggleSplit => "Open in split view",
+            Self::MoveTabToArea(_) => "Move tab to workspace",
+            Self::OpenLinkInArea(_) => "Open link in workspace",
             Self::FillSaved => "Fill saved sign-in",
             Self::GenerateFill => "Generate password & fill",
             Self::SaveSignIn => "Save sign-in",
@@ -276,6 +280,52 @@ fn context_menu_rows(
     }
     if has_page {
         rows.push(ContextMenuChoice::ViewSource);
+    }
+    rows
+}
+
+/// Display name of an area for filing rows ("Default tabs" or the
+/// named Space's current name).
+fn area_display_name(session: &Session, area: usize) -> String {
+    if area == 0 {
+        "Default tabs".to_owned()
+    } else {
+        session
+            .spaces
+            .get(area - 1)
+            .map_or_else(|| "Workspace".to_owned(), |space| space.name.clone())
+    }
+}
+
+/// Filing rows appended to the page context menu (Slice B4): move
+/// this tab into each other area, open the link in each area. Move
+/// rows vanish for private tabs and for a sole tab (core would
+/// refuse either way) — no dead controls. Areas are flat rows
+/// (no submenu primitive); `0` is the default area when enabled.
+fn filing_menu_rows(session: &Session, tab_id: u64, has_link: bool) -> Vec<ContextMenuChoice> {
+    let mut rows = Vec::new();
+    let areas: Vec<usize> = (0..=session.spaces.len())
+        .filter(|&area| area >= 1 || session.default_area_enabled())
+        .collect();
+    if let (Some(source), Some(tab)) =
+        (session.area_index_of_tab(tab_id), session.tab_by_id(tab_id))
+    {
+        let source_len = if source == 0 {
+            session.default_tabs.len()
+        } else {
+            session.spaces.get(source - 1).map_or(0, |s| s.tabs.len())
+        };
+        if !tab.private && source_len > 1 {
+            rows.extend(
+                areas
+                    .iter()
+                    .filter(|&&area| area != source)
+                    .map(|&area| ContextMenuChoice::MoveTabToArea(area)),
+            );
+        }
+    }
+    if has_link {
+        rows.extend(areas.into_iter().map(ContextMenuChoice::OpenLinkInArea));
     }
     rows
 }
@@ -2426,6 +2476,48 @@ impl BrowserShell {
     /// engine with the CEF command id (edit commands) or `None`
     /// for shell-handled rows (pin/split/link/image/sign-in).
     #[allow(dead_code)] // wired into the M4 menu render.
+    /// Files `tab_id` into `target_area` (core move + toast +
+    /// forced dirty + reconcile). Context-changing moves toast the
+    /// reload honesty note (the live browser keeps its creation
+    /// context until recreated). Returns the core result for tests.
+    pub(crate) fn file_tab(
+        &mut self,
+        tab_id: u64,
+        target_area: usize,
+    ) -> Result<bool, &'static str> {
+        match self.session.move_tab_to_area(tab_id, target_area) {
+            Ok(context_changed) => {
+                self.show_toast(if context_changed {
+                    "Tab moved — page reloads in the new workspace".to_owned()
+                } else {
+                    "Tab is already there".to_owned()
+                });
+                let now = now_ms();
+                self.mark_session_dirty_forced(now);
+                self.reconcile_engine();
+                Ok(context_changed)
+            }
+            Err(reason) => {
+                self.show_toast(reason.to_owned());
+                Err(reason)
+            }
+        }
+    }
+
+    /// Filing completion for drag/menu paths: `file_tab` plus an
+    /// omnibox resync (the active tab may have changed identity).
+    pub(crate) fn file_tab_by_drag(
+        &mut self,
+        tab_id: u64,
+        target_area: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_tab(tab_id, target_area).is_ok() {
+            self.sync_omnibox_to_active_tab(window, cx);
+        }
+    }
+
     fn run_context_menu_choice(
         &mut self,
         window: &mut Window,
@@ -2468,8 +2560,53 @@ impl BrowserShell {
             }
             ContextMenuChoice::OpenLink => {
                 if !event.link_url.is_empty() {
-                    // Open in a new tab beside the opener (egui twin).
-                    let _ = tab_id;
+                    // Open in a new tab in the active area; privacy
+                    // inherits from the source tab (F21-style rule).
+                    let private = self
+                        .session
+                        .tab_by_id(tab_id)
+                        .is_some_and(|tab| tab.private);
+                    let id = self
+                        .session
+                        .new_tab_with_url(event.link_url.clone(), private);
+                    if private {
+                        if let Some(engine) = &mut self.engine {
+                            engine.set_tab_private(id);
+                        }
+                    }
+                    let now = now_ms();
+                    self.mark_session_dirty(now);
+                    self.reconcile_engine();
+                    self.sync_omnibox_to_active_tab(window, cx);
+                }
+                None
+            }
+            ContextMenuChoice::MoveTabToArea(area) => {
+                self.file_tab_by_drag(tab_id, area, window, cx);
+                None
+            }
+            ContextMenuChoice::OpenLinkInArea(area) => {
+                if !event.link_url.is_empty() {
+                    let private = self
+                        .session
+                        .tab_by_id(tab_id)
+                        .is_some_and(|tab| tab.private);
+                    if let Some(id) =
+                        self.session
+                            .open_tab_in_area(event.link_url.clone(), area, private)
+                    {
+                        if private {
+                            if let Some(engine) = &mut self.engine {
+                                engine.set_tab_private(id);
+                            }
+                        }
+                        let now = now_ms();
+                        self.mark_session_dirty(now);
+                        self.reconcile_engine();
+                        if self.session.active_area() == area {
+                            self.sync_omnibox_to_active_tab(window, cx);
+                        }
+                    }
                 }
                 None
             }
@@ -5146,6 +5283,70 @@ mod tests {
         assert_eq!(input.as_deref(), Some("user-typed"));
         // Blank/cancelled answers never send user text.
         assert_eq!(shell.prompt_answer_input(false), None);
+    }
+
+    #[test]
+    fn filing_rows_list_targets_including_default() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let area = shell.session.create_space("Research").expect("creates");
+        shell.new_tab();
+        let tab_id = shell.session.default_tabs[0].id;
+        let rows = filing_menu_rows(&shell.session, tab_id, true);
+        assert!(
+            rows.contains(&ContextMenuChoice::MoveTabToArea(area)),
+            "move rows include the named area: {rows:?}"
+        );
+        assert!(
+            !rows.contains(&ContextMenuChoice::MoveTabToArea(0)),
+            "source area excluded from move rows"
+        );
+        assert!(rows.contains(&ContextMenuChoice::OpenLinkInArea(0)));
+        assert!(rows.contains(&ContextMenuChoice::OpenLinkInArea(area)));
+        // Private tabs get no move rows (core refuses anyway).
+        let private_id = shell.new_private_tab();
+        let rows = filing_menu_rows(&shell.session, private_id, false);
+        assert!(
+            rows.iter()
+                .all(|row| !matches!(row, ContextMenuChoice::MoveTabToArea(_))),
+            "private tab has no move rows: {rows:?}"
+        );
+        // A sole tab cannot leave its area: no move rows.
+        let seed_id = shell.session.spaces[0].tabs[0].id;
+        let rows = filing_menu_rows(&shell.session, seed_id, false);
+        assert!(
+            rows.iter()
+                .all(|row| !matches!(row, ContextMenuChoice::MoveTabToArea(_))),
+            "sole tab has no move rows: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn file_tab_moves_and_toasts_refusal() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let area = shell.session.create_space("Research").expect("creates");
+        shell.new_tab();
+        let tab_id = shell.session.default_tabs[0].id;
+        assert_eq!(shell.file_tab(tab_id, area), Ok(true));
+        assert_eq!(shell.session.area_index_of_tab(tab_id), Some(area));
+        assert!(
+            shell
+                .toasts
+                .back()
+                .is_some_and(|toast| toast.contains("reloads")),
+            "context-changing move toasts the reload honesty note"
+        );
+        let private_id = shell.new_private_tab();
+        assert_eq!(
+            shell.file_tab(private_id, area),
+            Err("private tabs cannot be moved")
+        );
+        assert!(
+            shell
+                .toasts
+                .back()
+                .is_some_and(|toast| toast.contains("private")),
+            "refusal reason reaches the user as a toast"
+        );
     }
 
     #[test]

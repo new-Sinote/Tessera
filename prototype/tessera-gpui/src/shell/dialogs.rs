@@ -12,7 +12,10 @@ use gpui_kit::{
 };
 use tessera_browser::engine::JsDialogKind;
 
-use super::{context_menu_rows, prompt_buttons, BrowserShell, ContextMenuChoice, PendingPrompt};
+use super::{
+    area_display_name, context_menu_rows, filing_menu_rows, prompt_buttons, BrowserShell,
+    ContextMenuChoice, PendingPrompt,
+};
 
 impl BrowserShell {
     fn prompt_button(
@@ -98,23 +101,33 @@ impl BrowserShell {
         }
         // Context-menu rows (M4): full egui choice map.
         if let PendingPrompt::ContextMenu(event) = prompt {
-            let choices = context_menu_rows(
+            let mut choices = context_menu_rows(
                 !event.link_url.is_empty(),
                 !event.source_url.is_empty(),
                 !event.selection_text.is_empty(),
                 event.is_editable,
                 !event.page_url.is_empty(),
             );
+            choices.extend(filing_menu_rows(
+                &self.session,
+                event.tab_id,
+                !event.link_url.is_empty(),
+            ));
             for choice in choices {
                 let is_active_pin = matches!(choice, ContextMenuChoice::TogglePin)
                     && self
                         .session
                         .tab_by_id(event.tab_id)
                         .is_some_and(|t| t.pinned);
-                let label = if matches!(choice, ContextMenuChoice::TogglePin) && is_active_pin {
-                    "Unpin tab"
-                } else {
-                    choice.label()
+                let label = match choice {
+                    ContextMenuChoice::TogglePin if is_active_pin => "Unpin tab".to_owned(),
+                    ContextMenuChoice::MoveTabToArea(area) => {
+                        format!("Move tab to {}", area_display_name(&self.session, area))
+                    }
+                    ContextMenuChoice::OpenLinkInArea(area) => {
+                        format!("Open link in {}", area_display_name(&self.session, area))
+                    }
+                    _ => choice.label().to_owned(),
                 };
                 strip = strip.child(
                     div()
