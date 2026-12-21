@@ -1,12 +1,16 @@
 <p align="center">
-  <img src="docs/prototype/screenshots/01-newtab.png" alt="Tessera new tab - Pure Black edition" width="820">
+  <img src="assets/logo.png" alt="Tessera logo" width="220">
+</p>
+
+<p align="center">
+  <img src="docs/prototype/screenshots/01-newtab.png" alt="Tessera new tab page" width="820">
 </p>
 
 <h1 align="center">Tessera</h1>
 
 <p align="center">
   <strong>Calm. Fast. Yours.</strong><br>
-  A CEF-based desktop browser built in Rust for Windows — Pure Black shell, real Chromium web content, local-first privacy.
+  A CEF-based desktop browser built in Rust for Windows — a calm GPUI shell, real Chromium web content, local-first privacy.
 </p>
 
 <p align="center">
@@ -17,7 +21,7 @@
   <a href="#privacy-and-honesty"><img src="https://img.shields.io/badge/telemetry-none-1ed760?style=flat-square" alt="No telemetry"></a>
 </p>
 
-> **Status: R0–R6 complete (2026-12-20, HEAD `b655686` + housekeeping).** The Pure Black shell and embedded CEF 158.1.1 engine are integrated and verified on Windows 11. Real history, bookmarks, downloads, permissions, session restore, Spaces with isolated request contexts, split view, ad/tracker blocking, third-party-cookie blocking, HTTPS-first, fingerprinting reduction, an enforced memory saver, a DPAPI-sealed credential vault with a Windows Hello gate, and env-gated DevTools all ship and are covered by 102 unit tests plus live isolated-profile checks (clean exit, crash-marker recovery, split rendering). This is still an early prototype, not a daily-driver replacement — see [Known limits](#known-limits). Performance validation and production packaging (R7) are deliberately deferred. On 2026-12-18 the user directed removing Servo entirely and changing the browser to CEF; see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md).
+> **Status: R0–R6 complete; post-R6 anti-bloat, onboarding, and Phase 6 privacy work landed 2026-12-21 (HEAD `a1f2eaa`).** The GPUI shell and embedded CEF 158.1.1 engine are integrated and verified on Windows 11. Real history, bookmarks, downloads, permissions, session restore, Spaces with isolated request contexts, split view, ad/tracker blocking, third-party-cookie blocking, HTTPS-first, fingerprinting reduction, tracking-parameter stripping, an enforced memory saver, a DPAPI-sealed credential vault with a Windows Hello gate, env-gated DevTools, a first-run Browser-Origin Picker, a Settings Feature Catalog, Space management, omnibox feature discovery, and per-site Shields overrides for parameter stripping ship with **188 browser tests + 87 GPUI tests** and live isolated-profile checks (clean exit, crash-marker recovery, onboarding, and launch verification). This is still an early prototype, not a daily-driver replacement — see [Known limits](#known-limits). Performance validation and production packaging (R7) are deliberately deferred. On 2026-12-18 the user directed removing Servo entirely and changing the browser to CEF; see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md).
 
 ---
 
@@ -30,7 +34,7 @@ Most browsers compete by stacking more features onto the same dashboard-shaped c
 The repository contains:
 
 - **Phase 1 — Sourced knowledge base.** Markdown under [`docs/knowledge-base/`](docs/knowledge-base/README.md) (numbered docs 01–17, competitor/technology research, ADRs, `MISTAKES.md`). Every important claim carries a citation and evidence label; no benchmarks or APIs were invented.
-- **R0–R6 implementation.** `prototype/tessera-browser`: one Cargo package implementing the Tessera shell and the CEF integration, with bundled Geist type, Lucide icons, a SQLite profile DB, enforced privacy controls, tab lifecycle, split view, per-Space isolation, and the credential vault.
+- **R0–R6 implementation plus post-R6 slices.** `prototype/tessera-browser` is the shared core/engine library, and `prototype/tessera-gpui` is the production shell. Together they provide bundled Geist type, Lucide icons, a SQLite profile DB, enforced privacy controls, tab lifecycle, split view, per-Space isolation, tracking-parameter stripping, onboarding/catalog surfaces, and the credential vault.
 - **Research libraries.** [`docs/research/`](docs/research/README.md) (audits, CEF integration notes, peer reviews, Thorium/Ardia/Cra notes, and the merged implementation list) and the knowledge-base research set.
 
 ## Screenshots
@@ -47,19 +51,20 @@ Screenshots from the Phase 2 verification run are in [`docs/prototype/screenshot
 | Area | What works today | Evidence |
 | --- | --- | --- |
 | Window and chrome | Undecorated resizable window, 1440x920 default, 1040x680 minimum; merged title + tab bar with drag, double-click maximize, minimize, maximize/restore and close; neutral hover states | Verified live |
-| Tabs and Spaces | Studio, Research, Personal; create/switch/close (`+`, `X`, `Ctrl+T/W`, `Ctrl+Tab` cycle); pinned tabs; per-Space isolated cookies/logins (separate CEF request contexts); split view (up to 4 panes, divider drag, persists across restarts) | Verified live + unit tests |
-| Sidebar | Collapsible via toolbar or `Ctrl+B`; Spaces with live tab counts; Library (bookmarks/history/downloads); engine row; Local profile footer | Verified live |
-| Navigation | Omnibox with select-all replacement, paste-and-go, `Esc` restore; Back/Forward/Reload; per-tab history stacks; scheme allowlist (`http/https/file/data/blob/about`); HTTPS-first upgrade of `http://` main-frame navigations | Verified live + unit tests |
+| Tabs and Spaces | Studio, Research, Personal plus user-created Spaces; create/rename/delete, switch/close (`+`, `X`, `Ctrl+T/W`, `Ctrl+Tab` cycle); pinned tabs; isolated CEF request contexts for non-legacy Spaces; split view (up to 4 panes, divider drag, persists across restarts) | Verified live + unit tests |
+| Sidebar | Collapsible via toolbar or `Ctrl+B`; Spaces with live tab counts and footer add button; Library (bookmarks/history/downloads); engine row; Local profile footer | Verified live |
+| Navigation | Omnibox with select-all replacement, paste-and-go, `Esc` restore, ranked suggestions, and disabled-feature discovery; Back/Forward/Reload; per-tab history stacks; scheme allowlist (`http/https/file/data/blob/about`); HTTPS-first upgrade of `http://` main-frame navigations; tracking parameters stripped before load | Verified live + unit tests |
 | Web rendering | CEF 158.1.1 renders pages in native child windows (one per web tab, sandboxed via the bootstrap layout); PDF links use CEF's built-in viewer | Verified live |
 | Page input | Click, typing, wheel routed to the CEF window; shell shortcuts forwarded from page focus; URL/title/scroll sync back to the shell with navigation ownership (no link-click bounce) | Verified live |
-| Privacy engine | Ad/tracker blocking (bundled EasyList, observable counter), third-party cookie blocking (save + send), HTTPS-first, fingerprinting reduction (JS surface narrowing), per-site permission prompts with persisted, Space-scoped decisions | Verified live + unit tests |
+| Privacy engine | Ad/tracker blocking (bundled EasyList, observable counter), third-party cookie blocking (save + send), HTTPS-first, fingerprinting reduction (JS surface narrowing), tracking-parameter stripping, and per-site permission prompts with persisted decisions | Verified live + unit tests |
 | Memory saver | Enforced lifecycle: discard idle tabs (browser closed, tab kept), auto-archive stale tabs (searchable Recently-closed), audible/pinned/split/private exemptions, activity protection | Verified live + unit tests |
-| Profile DB | `%APPDATA%\Tessera\profile.db` (SQLite, WAL, schema v8): visits + FTS5 search, bookmarks, downloads, permissions, session blob with rotated backups + crash marker, archive, sealed credentials. Private tabs write nothing. | Verified live (migration + kill/relaunch checks) |
+| Profile DB | `%APPDATA%\Tessera\profile.db` (SQLite, WAL, schema v8): visits + FTS5 search, bookmarks, downloads, permissions, per-site Shields overrides, session blob with rotated backups + crash marker, archive, sealed credentials. Private tabs write nothing. | Verified live (migration + kill/relaunch checks) |
 | Downloads | Progress, pause/resume/cancel, open-folder, library page, risky-type gating with explicit confirmation; Mark-of-the-Web preserved | Verified live |
 | Credentials | DPAPI-sealed vault (per-user), Windows Hello consent gate, exact-origin matching, vault-backed HTTP auth, per-site delete / clear-all in Settings | Unit tests (incl. live DPAPI round-trip); UI fill pending (see limits) |
 | Find / Zoom / Print | Ctrl+F find bar with counts, per-tab zoom, CEF print flow | Verified live |
 | DevTools | `show_dev_tools` + CDP port 9222, both only under `TESSERA_DEVTOOLS=1` (off by default) | Unit tests (gate); live window unproven |
-| Settings | Appearance, Performance (memory saver enforced), Privacy & security (all toggles enforced), Extensions (honest not-implemented), Engine, About; auto-save; Reset to defaults | Verified live |
+| Settings | Appearance, Performance (memory saver enforced), Privacy & security (all toggles enforced), Features (searchable registry catalog with honest non-toggle badges), Spaces (create/rename/delete), Extensions (honest not-implemented), Engine, About; auto-save; Reset to defaults | Verified live |
+| Onboarding | First-run Browser-Origin Picker and preset starting points; existence-only installed-browser detection (no profile reads or network); Skip writes nothing; existing installs migrate silently; re-runnable from Settings → Features | Verified live + unit tests |
 | Keyboard shortcuts | `Ctrl+T/W/L/B/R/,`, `Ctrl+Tab`/`Ctrl+Shift+Tab`, `Alt+Left/Right`, `F5`, `Esc`, `Ctrl+F`, plus page-forwarded shell shortcuts | Verified live |
 
 **Not in this build:** in-page form autofill UI + save-on-submit capture (vault reaches HTTP auth only), WebAuthn/passkey authenticator, Chrome/Firefox extensions, Widevine DRM streaming, sync/accounts, multi-window, installer/auto-update, screen-reader page tree, AI features (by design — never).
@@ -74,7 +79,7 @@ Screenshots from the Phase 2 verification run are in [`docs/prototype/screenshot
 - **Media/DRM:** no Widevine (no `widevinecdm` in the CEF distribution; licensing path open — see `docs/research/TESSERA_IMPLEMENTATION_LIST.md`). Open codecs only: VP9/AV1/Opus/WebM as CEF provides (D2 — we do not build Chromium). H.264/AAC decoder strings exist in the pinned `libcef.dll`, but live decode is **unverified** (result channels failed in this build; see `docs/research/G2_CODEC_VERIFICATION.md`) — treat H.264/AAC playback as unsupported until measured.
 - **Credentials:** DPAPI protects against other local users, not same-user malware or offline disk theft (see the vault threat model). Form autofill UI and capture-on-submit are not wired yet.
 - **DevTools:** window rendering unproven (the CEF distribution ships no `devtools_resources.pak`); no CDP test client.
-- **Spaces are keyed by name** (no rename UI exists); renaming a Space in future would orphan its context/permissions.
+- **Spaces and permissions:** Spaces have stable IDs, rename/delete UI, and isolated CEF request contexts. Per-Space permission-host scoping is implemented in core but is not yet wired into every GPUI/CEF permission path, so do not rely on it as a completed isolation boundary yet.
 - **Environment:** verified on one Windows 11 machine at 100% scaling.
 
 ## Verification
@@ -85,9 +90,9 @@ Gate (run from both crates with the MSVC environment loaded and proxy variables 
 | --- | --- |
 | `cargo fmt --check` | Passed, exit 0 (both crates) |
 | `cargo clippy --offline --all-targets -- -D warnings` | Passed, exit 0 (both crates) |
-| `cargo test --offline` | **tessera-browser: 140 passed · tessera-gpui: 53 passed**, 0 failed |
+| `cargo test --offline` | **tessera-browser: 188 passed · tessera-gpui: 87 passed**, 0 failed |
 | `cargo build --offline --release` | Passed (plain bin + `--features sandbox` cdylib) |
-| Live isolated-profile runs | Split renders + survives relaunch; force-kill leaves `clean_exit=0` and relaunch recovers the session; clean exit sets `clean_exit=1` and rotates backups; schema migrates to v4; release bundle launches and exits cleanly |
+| Live isolated-profile runs | Split renders + survives relaunch; force-kill leaves `clean_exit=0` and relaunch recovers the session; clean exit sets `clean_exit=1` and rotates backups; schema migrates to v8; release bundle launches and exits cleanly |
 
 - **Executable:** `tessera_gpui.exe` (CEF bootstrap) + `tessera_gpui.dll` client + CEF runtime beside it (~443 MB total; gitignored — rebuild in `prototype/tessera-gpui` with `cargo build --offline --release --features sandbox --lib` + `docs/prototype/bundle-sandbox.ps1 -Release -SourceRoot .\prototype\tessera-gpui -DllName tessera_gpui.dll -ExeName tessera_gpui.exe`).
 - **History:** Phase 2 evidence in [Development Report](docs/prototype/DEVELOPMENT_REPORT.md); R0–R6 evidence in git commits and `docs/prototype/CEF_HANDLER_PROBES.md`.
@@ -112,8 +117,8 @@ flowchart TD
 - **One window, two surfaces:** the GPUI shell paints the chrome and internal pages; CEF renders each web tab in its own native child HWND over the content rect (CEF runs its own UI thread and helper processes). Split view subdivides the content rect into per-pane child windows.
 - **Engine/session sync:** Omnibox submissions and Back/Forward are reconciled into CEF before painting; CEF URL/title/navigation events sync back without duplicating history or overwriting a freshly submitted URL (navigation ownership — see `MISTAKES.md` entries 30–39 and 53).
 - **Input routing:** pointer/wheel/keyboard input goes to the CEF child window natively; shell shortcuts pressed while the page has focus are forwarded by CEF's keyboard handler to the shell; clicking the omnibox returns focus to chrome, clicking the page returns it to content.
-- **Privacy enforcement points:** resource handler (adblock + third-party-cookie filter), `OnBeforeBrowse` (scheme allowlist + HTTPS-first), load handler (fingerprinting reduction), permission handler (persisted, Space-scoped decisions), request handler (cert errors hard-blocked; vault-backed HTTP auth).
-- **Pure Black design rules:** neutral-only palette (R=G=B, unit-tested), bundled Geist typography, Lucide-only icons, flat surfaces, restrained 0.16 s motion, honest copy.
+- **Privacy enforcement points:** resource handler (adblock + third-party-cookie filter), `OnBeforeBrowse` (scheme allowlist, HTTPS-first, and pre-request tracking-parameter stripping), load handler (fingerprinting reduction), permission handler (persisted decisions), request handler (cert errors hard-blocked; vault-backed HTTP auth), and shell submission (tracking parameters removed before navigation).
+- **Design rules:** neutral evaluated chrome (Zen glass tokens over the Acrylic window backdrop), bundled Geist typography, Lucide-only icons, flat surfaces, restrained motion, and honest copy. Post-retirement GPUI pages should not reintroduce the former egui Pure Black palette as product branding.
 - **Explicit engine (no silent substitution):** CEF is the linked web engine, chosen by the user on 2026-12-18 when Servo was removed (see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md)). `--engine=servo`/`webview2` fail with an explicit removal error instead of silently changing engines.
 
 ## Privacy and honesty
@@ -121,7 +126,7 @@ flowchart TD
 - **No telemetry, no account, no cloud.** The shell itself makes no background network requests. Crash reporting is not wired (opt-in only, when built).
 - **Web requests only through CEF** when pages are loaded.
 - **No fake data.** No invented blocked-request counts, download speeds, history entries, bookmarks, profiles or memory savings. Counters shown are real (adblock blocks this session; archive/recall counts from the DB).
-- **Every visible toggle does something.** Memory saver, ad blocking, third-party cookies, HTTPS-first and fingerprinting are enforced; settings copy says how, and known limits are stated plainly.
+- **Every visible toggle does something.** Memory saver, ad blocking, third-party cookies, HTTPS-first, fingerprinting, and tracking-parameter stripping are enforced; settings copy says how, and known limits are stated plainly.
 - **Local profile only.** `%APPDATA%\Tessera\` (settings + profile.db) and `%LOCALAPPDATA%\Tessera\cef-cache`. Private tabs write nothing to disk.
 
 ## Requirements
@@ -170,7 +175,7 @@ continue/
 ├── prototype/
 │   ├── tessera-gpui/                 # production GPUI shell (Zen chrome)
 │   │   ├── Cargo.toml / Cargo.lock
-│   │   └── src/                      # lib.rs run + RunWinMain, main.rs, shell.rs, theme.rs
+│   │   └── src/                      # lib.rs run + RunWinMain, main.rs, shell/ modules, theme.rs
 │   └── tessera-browser/              # shared core/engine library (rlib)
 │       ├── Cargo.toml / Cargo.lock
 │       ├── assets/fonts/             # Geist TTFs + OFL.txt + LICENSE.txt
@@ -187,7 +192,7 @@ continue/
 
 ## Roadmap
 
-R0–R6 are complete. Performance validation (owner-gated, before R7) and production packaging (R7) are deliberately deferred; the research-derived backlog lives in [`docs/research/TESSERA_IMPLEMENTATION_LIST.md`](docs/research/TESSERA_IMPLEMENTATION_LIST.md), and the stage plan in [`docs/research/IMPLEMENTATION_ROADMAP.md`](docs/research/IMPLEMENTATION_ROADMAP.md).
+R0–R6 are complete, followed by the 2026-12-21 GPUI cutover, anti-bloat/onboarding work, Phase 6 privacy wiring, and per-Space CEF context isolation. Performance validation (owner-gated, before R7) and production packaging (R7) are deliberately deferred; the research-derived backlog lives in [`docs/research/TESSERA_IMPLEMENTATION_LIST.md`](docs/research/TESSERA_IMPLEMENTATION_LIST.md), and the stage plan in [`docs/research/IMPLEMENTATION_ROADMAP.md`](docs/research/IMPLEMENTATION_ROADMAP.md).
 
 | Stage | Scope | Status |
 | --- | --- | --- |
@@ -198,6 +203,7 @@ R0–R6 are complete. Performance validation (owner-gated, before R7) and produc
 | R4 | Tab lifecycle (freeze/discard, archive), split view, session hardening, per-Space isolation | **Done** |
 | R5 | DevTools (env-gated) + CDP groundwork | **Partial** (harness + live DevTools window pending) |
 | R6 | Identity & privacy depth (vault, Hello gate, cookie/HTTPS/fingerprint enforcement, per-site controls) | **Done through step 10** (WebAuthn + form-autofill UI pending) |
+| — | Post-R6 GPUI, onboarding/catalog, Spaces, Phase 6 privacy, isolation | **Done through the reviewed slices** (Shields layer UI/enforcement, live copy-clean path, and letterbox wiring remain follow-ups) |
 | — | Performance validation (1-vs-10-tab baseline) | Deferred by owner direction |
 | R7 | Production (installer/MSIX, signing, updater, CI) | Not started |
 
@@ -232,7 +238,7 @@ No. This build links only CEF as its web engine, chosen explicitly by the user o
 Not yet. Storage, privacy, memory and credentials work, but tab crash isolation beyond CEF defaults, form autofill, WebAuthn, extensions, DRM, installer/updater and accessibility still need work.
 
 **Are the privacy switches real?**
-Yes — all five (ad/tracker blocking, third-party cookies, HTTPS-first, fingerprinting, memory saver) are enforced by the engine and say so. The Extensions page honestly reports the runtime is not implemented.
+Yes — ad/tracker blocking, third-party cookies, HTTPS-first, fingerprinting, memory saver, and tracking-parameter stripping are enforced. Per-site Shields overrides are stored and currently enforce parameter stripping; the remaining layer toggles/enforcement are follow-up work. The Extensions page honestly reports the runtime is not implemented.
 
 **Does split view persist?**
 Yes — panes, focus and divider ratio serialize with the session and restore after restart (with id remapping). Splits clear when you switch Spaces or close panes down to one.
