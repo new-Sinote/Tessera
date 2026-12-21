@@ -172,6 +172,117 @@ pub enum FeatureClass {
     SecuritySensitiveOptIn,
 }
 
+/// Registry v2 (step 4): what a feature costs to keep alive. A hidden
+/// `UserEndpoint` row must never run without an explicit user-configured
+/// endpoint + consent — presets/origin packs always force it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostBadge {
+    /// Shell presentation only (density, zoom, motion).
+    UiOnly,
+    /// Runs entirely with local state (blockers, saver, retention).
+    LocalOnly,
+    /// Contacts a user-configured endpoint; never auto-enabled.
+    UserEndpoint,
+}
+
+/// Step 4: browser a first-run user is coming from (welcome packs).
+/// Detection is local path existence only (see `platform` detector,
+/// step 5) — origin tags never lower the privacy floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserOrigin {
+    ArcZen,
+    ChromeEdge,
+    FirefoxFloorp,
+    Vivaldi,
+    BravePrivacy,
+}
+
+impl BrowserOrigin {
+    pub const ALL: [BrowserOrigin; 5] = [
+        BrowserOrigin::ArcZen,
+        BrowserOrigin::ChromeEdge,
+        BrowserOrigin::FirefoxFloorp,
+        BrowserOrigin::Vivaldi,
+        BrowserOrigin::BravePrivacy,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BrowserOrigin::ArcZen => "Arc / Zen",
+            BrowserOrigin::ChromeEdge => "Chrome / Edge",
+            BrowserOrigin::FirefoxFloorp => "Firefox / Floorp",
+            BrowserOrigin::Vivaldi => "Vivaldi",
+            BrowserOrigin::BravePrivacy => "Brave / Privacy",
+        }
+    }
+}
+
+/// Step 4: first-run feature presets (v2 axis, parallel to the legacy
+/// `Preset`). Every preset keeps `SecuritySensitiveOptIn` and
+/// `UserEndpoint` rows off — including `Everything`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeaturePreset {
+    Calm,
+    Balanced,
+    Workspace,
+    PrivacyFirst,
+    Everything,
+}
+
+impl FeaturePreset {
+    pub const ALL: [FeaturePreset; 5] = [
+        FeaturePreset::Calm,
+        FeaturePreset::Balanced,
+        FeaturePreset::Workspace,
+        FeaturePreset::PrivacyFirst,
+        FeaturePreset::Everything,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FeaturePreset::Calm => "Calm",
+            FeaturePreset::Balanced => "Balanced",
+            FeaturePreset::Workspace => "Workspace",
+            FeaturePreset::PrivacyFirst => "Privacy-First",
+            FeaturePreset::Everything => "Everything",
+        }
+    }
+
+    /// Full seed for non-boolean Optional settings (density, saver).
+    /// Boolean deltas are applied afterwards by
+    /// [`apply_feature_preset`]. This replaces the WHOLE `Settings`
+    /// value: legacy seeds reset `language` to "en", history
+    /// retention to the preset default, and crash reporting off —
+    /// step-5 wiring must preserve user-owned fields around it.
+    pub fn seed_settings(self) -> Settings {
+        match self {
+            FeaturePreset::Calm => Preset::Simple.settings(),
+            FeaturePreset::Balanced | FeaturePreset::Workspace | FeaturePreset::PrivacyFirst => {
+                Settings::default()
+            }
+            FeaturePreset::Everything => Preset::Everything.settings(),
+        }
+    }
+}
+
+/// One registry v2 row (step 4). `implemented: false` rows must never
+/// be shown as working toggles or activated by presets/origin packs.
+/// The catalog is advisory for discovery/UI: `set_feature_enabled`
+/// always re-resolves the static row, so a custom catalog can never
+/// widen the write set beyond it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureDef {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub category: &'static str,
+    pub summary: &'static str,
+    pub class: FeatureClass,
+    pub cost: CostBadge,
+    pub implemented: bool,
+    pub origins: &'static [BrowserOrigin],
+    pub presets: &'static [FeaturePreset],
+}
+
 /// The static registry: (settings id, display name, class). Every
 /// user-facing toggle must appear here (unit-tested); F4 builds
 /// presets/search on this table.
@@ -242,6 +353,295 @@ pub const FEATURES: &[(&str, &str, FeatureClass)] = &[
         FeatureClass::SecuritySensitiveOptIn,
     ),
 ];
+
+/// Registry v2 rows (step 4), same order/ids/titles/classes as
+/// [`FEATURES`] — a lockstep test fails the build if they drift.
+/// Origin/preset tags apply to boolean-backed Optional rows only;
+/// non-boolean Optionals are seeded by [`FeaturePreset::seed_settings`].
+pub const FEATURES_V2: &[FeatureDef] = &[
+    FeatureDef {
+        id: "sandbox",
+        title: "Sandbox (bundled layout)",
+        category: "Core safeguards",
+        summary: "Bundled sandbox layout for CEF child processes; mandatory, no off switch.",
+        class: FeatureClass::CoreInvariant,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "cert_validation",
+        title: "Certificate validation",
+        category: "Core safeguards",
+        summary: "Reject invalid TLS certificates in the request layer; no bypass toggle.",
+        class: FeatureClass::CoreInvariant,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "update_signatures",
+        title: "Update signature checks",
+        category: "Core safeguards",
+        summary: "Declared requirement for signed updates; no updater exists yet.",
+        class: FeatureClass::CoreInvariant,
+        cost: CostBadge::LocalOnly,
+        implemented: false,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "protect_activity",
+        title: "Protect active tabs (always on)",
+        category: "Core safeguards",
+        summary: "Active tabs are never discarded; sanitize() forces this on.",
+        class: FeatureClass::CoreInvariant,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "block_ads_trackers",
+        title: "Block ads and trackers",
+        category: "Privacy",
+        summary: "Local EasyList request filtering; no external blocking service.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &BrowserOrigin::ALL,
+        presets: &FeaturePreset::ALL,
+    },
+    FeatureDef {
+        id: "block_third_party_cookies",
+        title: "Block third-party cookies",
+        category: "Privacy",
+        summary: "Block third-party cookie access in CEF request contexts.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &BrowserOrigin::ALL,
+        presets: &FeaturePreset::ALL,
+    },
+    FeatureDef {
+        id: "https_first",
+        title: "HTTPS-first mode",
+        category: "Privacy",
+        summary: "Prefer HTTPS for top-level navigation with explicit fallback.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &BrowserOrigin::ALL,
+        presets: &FeaturePreset::ALL,
+    },
+    FeatureDef {
+        id: "block_fingerprinting",
+        title: "Block fingerprinting",
+        category: "Privacy",
+        summary: "Local fingerprint-reduction injection; no remote service.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &BrowserOrigin::ALL,
+        presets: &FeaturePreset::ALL,
+    },
+    FeatureDef {
+        id: "memory_saver",
+        title: "Memory saver mode",
+        category: "Performance",
+        summary: "Tab discard posture; non-boolean, seeded by presets only.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "never_sleep_pinned",
+        title: "Never sleep pinned tabs",
+        category: "Performance",
+        summary: "Keep pinned tabs loaded instead of discarding them.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &BrowserOrigin::ALL,
+        presets: &FeaturePreset::ALL,
+    },
+    FeatureDef {
+        id: "reduce_motion",
+        title: "Reduce motion",
+        category: "Appearance",
+        summary: "Disable hover/button animations in the shell.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::UiOnly,
+        implemented: true,
+        origins: &[],
+        presets: &[
+            FeaturePreset::Calm,
+            FeaturePreset::Workspace,
+            FeaturePreset::Everything,
+        ],
+    },
+    FeatureDef {
+        id: "density",
+        title: "Interface density",
+        category: "Appearance",
+        summary: "Comfortable/Compact shell chrome; non-boolean value.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::UiOnly,
+        implemented: true,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "ui_zoom",
+        title: "Interface zoom",
+        category: "Appearance",
+        summary: "Shell zoom snapped to UI_ZOOM_STEPS; non-boolean value.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::UiOnly,
+        implemented: true,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "history_retention",
+        title: "History retention",
+        category: "Privacy",
+        summary: "History pruning window; non-boolean value.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "devtools",
+        title: "DevTools / remote debugging (TESSERA_DEVTOOLS=1)",
+        category: "Security-sensitive",
+        summary: "Environment-gated debugging only; not a normal toggle.",
+        class: FeatureClass::SecuritySensitiveOptIn,
+        cost: CostBadge::LocalOnly,
+        implemented: false,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "per_site_js_css",
+        title: "Per-site JavaScript/CSS (Boosts)",
+        category: "Security-sensitive",
+        summary: "Per-origin script/style injection; Boosts not implemented.",
+        class: FeatureClass::SecuritySensitiveOptIn,
+        cost: CostBadge::LocalOnly,
+        implemented: false,
+        origins: &[],
+        presets: &[],
+    },
+    FeatureDef {
+        id: "credential_capture",
+        title: "Credential capture/export",
+        category: "Security-sensitive",
+        summary: "Local sign-in harvest/export code exists; no registry toggle.",
+        class: FeatureClass::SecuritySensitiveOptIn,
+        cost: CostBadge::LocalOnly,
+        implemented: false,
+        origins: &[],
+        presets: &[],
+    },
+];
+
+/// Registry v2 row lookup by id.
+pub fn feature_def(id: &str) -> Option<&'static FeatureDef> {
+    FEATURES_V2.iter().find(|def| def.id == id)
+}
+
+/// Mutable slot for the six boolean-backed Optional features.
+/// Every other registry id has no boolean slot and errors.
+fn bool_feature_slot<'a>(settings: &'a mut Settings, id: &str) -> Option<&'a mut bool> {
+    match id {
+        "block_ads_trackers" => Some(&mut settings.privacy.block_ads_trackers),
+        "block_third_party_cookies" => Some(&mut settings.privacy.block_third_party_cookies),
+        "https_first" => Some(&mut settings.privacy.https_first),
+        "block_fingerprinting" => Some(&mut settings.privacy.block_fingerprinting),
+        "never_sleep_pinned" => Some(&mut settings.performance.never_sleep_pinned),
+        "reduce_motion" => Some(&mut settings.appearance.reduce_motion),
+        _ => None,
+    }
+}
+
+/// Writes one boolean-backed Optional feature (step 4). Core
+/// invariants and security-sensitive opt-ins always error; non-boolean
+/// Optionals error instead of silently succeeding; `sanitize()` is
+/// the caller's job (it re-forces `protect_activity`).
+pub fn set_feature_enabled(settings: &mut Settings, id: &str, enabled: bool) -> Result<(), String> {
+    let def = feature_def(id).ok_or_else(|| format!("unknown feature: {id}"))?;
+    match def.class {
+        FeatureClass::CoreInvariant => {
+            return Err(format!("{id} is a core invariant and cannot be toggled"));
+        }
+        FeatureClass::SecuritySensitiveOptIn => {
+            return Err(format!(
+                "{id} requires explicit security confirmation and cannot be set here"
+            ));
+        }
+        FeatureClass::Optional => {}
+    }
+    if !def.implemented {
+        return Err(format!("{id} is not implemented"));
+    }
+    if enabled && def.cost == CostBadge::UserEndpoint {
+        return Err(format!(
+            "{id} requires an explicit user-configured endpoint and consent"
+        ));
+    }
+    match bool_feature_slot(settings, id) {
+        Some(slot) => {
+            *slot = enabled;
+            Ok(())
+        }
+        None => Err(format!("{id} is not a boolean toggle")),
+    }
+}
+
+/// Applies boolean-backed Optional rows for a v2 preset (step 4).
+/// Non-Optional, unimplemented, non-boolean, and `UserEndpoint` rows
+/// are skipped/forced off — `Everything` included. Returns a diff
+/// summary in the change-log wording.
+pub fn apply_feature_preset(
+    settings: &mut Settings,
+    preset: FeaturePreset,
+    catalog: &[FeatureDef],
+) -> String {
+    let before = settings.clone();
+    for def in catalog {
+        if def.class != FeatureClass::Optional || !def.implemented {
+            continue;
+        }
+        let enabled = def.presets.contains(&preset) && def.cost != CostBadge::UserEndpoint;
+        let _ = set_feature_enabled(settings, def.id, enabled);
+    }
+    summarize_diff_pub(&before, settings)
+}
+
+/// Applies boolean-backed Optional rows for a browser-origin pack
+/// (step 4). Same off-means-dead rules as [`apply_feature_preset`].
+pub fn apply_origin_pack(
+    settings: &mut Settings,
+    origin: BrowserOrigin,
+    catalog: &[FeatureDef],
+) -> String {
+    let before = settings.clone();
+    for def in catalog {
+        if def.class != FeatureClass::Optional || !def.implemented {
+            continue;
+        }
+        let enabled = def.origins.contains(&origin) && def.cost != CostBadge::UserEndpoint;
+        let _ = set_feature_enabled(settings, def.id, enabled);
+    }
+    summarize_diff_pub(&before, settings)
+}
 
 /// Class of a registered feature id, or None if unregistered.
 pub fn feature_class_of(id: &str) -> Option<FeatureClass> {
@@ -604,6 +1004,40 @@ impl SettingsStore {
             eprintln!("tessera: settings seal failed: {err}");
         }
         Ok(())
+    }
+
+    /// Applies a settings mutation through the single writer (step 4):
+    /// clone → apply → sanitize → save → one change-log entry (skipped
+    /// when the post-sanitize diff is empty). On save failure the
+    /// caller's settings are left unchanged. Change-log failure after
+    /// a successful save is best-effort (never wedges). Callers must
+    /// use this instead of bare [`Self::save`] so sanitize + logging
+    /// cannot be bypassed.
+    pub fn apply_and_persist<F>(
+        &self,
+        settings: &mut Settings,
+        source: &'static str,
+        apply: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce(&mut Settings) -> String,
+    {
+        let before = settings.clone();
+        let mut next = settings.clone();
+        let _ = apply(&mut next);
+        next.sanitize();
+        let summary = summarize_diff_pub(&before, &next);
+        self.save(&next)?;
+        if summary != "No settings changes" {
+            if let Err(err) = prepend_change(
+                &self.path,
+                SettingsChange::new(now_ms(), summary.clone(), source),
+            ) {
+                eprintln!("tessera: settings change log failed: {err}");
+            }
+        }
+        *settings = next;
+        Ok(summary)
     }
 
     /// Sibling paths for the F3 seal trio (`settings.json.trusted`,
@@ -1095,6 +1529,471 @@ mod tests {
         )?;
         assert_eq!(parsed.appearance.density, Density::Compact);
         assert!(!parsed.appearance.reduce_motion);
+        Ok(())
+    }
+
+    // ---- Feature Registry v2 (step 4) ----
+
+    fn poisoned_settings() -> Settings {
+        // Every boolean Optional inverted vs defaults, non-bool sentinels
+        // set, core invariant broken pre-sanitize.
+        Settings {
+            appearance: AppearanceSettings {
+                density: Density::Compact,
+                reduce_motion: true,
+                language: "de".to_owned(),
+                ui_zoom: 1.5,
+            },
+            performance: PerformanceSettings {
+                memory_saver: MemorySaverMode::Relaxed,
+                protect_activity: false,
+                never_sleep_pinned: false,
+            },
+            privacy: PrivacySettings {
+                block_ads_trackers: false,
+                block_third_party_cookies: false,
+                https_first: false,
+                block_fingerprinting: false,
+                crash_reporting: false,
+                history_retention: HistoryRetention::Days7,
+            },
+            ..Settings::default()
+        }
+    }
+
+    fn bool_optional_fields(s: &Settings) -> [(&'static str, bool); 6] {
+        [
+            ("block_ads_trackers", s.privacy.block_ads_trackers),
+            (
+                "block_third_party_cookies",
+                s.privacy.block_third_party_cookies,
+            ),
+            ("https_first", s.privacy.https_first),
+            ("block_fingerprinting", s.privacy.block_fingerprinting),
+            ("never_sleep_pinned", s.performance.never_sleep_pinned),
+            ("reduce_motion", s.appearance.reduce_motion),
+        ]
+    }
+
+    #[test]
+    fn v2_catalog_matches_legacy_registry() {
+        assert_eq!(FEATURES_V2.len(), FEATURES.len());
+        assert_eq!(FEATURES_V2.len(), 17);
+        let mut seen = std::collections::HashSet::new();
+        for ((id, title, class), def) in FEATURES.iter().zip(FEATURES_V2.iter()) {
+            assert_eq!(def.id, *id, "id lockstep");
+            assert_eq!(def.title, *title, "title lockstep for {id}");
+            assert_eq!(def.class, *class, "class lockstep for {id}");
+            assert!(seen.insert(def.id), "duplicate v2 id {}", def.id);
+            assert!(!def.category.is_empty(), "category for {}", def.id);
+            assert!(!def.summary.is_empty(), "summary for {}", def.id);
+        }
+    }
+
+    #[test]
+    fn v2_cost_and_implemented_decisions_are_explicit() {
+        let ui_only: Vec<&str> = FEATURES_V2
+            .iter()
+            .filter(|d| d.cost == CostBadge::UiOnly)
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(ui_only, ["reduce_motion", "density", "ui_zoom"]);
+        assert!(
+            FEATURES_V2
+                .iter()
+                .all(|d| d.cost != CostBadge::UserEndpoint),
+            "no UserEndpoint row exists today"
+        );
+        for def in FEATURES_V2
+            .iter()
+            .filter(|d| d.class == FeatureClass::Optional)
+        {
+            assert!(def.implemented, "{} must be implemented", def.id);
+        }
+        for def in FEATURES_V2
+            .iter()
+            .filter(|d| d.class == FeatureClass::SecuritySensitiveOptIn)
+        {
+            assert!(!def.implemented, "{} must stay unimplemented", def.id);
+        }
+        assert!(
+            !feature_def("update_signatures")
+                .expect("row exists")
+                .implemented,
+            "no updater exists yet"
+        );
+    }
+
+    #[test]
+    fn set_feature_enabled_maps_only_bool_optional_rows() {
+        let bool_ids = [
+            "block_ads_trackers",
+            "block_third_party_cookies",
+            "https_first",
+            "block_fingerprinting",
+            "never_sleep_pinned",
+            "reduce_motion",
+        ];
+        for def in FEATURES_V2 {
+            for enabled in [true, false] {
+                let mut s = poisoned_settings();
+                let before = s.clone();
+                let result = set_feature_enabled(&mut s, def.id, enabled);
+                if bool_ids.contains(&def.id) {
+                    assert!(result.is_ok(), "{} bool-ok", def.id);
+                    let got = bool_optional_fields(&s)
+                        .iter()
+                        .find(|(id, _)| *id == def.id)
+                        .map(|(_, v)| *v)
+                        .expect("bool field present");
+                    assert_eq!(got, enabled, "{} written", def.id);
+                } else {
+                    // CoreInvariant, SecuritySensitiveOptIn, non-bool
+                    // Optional: error both ways, zero mutation.
+                    assert!(result.is_err(), "{} must error", def.id);
+                    assert_eq!(s, before, "{} must not mutate", def.id);
+                }
+            }
+        }
+        let mut s = poisoned_settings();
+        let before = s.clone();
+        assert!(set_feature_enabled(&mut s, "nope", true).is_err());
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn apply_feature_preset_is_off_means_dead_for_every_preset() {
+        for preset in FeaturePreset::ALL {
+            let mut s = poisoned_settings();
+            let non_bool_before = (
+                s.appearance.density,
+                s.appearance.ui_zoom,
+                s.performance.memory_saver,
+                s.privacy.history_retention,
+                s.schema_version,
+            );
+            let _ = apply_feature_preset(&mut s, preset, FEATURES_V2);
+            for (id, value) in bool_optional_fields(&s) {
+                let def = feature_def(id).expect("bool row in catalog");
+                assert_eq!(value, def.presets.contains(&preset), "{preset:?} {id}");
+            }
+            assert_eq!(
+                (
+                    s.appearance.density,
+                    s.appearance.ui_zoom,
+                    s.performance.memory_saver,
+                    s.privacy.history_retention,
+                    s.schema_version,
+                ),
+                non_bool_before,
+                "{preset:?} must not touch non-bool values or schema"
+            );
+            assert!(
+                !s.performance.protect_activity,
+                "{preset:?} must not touch the core invariant"
+            );
+            s.sanitize();
+            assert!(s.performance.protect_activity, "{preset:?} sanitizes on");
+        }
+    }
+
+    #[test]
+    fn apply_origin_pack_is_off_means_dead_for_every_origin() {
+        for origin in BrowserOrigin::ALL {
+            let mut s = poisoned_settings();
+            let density_before = s.appearance.density;
+            let _ = apply_origin_pack(&mut s, origin, FEATURES_V2);
+            for (id, value) in bool_optional_fields(&s) {
+                let def = feature_def(id).expect("bool row in catalog");
+                assert_eq!(value, def.origins.contains(&origin), "{origin:?} {id}");
+            }
+            assert_eq!(s.appearance.density, density_before);
+            assert!(!s.performance.protect_activity);
+            s.sanitize();
+            assert!(s.performance.protect_activity);
+        }
+    }
+
+    #[test]
+    fn synthetic_catalog_proves_security_unimplemented_core_and_user_endpoint_rules() {
+        // SecuritySensitiveOptIn (even when tagged everywhere) never activates.
+        let mut cat = FEATURES_V2.to_vec();
+        let rm = cat
+            .iter_mut()
+            .find(|d| d.id == "reduce_motion")
+            .expect("row");
+        rm.class = FeatureClass::SecuritySensitiveOptIn;
+        rm.presets = &FeaturePreset::ALL;
+        rm.origins = &BrowserOrigin::ALL;
+        let mut s = poisoned_settings();
+        s.appearance.reduce_motion = false;
+        let _ = apply_feature_preset(&mut s, FeaturePreset::Everything, &cat);
+        assert!(
+            !s.appearance.reduce_motion,
+            "SSO stays off under Everything"
+        );
+        let _ = apply_origin_pack(&mut s, BrowserOrigin::ArcZen, &cat);
+        assert!(!s.appearance.reduce_motion, "SSO stays off under origins");
+
+        // Unimplemented never activates.
+        let mut cat = FEATURES_V2.to_vec();
+        let rm = cat
+            .iter_mut()
+            .find(|d| d.id == "reduce_motion")
+            .expect("row");
+        rm.implemented = false;
+        rm.presets = &FeaturePreset::ALL;
+        let mut s = poisoned_settings();
+        s.appearance.reduce_motion = false;
+        let _ = apply_feature_preset(&mut s, FeaturePreset::Everything, &cat);
+        assert!(!s.appearance.reduce_motion, "unimplemented stays off");
+
+        // UserEndpoint is forced off even when tagged, even from true.
+        let mut cat = FEATURES_V2.to_vec();
+        let ads = cat
+            .iter_mut()
+            .find(|d| d.id == "block_ads_trackers")
+            .expect("row");
+        ads.cost = CostBadge::UserEndpoint;
+        ads.presets = &FeaturePreset::ALL;
+        ads.origins = &BrowserOrigin::ALL;
+        let mut s = poisoned_settings();
+        s.privacy.block_ads_trackers = true;
+        let _ = apply_feature_preset(&mut s, FeaturePreset::Everything, &cat);
+        assert!(!s.privacy.block_ads_trackers, "UserEndpoint forced off");
+        s.privacy.block_ads_trackers = true;
+        let _ = apply_origin_pack(&mut s, BrowserOrigin::BravePrivacy, &cat);
+        assert!(
+            !s.privacy.block_ads_trackers,
+            "UserEndpoint forced off (origin)"
+        );
+
+        // CoreInvariant rows are never touched by apply, either value.
+        let mut cat = FEATURES_V2.to_vec();
+        let rm = cat
+            .iter_mut()
+            .find(|d| d.id == "reduce_motion")
+            .expect("row");
+        rm.class = FeatureClass::CoreInvariant;
+        rm.presets = &FeaturePreset::ALL;
+        for start in [true, false] {
+            let mut s = poisoned_settings();
+            s.appearance.reduce_motion = start;
+            let _ = apply_feature_preset(&mut s, FeaturePreset::Everything, &cat);
+            assert_eq!(s.appearance.reduce_motion, start, "core row untouched");
+        }
+    }
+
+    #[test]
+    fn preset_seed_settings_cover_non_bool_values() {
+        let calm = FeaturePreset::Calm.seed_settings();
+        assert_eq!(calm.appearance.density, Density::Compact);
+        assert_eq!(calm.performance.memory_saver, MemorySaverMode::Relaxed);
+        assert_eq!(FeaturePreset::Balanced.seed_settings(), Settings::default());
+        assert_eq!(
+            FeaturePreset::Workspace.seed_settings(),
+            Settings::default()
+        );
+        assert_eq!(
+            FeaturePreset::PrivacyFirst.seed_settings(),
+            Settings::default(),
+            "documented overlap: defaults are already privacy-first"
+        );
+        assert_eq!(
+            FeaturePreset::Everything
+                .seed_settings()
+                .performance
+                .memory_saver,
+            MemorySaverMode::Aggressive
+        );
+        for preset in FeaturePreset::ALL {
+            let mut s = preset.seed_settings();
+            s.sanitize();
+            assert!(s.performance.protect_activity, "{preset:?} seed sanitizes");
+            let density = s.appearance.density;
+            let saver = s.performance.memory_saver;
+            let _ = apply_feature_preset(&mut s, preset, FEATURES_V2);
+            assert_eq!(
+                s.appearance.density, density,
+                "{preset:?} bool-apply keeps density"
+            );
+            assert_eq!(
+                s.performance.memory_saver, saver,
+                "{preset:?} bool-apply keeps saver"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_origin_pack_does_not_lower_privacy() {
+        for origin in BrowserOrigin::ALL {
+            let mut s = poisoned_settings();
+            let _ = apply_origin_pack(&mut s, origin, FEATURES_V2);
+            assert!(s.privacy.block_ads_trackers, "{origin:?}");
+            assert!(s.privacy.block_third_party_cookies, "{origin:?}");
+            assert!(s.privacy.https_first, "{origin:?}");
+            assert!(s.privacy.block_fingerprinting, "{origin:?}");
+            assert!(s.performance.never_sleep_pinned, "{origin:?}");
+            assert!(
+                !s.appearance.reduce_motion,
+                "{origin:?} claims no motion change"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_and_persist_saves_sanitizes_and_logs_once() -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_store("v2apply")?;
+        let mut s = poisoned_settings();
+        let summary = store.apply_and_persist(&mut s, "preset", |next| {
+            *next = FeaturePreset::Calm.seed_settings();
+            next.performance.protect_activity = false; // sanitize must repair
+            apply_feature_preset(next, FeaturePreset::Calm, FEATURES_V2)
+        })?;
+        assert!(s.performance.protect_activity, "sanitize repaired");
+        assert!(!summary.is_empty());
+        let reloaded = store.load().settings;
+        assert_eq!(reloaded, s, "disk matches caller state");
+        let log = load_change_log(store.path());
+        assert_eq!(log.len(), 1, "exactly one entry: {log:?}");
+        assert_eq!(log[0].source, "preset");
+        assert_eq!(log[0].summary, summary);
+        // Second apply (Everything) changes reduce_motion (Calm had
+        // it on, Everything also on) — use Calm->Balanced so the
+        // post-sanitize diff is non-empty and must log.
+        let summary2 = store.apply_and_persist(&mut s, "preset", |next| {
+            apply_feature_preset(next, FeaturePreset::Balanced, FEATURES_V2)
+        })?;
+        let log = load_change_log(store.path());
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].summary, summary2);
+        if let Some(parent) = store.path().parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v2_search_api_stays_compatible() {
+        assert_eq!(search_features("").len(), FEATURES_V2.len());
+        for id in ["https_first", "density", "block_fingerprinting"] {
+            let hits = search_features(id);
+            assert_eq!(hits.first().map(|(fid, _, _)| *fid), Some(id), "{id} first");
+        }
+        for def in FEATURES_V2 {
+            assert!(
+                search_features(def.id)
+                    .iter()
+                    .any(|(fid, _, _)| *fid == def.id),
+                "{} searchable",
+                def.id
+            );
+        }
+    }
+
+    #[test]
+    fn v2_tag_membership_is_locked() {
+        let tags = |id: &str| {
+            let def = feature_def(id).expect("row");
+            (def.presets, def.origins, def.cost, def.implemented)
+        };
+        for id in [
+            "block_ads_trackers",
+            "block_third_party_cookies",
+            "https_first",
+            "block_fingerprinting",
+            "never_sleep_pinned",
+        ] {
+            let (presets, origins, _, _) = tags(id);
+            assert_eq!(presets, &FeaturePreset::ALL[..], "{id} presets",);
+            assert_eq!(origins, &BrowserOrigin::ALL[..], "{id} origins");
+        }
+        let (presets, origins, cost, implemented) = tags("reduce_motion");
+        assert_eq!(
+            presets,
+            &[
+                FeaturePreset::Calm,
+                FeaturePreset::Workspace,
+                FeaturePreset::Everything
+            ][..]
+        );
+        assert!(origins.is_empty());
+        assert_eq!(cost, CostBadge::UiOnly);
+        assert!(implemented);
+        // No tags on core invariants, security-sensitive, non-bool rows.
+        for def in FEATURES_V2.iter().filter(|d| {
+            d.class != FeatureClass::Optional
+                || ["memory_saver", "density", "ui_zoom", "history_retention"].contains(&d.id)
+        }) {
+            assert!(def.presets.is_empty(), "{} presets empty", def.id);
+            assert!(def.origins.is_empty(), "{} origins empty", def.id);
+        }
+        // Every tagged implemented Optional row must be settable:
+        // guards bool_feature_slot drifting from the catalog tags.
+        for def in FEATURES_V2
+            .iter()
+            .filter(|d| d.class == FeatureClass::Optional && d.implemented)
+            .filter(|d| !d.presets.is_empty() || !d.origins.is_empty())
+        {
+            let mut s = Settings::default();
+            assert!(
+                set_feature_enabled(&mut s, def.id, true).is_ok(),
+                "{} tagged but not settable",
+                def.id
+            );
+        }
+    }
+
+    #[test]
+    fn apply_and_persist_skips_noop_log_and_sanitized_summary_matches_disk(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_store("v2noop")?;
+        let mut s = Settings::default();
+        // Seed Calm changes density/saver (summarized), but a pure
+        // no-change apply must not log. Summary is post-sanitize.
+        let summary = store.apply_and_persist(&mut s, "preset", |next| {
+            next.appearance.ui_zoom = 1.3; // sanitize snaps to 1.25 on disk
+            String::new() // caller summary ignored; diff recomputed after sanitize
+        })?;
+        assert!(summary.contains("1.25"), "post-sanitize summary: {summary}");
+        assert_eq!(s.appearance.ui_zoom, 1.25);
+        assert_eq!(load_change_log(store.path()).len(), 1);
+        let noop = store.apply_and_persist(&mut s, "preset", |_next| String::new())?;
+        assert_eq!(noop, "No settings changes");
+        assert_eq!(
+            load_change_log(store.path()).len(),
+            1,
+            "no-op must not evict real history"
+        );
+        if let Some(parent) = store.path().parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn apply_and_persist_save_failure_leaves_caller_unchanged(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tessera-settings-blocked-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let blocker = dir.join("blocker-file");
+        fs::write(&blocker, b"x")?;
+        // Parent path is a regular file: create_dir_all/save must fail.
+        let store = SettingsStore::new(blocker.join("settings.json"));
+        let mut s = Settings::default();
+        s.appearance.reduce_motion = true;
+        let before = s.clone();
+        let result = store.apply_and_persist(&mut s, "preset", |next| {
+            next.appearance.reduce_motion = false;
+            "would-be change".to_owned()
+        });
+        assert!(result.is_err(), "blocked save must error");
+        assert_eq!(s, before, "caller unchanged on save failure");
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

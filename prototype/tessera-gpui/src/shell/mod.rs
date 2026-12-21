@@ -1391,12 +1391,31 @@ impl BrowserShell {
 
     /// Idle background tabs past `threshold_ms` (egui lifecycle
     /// policy twin via `lifecycle_snapshot` + `should_discard`).
-    /// Applied by the lifecycle pass in `render`.
+    /// Applied by the lifecycle pass in `render`. Honors
+    /// `never_sleep_pinned`: with the setting on (default), pinned
+    /// tabs are filtered out here even though `should_discard`
+    /// already exempts them — belt and braces, and the setting
+    /// becomes a real on/off control.
     fn lifecycle_candidates(&self, now: i64, threshold_ms: i64) -> Vec<u64> {
+        let pinned_ids: std::collections::HashSet<u64> =
+            if self.settings.performance.never_sleep_pinned {
+                self.session
+                    .spaces
+                    .iter()
+                    .flat_map(|space| space.tabs.iter())
+                    .filter(|tab| tab.pinned)
+                    .map(|tab| tab.id)
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
         self.session
             .lifecycle_snapshot()
             .into_iter()
-            .filter(|(_, lc)| tessera_browser::core::should_discard(*lc, now, threshold_ms))
+            .filter(|(id, lc)| {
+                !pinned_ids.contains(id)
+                    && tessera_browser::core::should_discard(*lc, now, threshold_ms)
+            })
             .map(|(id, _)| id)
             .collect()
     }
@@ -3863,6 +3882,20 @@ mod tests {
             shell.lifecycle_candidates(now, 60_000),
             vec![bg],
             "only the idle background tab is a candidate"
+        );
+        // never_sleep_pinned=on (default) must also protect a pinned
+        // idle tab that would otherwise discard (belt-and-braces on
+        // top of should_discard's own pinned exemption).
+        shell.session.toggle_pinned(bg);
+        assert!(
+            shell.lifecycle_candidates(now, 60_000).is_empty(),
+            "pinned idle tab protected with the setting on"
+        );
+        shell.settings.performance.never_sleep_pinned = false;
+        assert!(
+            !shell.lifecycle_candidates(now, 60_000).contains(&bg),
+            "pinned tabs stay exempt in should_discard either way; \
+             the setting only adds shell-side protection when on"
         );
     }
 
