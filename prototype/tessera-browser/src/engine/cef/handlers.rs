@@ -762,22 +762,31 @@ wrap_app! {
     pub(super) struct CefHostApp;
 
     impl App {
+        /// Phase 6D: low-RAM/fast-startup baseline switches are
+        /// appended for the browser process on every launch:
+        /// `--disable-extensions` (no extension runtime exists),
+        /// `--disable-background-networking`, `--no-pings`, and
+        /// `--disable-sync` (no accounts/sync by product rule —
+        /// closed network inventory). Background timer throttling
+        /// is deliberately left ON (no disable flags). The PDF
+        /// viewer plugin is NOT disabled. Benchmark-gated switches
+        /// (`--renderer-process-limit`,
+        /// `--enable-low-end-device-mode`, V8
+        /// `--max_old_space_size`) are intentionally absent until
+        /// `BENCHMARKS.md` measurements exist — never claim
+        /// unmeasured savings.
+        ///
         /// R2: hardware GPU is attempted by default. The software
         /// compositor (`--disable-gpu`) is only forced when
-        /// `TESSERA_DISABLE_GPU=1` — the escape hatch for machines
-        /// where the GPU helper fails (historically `0x80000003` at
-        /// startup in the test environment; see probes doc).
+        /// `TESSERA_DISABLE_GPU=1` or `--safe-mode` — the escape
+        /// hatch for machines where the GPU helper fails
+        /// (historically `0x80000003` at startup in the test
+        /// environment; see probes doc).
         fn on_before_command_line_processing(
             &self,
             process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
-            // F4 safe mode: software rendering for this run (persisted
-            // settings untouched; extensions/CSS don't exist yet).
-            let safe_mode = std::env::args().any(|arg| arg == "--safe-mode");
-            if !safe_mode && std::env::var("TESSERA_DISABLE_GPU").as_deref() != Ok("1") {
-                return;
-            }
             // Browser process only: helpers inherit browser switches,
             // and CEF warns against modifying non-browser command lines.
             let is_browser_process = match process_type {
@@ -787,7 +796,21 @@ wrap_app! {
             if !is_browser_process {
                 return;
             }
-            if let Some(command_line) = command_line {
+            let Some(command_line) = command_line else {
+                return;
+            };
+            for switch in [
+                "disable-extensions",
+                "disable-background-networking",
+                "no-pings",
+                "disable-sync",
+            ] {
+                command_line.append_switch(Some(&CefString::from(switch)));
+            }
+            // F4 safe mode: software rendering for this run (persisted
+            // settings untouched; extensions/CSS don't exist yet).
+            let safe_mode = std::env::args().any(|arg| arg == "--safe-mode");
+            if safe_mode || std::env::var("TESSERA_DISABLE_GPU").as_deref() == Ok("1") {
                 command_line.append_switch(Some(&CefString::from("disable-gpu")));
             }
         }
