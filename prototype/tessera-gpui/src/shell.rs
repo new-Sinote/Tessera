@@ -35,9 +35,10 @@ use gpui_kit::{
     KeyBinding, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Subscription,
     Window,
 };
-use tessera_browser::core::storage::{Bookmark, Visit};
+use tessera_browser::core::storage::{Bookmark, ProfileStore, Visit};
 use tessera_browser::core::{
-    omnibox_suggestions, parse_omnibox, protocol, shell_url_for_target, Session, Space,
+    omnibox_suggestions, parse_omnibox, protocol, restore_session_policy, serialize_session,
+    shell_url_for_target, Session, Space,
 };
 use tessera_browser::engine::cef::PaneSpec;
 use tessera_browser::engine::{
@@ -117,6 +118,119 @@ fn download_label(path: &str, url: &str) -> String {
 /// Max toast strips shown at once (Orbit toast pattern); older
 /// toasts drop off the front.
 const MAX_TOASTS: usize = 3;
+
+/// Session save debounce in ms (egui F13: ~500 ms of quiet).
+const SESSION_SAVE_DEBOUNCE_MS: i64 = 500;
+
+/// Pure session-save debounce state machine (F13 parity): the
+/// shell marks the session dirty on changes and saves after
+/// [`SESSION_SAVE_DEBOUNCE_MS`] of quiet. Private-tab changes do
+/// not dirty the save (`serialize_session` excludes them).
+#[derive(Default)]
+struct SessionSaver {
+    dirty_since: Option<i64>,
+}
+
+impl SessionSaver {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn mark_dirty(&mut self, now_ms: i64) {
+        self.dirty_since = Some(now_ms);
+    }
+
+    fn due(&self, now_ms: i64) -> bool {
+        self.dirty_since
+            .is_some_and(|since| now_ms.saturating_sub(since) >= SESSION_SAVE_DEBOUNCE_MS)
+    }
+
+    fn clear(&mut self) {
+        self.dirty_since = None;
+    }
+}
+
+/// Current time in unix ms (mirrors the egui shell's `now_ms`).
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Opens the writable profile store exactly like the egui shell:
+/// refuse a world-writable directory, quarantine a corrupt DB,
+/// checkpoint, purge expired grants + pruned history, set the
+/// crash marker, and restore the session (primary, rolling
+/// backups, starter) under `ActiveOnly`. Returns the store, the
+/// session, and an optional user-visible notice; the store is
+/// `None` (session-only operation) when the DB cannot be opened.
+fn open_profile() -> (Option<ProfileStore>, Session, Option<String>) {
+    let mut notice: Option<String> = None;
+    let Ok(path) = tessera_browser::platform::profile_db_path() else {
+        return (None, Session::starter(), notice);
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        if tessera_browser::platform::profile_acl::is_world_writable(parent) {
+            let msg = tessera_browser::platform::profile_acl::refusal_message(parent);
+            eprintln!("tessera-gpui: {msg}");
+            notice = Some(msg);
+            return (None, Session::starter(), notice);
+        }
+    }
+    match ProfileStore::open_with_quarantine(&path) {
+        Ok(opened) => {
+            let mut store = opened.store;
+            if let Some(quarantined) = &opened.quarantined {
+                eprintln!(
+                    "tessera-gpui: profile database was corrupt; quarantined to {} and started fresh",
+                    quarantined.display()
+                );
+                if notice.is_none() {
+                    notice = Some(
+                        "Your profile database was damaged and has been moved aside; Tessera started with a fresh profile.".to_owned(),
+                    );
+                }
+            }
+            let _ = store.checkpoint_and_optimize();
+            let _ = store.purge_expired_permissions(now_ms());
+            let crashed = store.get_meta("clean_exit").ok().flatten().as_deref() == Some("0");
+            let _ = store.set_meta("clean_exit", "0");
+            if crashed && notice.is_none() {
+                notice = Some(
+                    "The previous run did not exit cleanly. Your session was restored where possible.".to_owned(),
+                );
+            }
+            let policy = tessera_browser::core::RestorePolicy::ActiveOnly;
+            let mut session = Session::starter();
+            let mut candidates: Vec<String> = Vec::new();
+            if let Ok(Some(blob)) = store.load_session() {
+                candidates.push(blob);
+            }
+            for backup in store.load_session_backups().unwrap_or_default() {
+                candidates.push(backup);
+            }
+            for blob in &candidates {
+                if let Some(restored) = restore_session_policy(blob, policy) {
+                    session = restored;
+                    break;
+                }
+            }
+            (Some(store), session, notice)
+        }
+        Err(err) => {
+            eprintln!("tessera-gpui: profile database unavailable: {err}");
+            if notice.is_none() {
+                notice = Some(
+                    "Your browsing profile could not be opened. Tabs work for this session only."
+                        .to_owned(),
+                );
+            }
+            (None, Session::starter(), notice)
+        }
+    }
+}
 
 /// Who currently owns keyboard focus: GPUI chrome or the CEF page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,13 +457,18 @@ pub struct BrowserShell {
     parent_hwnd: Option<isize>,
     engine_shutting_down: Arc<AtomicBool>,
     pending_prompts: VecDeque<PendingPrompt>,
+    /// Writable profile store (M0): `None` degrades to session-only.
+    profile: Option<ProfileStore>,
+    saver: SessionSaver,
+    /// Startup storage notice, shown as a toast once.
+    storage_notice: Option<String>,
 }
 
 impl BrowserShell {
     /// App constructor: creates the omnibox input entity, binds shell
     /// keybindings, and subscribes to input events.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let session = Session::starter();
+        let (profile, session, storage_notice) = open_profile();
         let omnibox = cx.new(|cx| InputState::new(window, cx));
         let find_input = cx.new(|cx| InputState::new(window, cx));
         let initial_url = session.active_url().to_owned();
@@ -450,6 +569,9 @@ impl BrowserShell {
             suggestion_bookmarks: Vec::new(),
             downloads_visible: true,
             dark_mode: true,
+            profile,
+            saver: SessionSaver::new(),
+            storage_notice,
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -492,6 +614,9 @@ impl BrowserShell {
             suggestion_bookmarks: Vec::new(),
             downloads_visible: true,
             dark_mode: true,
+            profile: None,
+            saver: SessionSaver::new(),
+            storage_notice: None,
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -503,6 +628,57 @@ impl BrowserShell {
             engine_shutting_down: Arc::new(AtomicBool::new(false)),
             pending_prompts: VecDeque::new(),
         }
+    }
+
+    /// Marks the persisted session dirty unless the active tab is
+    /// private (private tabs are never written; F13/F21 parity).
+    fn mark_session_dirty(&mut self, now: i64) {
+        if self.session.active_tab().is_some_and(|t| t.private) {
+            return;
+        }
+        self.saver.mark_dirty(now);
+    }
+
+    /// Deadline check (tests + `flush_session_if_due` share it).
+    #[allow(dead_code)]
+    fn save_due(&self, now: i64) -> bool {
+        self.saver.due(now)
+    }
+
+    /// Persists the session now when the debounce fired: rotate
+    /// the previous primary blob into the backups, then write the
+    /// new one. No-op without a profile store.
+    fn flush_session_if_due(&mut self) {
+        if !self.saver.due(now_ms()) {
+            return;
+        }
+        let Some(store) = self.profile.as_mut() else {
+            self.saver.clear();
+            return;
+        };
+        if let Ok(Some(previous)) = store.load_session() {
+            let _ = store.save_session_backup_rotated(&previous, now_ms());
+        }
+        let blob = serialize_session(&self.session);
+        if let Err(err) = store.save_session(&blob, now_ms()) {
+            eprintln!("tessera-gpui: session save failed: {err}");
+        }
+        self.saver.clear();
+    }
+
+    /// Exit-time save: rotate the previous blob, write the current
+    /// one, and clear the crash marker (mirrors egui `Drop` order:
+    /// session first, then engine shutdown).
+    fn save_session_on_exit(&mut self) {
+        let Some(store) = self.profile.as_mut() else {
+            return;
+        };
+        if let Ok(Some(previous)) = store.load_session() {
+            let _ = store.save_session_backup_rotated(&previous, now_ms());
+        }
+        let blob = serialize_session(&self.session);
+        let _ = store.save_session(&blob, now_ms());
+        let _ = store.set_meta("clean_exit", "1");
     }
 
     /// Single wiring point for the CEF engine.
@@ -882,6 +1058,8 @@ impl BrowserShell {
             if let Some(tab_index) = space.tabs.iter().position(|tab| tab.id == id) {
                 self.session.active_space = space_index;
                 self.session.spaces[space_index].active_tab = tab_index;
+                let now = now_ms();
+                self.mark_session_dirty(now);
                 self.reconcile_engine();
                 return true;
             }
@@ -892,12 +1070,16 @@ impl BrowserShell {
     pub fn close_tab_by_id(&mut self, id: u64) {
         self.session.close_tab_by_id(id);
         self.omnibox_editing = false;
+        let now = now_ms();
+        self.mark_session_dirty(now);
         self.reconcile_engine();
     }
 
     pub fn new_tab(&mut self) -> u64 {
         let id = self.session.new_tab();
         self.omnibox_editing = false;
+        let now = now_ms();
+        self.mark_session_dirty(now);
         self.reconcile_engine();
         id
     }
@@ -917,12 +1099,16 @@ impl BrowserShell {
 
     pub fn switch_space(&mut self, index: usize) {
         self.session.switch_space(index);
+        let now = now_ms();
+        self.mark_session_dirty(now);
         self.reconcile_engine();
     }
 
     pub fn go_back(&mut self) -> bool {
         let moved = self.session.go_back();
         if moved {
+            let now = now_ms();
+            self.mark_session_dirty(now);
             self.reconcile_engine();
         }
         moved
@@ -931,6 +1117,8 @@ impl BrowserShell {
     pub fn go_forward(&mut self) -> bool {
         let moved = self.session.go_forward();
         if moved {
+            let now = now_ms();
+            self.mark_session_dirty(now);
             self.reconcile_engine();
         }
         moved
@@ -979,6 +1167,8 @@ impl BrowserShell {
         };
         let url = shell_url_for_target(&target);
         self.session.navigate_active(url);
+        let now = now_ms();
+        self.mark_session_dirty(now);
         self.reconcile_engine();
         true
     }
@@ -2234,6 +2424,7 @@ impl BrowserShell {
     /// `create_engine`; Drop is only the fallback.
     fn shutdown_engine(&mut self) {
         self.engine_shutting_down.store(true, Ordering::Release);
+        self.save_session_on_exit();
         if let Some(mut engine) = self.engine.take() {
             engine.shutdown();
         }
@@ -2253,6 +2444,10 @@ impl Render for BrowserShell {
         cx: &mut Context<Self>,
     ) -> impl gpui_kit::IntoElement {
         self.window_scale_factor = window.scale_factor();
+        if let Some(notice) = self.storage_notice.take() {
+            self.show_toast(notice);
+        }
+        self.flush_session_if_due();
         // Per-frame engine→session sync (Orbit `render_open` syncs
         // page state during render; egui calls
         // `sync_engine_to_session` every frame). The spike
@@ -2925,5 +3120,43 @@ mod tests {
     fn find_bar_starts_hidden() {
         let shell = BrowserShell::new_for_test(Session::starter());
         assert!(!shell.find_visible, "find bar is closed at startup");
+    }
+
+    #[test]
+    fn save_debounce_fires_after_500ms_of_quiet() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(!shell.save_due(1_000));
+        shell.mark_session_dirty(1_000);
+        assert!(!shell.save_due(1_400), "inside the debounce window");
+        assert!(shell.save_due(1_500), "500ms of quiet = due");
+    }
+
+    #[test]
+    fn repeated_edits_extend_the_debounce_window() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.mark_session_dirty(1_000);
+        shell.mark_session_dirty(1_400);
+        assert!(!shell.save_due(1_800), "second edit pushed the deadline");
+        assert!(shell.save_due(1_900));
+    }
+
+    #[test]
+    fn private_tab_events_do_not_dirty_the_saved_session() {
+        // serialize_session excludes private tabs, so creating or
+        // closing one must not trigger a pointless (and noisy) save.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.new_private_tab();
+        assert!(!shell.save_due(10_000), "private tabs are never persisted");
+    }
+
+    #[test]
+    fn navigate_marks_save_dirty() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.submit_omnibox_text("https://example.com"));
+        // now_ms() is real time; the nav marked at real-now, so the
+        // 500ms-past-mark check is relative to wall clock, not 1500.
+        let t = now_ms();
+        assert!(!shell.save_due(t), "not due immediately after nav");
+        assert!(shell.save_due(t + 500), "due 500ms after the nav mark");
     }
 }
