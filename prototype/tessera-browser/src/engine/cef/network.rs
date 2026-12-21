@@ -356,6 +356,7 @@ wrap_resource_request_handler! {
         tab_id: u64,
         is_navigation: bool,
         request_initiator: String,
+        is_private: bool,
         waker: UiWaker,
         state: Arc<crate::engine::cef_state::CefState>,
     }
@@ -430,12 +431,6 @@ wrap_resource_request_handler! {
             request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            if self.is_navigation || !adblock_enabled() {
-                return ReturnValue::CONTINUE;
-            }
-            let Some(engine) = self.state.adblock.loaded_engine() else {
-                return ReturnValue::CONTINUE;
-            };
             let Some(request) = request else {
                 return ReturnValue::CONTINUE;
             };
@@ -444,7 +439,8 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             }
             // F4: per-site Shields relaxations for this request's
-            // first-party (referrer/initiator) host.
+            // first-party (referrer/initiator) host. Private tabs
+            // ignore relaxations entirely (global defaults apply).
             let first_party = {
                 let referrer = userfree_to_string(&request.referrer_url());
                 if referrer.is_empty() {
@@ -453,10 +449,15 @@ wrap_resource_request_handler! {
                     referrer
                 }
             };
-            let shields = shields_override_for(&self.state, &first_party);
-            if shields.allow_ads_trackers {
-                return ReturnValue::CONTINUE;
-            }
+            let shields = if self.is_private {
+                crate::core::shields::SiteShieldsOverride::default()
+            } else {
+                shields_override_for(&self.state, &first_party)
+            };
+            // B4 (audit): referrer trimming is INDEPENDENT of the
+            // adblock gate and of the ads relaxation — it runs for
+            // every request (navigations included) unless this site
+            // explicitly allows the full referrer.
             if !shields.allow_full_referrer {
                 let referrer = userfree_to_string(&request.referrer_url());
                 if !referrer.is_empty() {
@@ -476,6 +477,12 @@ wrap_resource_request_handler! {
                     }
                 }
             }
+            if self.is_navigation || !adblock_enabled() || shields.allow_ads_trackers {
+                return ReturnValue::CONTINUE;
+            }
+            let Some(engine) = self.state.adblock.loaded_engine() else {
+                return ReturnValue::CONTINUE;
+            };
             let source = {
                 let referrer = userfree_to_string(&request.referrer_url());
                 if referrer.is_empty() {

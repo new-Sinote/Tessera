@@ -331,9 +331,35 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
+            // F4/B3 (audit): WebRTC UDP restriction applies to EVERY
+            // frame (subframes have their own RTCPeerConnection);
+            // private tabs ignore Shields relaxations (M3).
+            if let Some(frame) = &frame {
+                let page_url = userfree_to_string(&frame.url());
+                let is_private = lock_state(&self.shared).private;
+                let allow_webrtc = !is_private && {
+                    let key = crate::core::shields::shields_host_key(&page_url);
+                    let guard = crate::engine::cef_state::lock(&self.state.shields);
+                    key.and_then(|k| guard.get(&k).copied())
+                        .is_some_and(|ov| ov.allow_webrtc)
+                };
+                if !allow_webrtc {
+                    frame.execute_java_script(
+                        Some(&CefString::from(super::network::WEBRTC_UDP_RESTRICT_SCRIPT)),
+                        None,
+                        0,
+                    );
+                }
+            }
             let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
             if !is_main {
                 return;
+            }
+            // L1 (audit): a new main-frame document invalidates any
+            // in-flight favicon download from the previous page.
+            {
+                let mut state = lock_state(&self.shared);
+                state.icon_url = None;
             }
             // A main-frame navigation dismisses pending permission
             // prompts. General prompts get CEF's own dismiss callback,
@@ -350,24 +376,6 @@ wrap_load_handler! {
                 self.waker.context_menu_cancelled(request_id);
             }
             refresh_tab_suspension(&self.state, self.tab_id, &self.shared);
-            // F4 WebRTC: restrict non-proxied UDP unless the site
-            // allows WebRTC via Shields (page-world patch at load).
-            if let Some(frame) = &frame {
-                let page_url = userfree_to_string(&frame.url());
-                let shields = {
-                    let key = crate::core::shields::shields_host_key(&page_url);
-                    let guard = crate::engine::cef_state::lock(&self.state.shields);
-                    key.and_then(|k| guard.get(&k).copied())
-                        .unwrap_or_default()
-                };
-                if !shields.allow_webrtc {
-                    frame.execute_java_script(
-                        Some(&CefString::from(super::network::WEBRTC_UDP_RESTRICT_SCRIPT)),
-                        None,
-                        0,
-                    );
-                }
-            }
         }
         fn on_load_end(
             &self,

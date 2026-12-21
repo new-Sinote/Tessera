@@ -306,12 +306,14 @@ wrap_request_handler! {
             // the only thing standing between a page and a silent OS
             // launch). The other callbacks no-op when their feature
             // is off (adblock check / cookie filter both guard).
+            let is_private = lock_state(&self.shared).private;
             Some(CefResourceRequestHandler::new(
                 self.tab_id,
                 is_navigation != 0,
                 request_initiator
                     .map(CefString::to_string)
                     .unwrap_or_default(),
+                is_private,
                 self.waker.clone(),
                 Arc::clone(&self.state),
             ))

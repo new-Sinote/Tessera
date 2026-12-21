@@ -567,6 +567,20 @@ fn shell_strings_for(code: &str) -> tessera_browser::core::i18n::Strings {
 /// model): pinned tab ids first-class at the top, every other tab
 /// in the "Today" list. Stored order is preserved in both lists;
 /// identity is by tab id, never by position.
+/// Scheme + authority of an http(s) URL ("https://host[:port]"),
+/// for permission/cookie keys. `None` for internal/non-web URLs.
+fn origin_of_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}"))
+}
+
 fn sidebar_sections(tabs: &[Tab]) -> (Vec<u64>, Vec<u64>) {
     let mut pinned = Vec::new();
     let mut today = Vec::new();
@@ -2264,9 +2278,12 @@ impl BrowserShell {
             UserEvent::PermissionPrompt(event) => {
                 // F3: a stored Space-scoped decision auto-answers
                 // without prompting (private tabs never consult).
-                if let Some(decision) =
-                    self.stored_permission_decision(event.tab_id, &event.origin, event.permissions)
-                {
+                if let Some(decision) = self.stored_permission_decision(
+                    event.tab_id,
+                    &event.origin,
+                    event.permissions,
+                    event.media,
+                ) {
                     if let Some(engine) = &mut self.engine {
                         engine.answer_permission_prompt(
                             event.request_id,
@@ -2588,6 +2605,7 @@ impl BrowserShell {
                 event.tab_id,
                 &event.origin.clone(),
                 event.permissions,
+                event.media,
                 approve,
             );
         }
@@ -2673,18 +2691,23 @@ impl BrowserShell {
         tab_id: u64,
         origin: &str,
         permissions: u32,
+        media: bool,
     ) -> Option<bool> {
-        if self
+        // B2 (audit): unknown tab counts as private (fail closed);
+        // general (kind 0) and media (kind 1) bit spaces never share
+        // a row — the masks mean different things.
+        if !self
             .session
             .tab_by_id(tab_id)
-            .is_some_and(|tab| tab.private)
+            .is_some_and(|tab| !tab.private)
         {
             return None;
         }
         let host = self.permission_host_for_tab(tab_id, origin);
+        let kind = i64::from(media);
         self.profile.as_ref().and_then(|store| {
             store
-                .permission_decision_at(&host, 1, permissions, now_ms())
+                .permission_decision_at(&host, kind, permissions, now_ms())
                 .ok()
                 .flatten()
         })
@@ -2697,18 +2720,20 @@ impl BrowserShell {
         tab_id: u64,
         origin: &str,
         permissions: u32,
+        media: bool,
         granted: bool,
     ) {
-        if self
+        if !self
             .session
             .tab_by_id(tab_id)
-            .is_some_and(|tab| tab.private)
+            .is_some_and(|tab| !tab.private)
         {
             return;
         }
         let host = self.permission_host_for_tab(tab_id, origin);
+        let kind = i64::from(media);
         if let Some(store) = self.profile.as_mut() {
-            let _ = store.record_permission(&host, 1, permissions, granted, now_ms());
+            let _ = store.record_permission(&host, kind, permissions, granted, now_ms());
         }
     }
 
@@ -2724,21 +2749,37 @@ impl BrowserShell {
         let Some(tab) = self.session.tab_by_id(tab_id) else {
             return;
         };
-        let origin = tessera_browser::core::host_of(&tab.url);
-        if origin.is_empty() || Engine::is_internal(&tab.url) {
-            self.show_toast("Nothing to forget on this page".to_owned());
+        // M2 (audit): private tabs have no persistent site data to
+        // forget; targeting the persistent context from a private
+        // tab would break isolation expectations.
+        if tab.private {
+            self.show_toast("Private tabs keep nothing to forget".to_owned());
             return;
         }
+        // B1 (audit): permission rows are keyed by the full CEF
+        // origin ("https://host"), so forget must derive keys from
+        // the same representation — bare host_of() matched nothing.
+        let origin_url = origin_of_url(&tab.url);
+        let Some(origin_url) = origin_url else {
+            self.show_toast("Nothing to forget on this page".to_owned());
+            return;
+        };
         let space_key = self.session.space_key_of_tab(tab_id);
-        let host = self.permission_host_for_tab(tab_id, &origin);
+        let perm_host = self.permission_host_for_tab(tab_id, &origin_url);
         if let Some(engine) = &mut self.engine {
-            engine.clear_site_data(&origin, &space_key);
+            engine.clear_site_data(&origin_url, &space_key);
         }
         if let Some(store) = self.profile.as_mut() {
-            let _ = store.delete_permissions_for_host(&host);
-            let _ = store.delete_visits_with_prefix(&origin);
+            let _ = store.delete_permissions_for_host(&perm_host);
+            // Visits are stored by full URL: delete both schemes.
+            let bare_host = tessera_browser::core::host_of(&tab.url);
+            let _ = store.delete_visits_with_prefix(&format!("https://{bare_host}"));
+            let _ = store.delete_visits_with_prefix(&format!("http://{bare_host}"));
         }
-        self.show_toast(format!("Forgot {origin} in this workspace"));
+        self.show_toast(format!(
+            "Forgot {} in this workspace",
+            tessera_browser::core::host_of(&tab.url)
+        ));
         self.sync_omnibox_to_active_tab(window, cx);
         self.sync_engine_host_focus();
     }
@@ -2991,6 +3032,7 @@ impl BrowserShell {
                 event.tab_id,
                 &event.origin.clone(),
                 event.permissions,
+                event.media,
                 approve,
             );
         }
@@ -5907,6 +5949,35 @@ mod tests {
             "ads/trackers",
         );
         assert!(!shell.shields_cache.contains_key("example.com"));
+    }
+
+    #[test]
+    fn origin_of_url_extracts_scheme_and_authority() {
+        assert_eq!(
+            origin_of_url("https://Example.com:8443/p?q=1"),
+            Some("https://Example.com:8443".to_owned())
+        );
+        assert_eq!(origin_of_url("tessera://settings"), None);
+        assert_eq!(origin_of_url("about:blank"), None);
+        assert_eq!(origin_of_url("https://"), None);
+    }
+
+    #[test]
+    fn permission_kinds_do_not_cross_answer() {
+        // B2 regression (state level): with no profile store both
+        // lookups are None; the kind separation itself is pinned by
+        // storage tests. Here: private/unknown tabs never consult.
+        let shell = BrowserShell::new_for_test(Session::starter());
+        let id = shell.session.default_tabs[0].id;
+        assert_eq!(
+            shell.stored_permission_decision(id, "https://example.com", 4, true),
+            None
+        );
+        assert_eq!(
+            shell.stored_permission_decision(u64::MAX, "https://example.com", 4, false),
+            None,
+            "unknown tab fails closed"
+        );
     }
 
     #[test]

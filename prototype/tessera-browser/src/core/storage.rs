@@ -2252,6 +2252,30 @@ mod tests {
     }
 
     #[test]
+    fn permission_kinds_are_separate_buckets() -> Result<()> {
+        // B2 regression: general (kind 0) and media (kind 1) bit
+        // masks mean different things; a grant in one kind must
+        // never answer a prompt in the other.
+        let mut store = ProfileStore::open_in_memory()?;
+        let host = "id:9\u{1f}https://example.com";
+        store.record_permission(host, 0, 4, true, 1)?;
+        assert_eq!(store.permission_decision(host, 0, 4)?, Some(true));
+        assert_eq!(
+            store.permission_decision(host, 1, 4)?,
+            None,
+            "media kind must not inherit the general grant"
+        );
+        store.record_permission(host, 1, 4, false, 2)?;
+        assert_eq!(store.permission_decision(host, 1, 4)?, Some(false));
+        assert_eq!(
+            store.permission_decision(host, 0, 4)?,
+            Some(true),
+            "general grant untouched by media deny"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn shields_overrides_round_trip_and_default_deletes() -> Result<()> {
         use crate::core::shields::SiteShieldsOverride;
         let mut store = ProfileStore::open_in_memory()?;

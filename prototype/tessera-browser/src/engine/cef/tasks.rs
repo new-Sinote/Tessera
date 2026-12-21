@@ -232,9 +232,11 @@ wrap_task! {
             } else {
                 self.state.contexts.space_context(&self.space_key)
             };
-            if let Some(context) = &context {
-                context.clear_http_cache(None);
-            }
+            // M1 (audit): HTTP cache is per-context, not per-origin,
+            // in CEF — clearing it would wipe the whole Space. We
+            // delete cookies only and say so in the task comment;
+            // cache eviction on forget is intentionally not done.
+            let _ = &context;
             let manager = match &context {
                 Some(context) => context.cookie_manager(None),
                 None => cookie_manager_get_global_manager(None),
