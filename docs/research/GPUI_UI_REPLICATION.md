@@ -624,3 +624,68 @@ menu, toasts with single-modal-owner semantics); split view;
 find-in-page, zoom, full shortcut map; accessibility pass (names,
 roles, focus order, high-contrast theme, reduce motion). The egui
 shell is removed only at §7 step 7 parity, never before.
+
+## 12. Zen GPUI rebuild parity + sandbox bundle (2026-12-21, M8)
+
+Owner direction (2026-12-21) superseded the §9 spike verdict's
+sequencing: instead of gating the rewrite on the §9.3 live proofs,
+the GPUI shell was rebuilt to the full egui feature surface wearing
+the Zen UI (plan `tessera-zen-gpui-rebuild.md`, milestones M0–M8,
+commits `8001a1e`…M8 on `agent/overnight-2026-12-20`). This section
+is the parity record; §9 above remains the spike-era evidence.
+
+| Surface (plan §4) | Milestone | State |
+| --- | --- | --- |
+| Session save/restore, lifecycle | M0/M5 | Done: profile open mirrors egui (ACL refusal, quarantine, checkpoint, purge, crash marker), ActiveOnly restore, 500 ms debounce, exit rotation; lifecycle discard pass from `memory_saver` thresholds |
+| Zen chrome: sidebar, Space row, search pill, essentials, pinned/Today | M1 | Done: glass theme (`theme.rs`), flush sidebar, workspace switching |
+| Command bar ranking + full shortcut map, zoom/print/bookmark | M2 | Done: open tabs > bookmarks > history > search; private tabs suppress stored suggestions |
+| Settings page (sections, presets, sealed persistence, search) | M3a | Done via shared `SettingsStore` |
+| Newtab/history/bookmarks/downloads/engine pages | M3b | Done (`refresh_library`, grouped bookmarks, download remove/clear) |
+| Prompts: JS (incl. `prompt()` text entry), permission, protocol, context menu map | M4 | Done: active-tab-only visibility (background prompts queued, no focus steal), full egui choice map incl. edit commands 110–117 |
+| Split view ≤4 panes + toggle + pane specs | M5 | Done (core `SplitTree`; egui `split_rects` twin) |
+| Credentials fill/generate/harvest, downloads persistence, permissions dashboard, sign-ins panel | M6 | Done; Hello prompt + real-site fill remain human-blocked (below) |
+| Density metrics, UI-zoom factor, i18n titles | M7 | Done; gpui-kit `Window` has no zoom API — factor computed/clamped, applied at render call sites |
+| Sandbox bundle `RunWinMain` | M8 | Done (below); egui entry retained until owner cutover review |
+
+**Sandbox bundle (M8).** The GPUI crate is now a library
+(`tessera_gpui::run`) + thin bin (`src/main.rs`) + cdylib exporting
+`RunWinMain` under `--features sandbox`. That feature enables
+`tessera-browser/sandbox` (CEF wrapper `USE_SANDBOX`,
+`no_sandbox = 0`) and a new `gpui-shell` feature that suppresses
+the egui `RunWinMain` export so the bundle DLL has exactly one
+entry (verified: `dumpbin /exports` shows a single `RunWinMain`).
+`docs/prototype/bundle-sandbox.ps1` gained `-SourceRoot` /
+`-DllName` / `-ExeName` parameters (defaults preserve the egui
+bundle byte-for-byte in behavior). Live proof (2026-12-21,
+isolated `LOCALAPPDATA`): bundled `tessera_gpui.exe --engine=cef`
+opened the "Tessera" window with GPU/utility/renderer helpers
+running and **no `--no-sandbox` flag on any child command line**
+(Chromium sandbox on), then WM_CLOSE exited cleanly with zero
+Tessera processes remaining. This also repaired a latent break:
+M1 renamed `apply_system_tarn` → `apply_system_glass` in
+`theme.rs` while the `main.rs` call fix stayed uncommitted, so
+HEAD did not compile until the M8 lib refactor.
+
+**Gate (2026-12-21).** GPUI crate: `cargo fmt --check`,
+`cargo clippy --offline --all-targets -- -D warnings`, 53/53 tests,
+release build (plain bin + `--features sandbox --lib` cdylib) —
+all pass. Egui crate: fmt/clippy clean, 154/154 tests pass
+(unchanged suite; the only egui-side changes are the additive
+`gpui-shell` feature and its `not(...)` cfg on `RunWinMain`).
+Isolated live launches: plain binary (screenshot shows Zen
+sidebar + Settings page on a restored session) and sandbox bundle
+(above), both clean WM_CLOSE exits, zero orphans. Screenshots are
+kept local under `%TEMP%\opencode\`, never committed.
+
+**Remaining gaps (unchanged, honestly open):** CJK IME
+composition, Narrator/NVDA, Windows Hello consent prompt,
+DPI/150% and multi-monitor, real-site login fills, two-pane live
+split drive (unit-proven; needs page interaction), CSV
+import/export UI (core `csv` module exists; GPUI panel lists +
+deletes sign-ins but has no file picker yet), and the
+DevTools/spellcheck CEF resource gaps. **Cutover is not done:**
+the egui shell remains the shipping bundle (`tessera_browser.dll`
+via unchanged script defaults) and the parity reference, per the
+plan's M8 exit condition — the owner reviews this live GPUI build
+before egui is retired or the default bundle switches.
+

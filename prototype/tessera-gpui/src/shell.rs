@@ -1144,7 +1144,7 @@ impl BrowserShell {
 
     /// Opens a settings section and marks the session dirty so the
     /// exit save persists the last-viewed section context.
-    pub fn open_settings_section(&mut self, section: SettingsSection) -> bool {
+    pub(crate) fn open_settings_section(&mut self, section: SettingsSection) -> bool {
         self.settings_section = section;
         let now = now_ms();
         self.mark_session_dirty(now);
@@ -1209,7 +1209,7 @@ impl BrowserShell {
     }
 
     /// Resets one section to defaults (others untouched).
-    pub fn reset_settings_section(&mut self, section: SettingsSection) {
+    pub(crate) fn reset_settings_section(&mut self, section: SettingsSection) {
         self.settings.reset_section(section.slug());
         self.persist_settings();
         let now = now_ms();
@@ -2459,7 +2459,7 @@ impl BrowserShell {
 
     /// Ctrl+D: add/remove the active page's bookmark (egui
     /// `toggle_bookmark_active` parity, store-backed).
-    pub fn toggle_bookmark_active(&mut self) -> BookmarkToggle {
+    pub(crate) fn toggle_bookmark_active(&mut self) -> BookmarkToggle {
         let Some(tab) = self.session.active_tab().cloned() else {
             return BookmarkToggle::Skipped;
         };

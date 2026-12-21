@@ -13,11 +13,18 @@
 # default `sandbox` feature on.
 param(
   [switch]$Release,
-  [string]$OutDir = ''
+  [string]$OutDir = '',
+  # Client-DLL crate root (default: the egui `tessera-browser`
+  # crate). The GPUI shell bundles from `prototype\tessera-gpui`
+  # with `-DllName tessera_gpui.dll -ExeName tessera_gpui.exe`
+  # (M8); defaults preserve the egui bundle exactly.
+  [string]$SourceRoot = '',
+  [string]$DllName = 'tessera_browser.dll',
+  [string]$ExeName = 'tessera_browser.exe'
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$root = Join-Path $repoRoot 'prototype\tessera-browser'
+$root = if ($SourceRoot) { (Resolve-Path $SourceRoot).Path } else { Join-Path $repoRoot 'prototype\tessera-browser' }
 $profile = if ($Release) { 'release' } else { 'debug' }
 if (-not $OutDir) { $OutDir = Join-Path $root "target\bundled-$profile" }
 $cefdist = Get-ChildItem (Join-Path $root "target\$profile\build\cef-dll-sys\*\out\cef_windows_x86_64") -Directory |
@@ -32,16 +39,18 @@ foreach ($f in 'libcef.dll', 'chrome_elf.dll', 'd3dcompiler_47.dll', 'dxcompiler
 }
 Copy-Item (Join-Path $cefdist 'locales') $OutDir -Recurse -Force
 # R2: ship third-party notices + licence beside the runtime.
-Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.txt") $OutDir -Force
+$notices = Join-Path $root "THIRD_PARTY_NOTICES.txt"
+if (Test-Path $notices) { Copy-Item $notices $OutDir -Force }
 $licenseSrc = Join-Path $repoRoot 'LICENSE'
 if (Test-Path $licenseSrc) { Copy-Item $licenseSrc $OutDir -Force }
-Copy-Item (Join-Path $root "target\$profile\tessera_browser.dll") $OutDir -Force
-Copy-Item (Join-Path $root "target\$profile\tessera_browser.pdb") $OutDir -Force -ErrorAction SilentlyContinue
-Copy-Item (Join-Path $cefdist 'bootstrap.exe') (Join-Path $OutDir 'tessera_browser.exe') -Force
+Copy-Item (Join-Path $root "target\$profile\$DllName") $OutDir -Force
+$pdbName = [System.IO.Path]::ChangeExtension($DllName, '.pdb')
+Copy-Item (Join-Path $root "target\$profile\$pdbName") $OutDir -Force -ErrorAction SilentlyContinue
+Copy-Item (Join-Path $cefdist 'bootstrap.exe') (Join-Path $OutDir $ExeName) -Force
 $manifestSrc = Get-ChildItem (Join-Path $env:USERPROFILE '.cargo\registry\src') -Recurse -Depth 6 -Filter 'cef-app.exe.manifest' -ErrorAction SilentlyContinue |
   Select-Object -First 1 -ExpandProperty FullName
 if ($manifestSrc) {
-  Copy-Item $manifestSrc (Join-Path $OutDir 'tessera_browser.exe.manifest') -Force
+  Copy-Item $manifestSrc (Join-Path $OutDir "$ExeName.manifest") -Force
 }
 Write-Output "bundled -> $OutDir"
-Write-Output "launch: $(Join-Path $OutDir 'tessera_browser.exe') --engine=cef"
+Write-Output "launch: $(Join-Path $OutDir $ExeName) --engine=cef"

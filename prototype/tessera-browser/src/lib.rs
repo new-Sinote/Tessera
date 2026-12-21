@@ -31,7 +31,7 @@ pub use app::{run_app, UserEvent};
 /// is bootstrap-owned and valid for the process lifetime). This
 /// function only stores the pointer for later CEF calls on this
 /// thread and otherwise runs ordinary safe startup code.
-#[cfg(all(windows, feature = "sandbox"))]
+#[cfg(all(windows, feature = "sandbox", not(feature = "gpui-shell")))]
 #[allow(unsafe_code)]
 #[no_mangle]
 pub unsafe extern "C" fn RunWinMain(

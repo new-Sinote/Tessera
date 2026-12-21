@@ -18,6 +18,11 @@ crate-type = ["cdylib", "rlib"]
 # RunWinMain. `--no-default-features` builds the plain direct binary.
 default = ["sandbox"]
 sandbox = ["cef/sandbox"]
+# GPUI bundle build: the GPUI crate's cdylib provides its own
+# `RunWinMain`, so the egui export in `lib.rs` is suppressed to
+# avoid a duplicate symbol. Has no effect on the egui bundle
+# (feature off) or the plain binary.
+gpui-shell = []
 
 [dependencies]
 egui = { version = "0.38.1", features = ["default_fonts"] }

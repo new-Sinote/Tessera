@@ -6,14 +6,27 @@ description = "Tessera GPUI Kit shell spike (isolated from the egui shell)"
 license = "Apache-2.0"
 publish = false
 
+[lib]
+name = "tessera_gpui"
+crate-type = ["cdylib", "rlib"]
+
+# Sandbox bundle build (`cargo build --release --features sandbox
+# --lib`): links the CEF sandbox wrapper and `tessera-browser`'s
+# sandbox feature (`no_sandbox = 0`), and suppresses the egui
+# shell's `RunWinMain` export (`gpui-shell`) so this crate's cdylib
+# exports exactly one entry. The plain binary is built without this
+# feature (`no_sandbox = 1`, direct launch, dev/escape hatch).
+[features]
+sandbox = ["tessera-browser/sandbox", "tessera-browser/gpui-shell"]
+
 [dependencies]
 gpui-kit = "1.0.0"
 # Tarn's UI code (copied) calls raw GPUI APIs (svg(), canvas) that
 # gpui-kit does not re-export; same gpui 0.3.0 gpui-kit already pulls.
 gpui = "0.3.0"
-# Plain-binary CEF mode (no_sandbox=1): the sandbox bundle needs
-# bootstrap.exe + client DLL exporting RunWinMain, which stays the egui
-# entry; this spike is its own executable. See GPUI_UI_REPLICATION.md.
+# Plain-binary CEF mode by default (no_sandbox=1); `--features
+# sandbox` builds the bundle cdylib (see [features] above /
+# GPUI_UI_REPLICATION.md §12).
 tessera-browser = { path = "../tessera-browser", default-features = false }
 raw-window-handle = "0.6"
 async-channel = "2"
