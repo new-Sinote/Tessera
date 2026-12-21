@@ -1429,6 +1429,105 @@ impl Session {
         }
     }
 
+    fn area_active_tab(&self, area: usize) -> usize {
+        let stored = if area == 0 {
+            self.default_active_tab
+        } else {
+            self.spaces
+                .get(area - 1)
+                .map_or(0, |space| space.active_tab)
+        };
+        let len = self.area_tabs(area).map_or(0, <[Tab]>::len);
+        stored.min(len.saturating_sub(1))
+    }
+
+    /// Files an existing tab into `target_area`, preserving the tab
+    /// object (history, title, zoom, pinned). Returns whether the
+    /// tab's CEF isolation key changed (`true` = its next load lands
+    /// in a different request context; the live browser keeps its
+    /// creation context until recreated, so callers must not promise
+    /// zero-reload). Refusals carry a static reason for UI toasts:
+    /// unknown tab/area, private tab (unfileable), last tab of the
+    /// source area (every area keeps at least one tab in memory).
+    /// Moving within the same area is an `Ok(false)` no-op. The tab
+    /// is removed from the split tree; the active area never switches.
+    pub fn move_tab_to_area(
+        &mut self,
+        tab_id: u64,
+        target_area: usize,
+    ) -> Result<bool, &'static str> {
+        let source_area = self.area_index_of_tab(tab_id).ok_or("unknown tab")?;
+        if self.area_tabs(target_area).is_none() {
+            return Err("unknown area");
+        }
+        if source_area == target_area {
+            return Ok(false);
+        }
+        let (is_private, source_len) = {
+            let tabs = self.area_tabs(source_area).ok_or("unknown area")?;
+            let tab = tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .ok_or("unknown tab")?;
+            (tab.private, tabs.len())
+        };
+        if is_private {
+            return Err("private tabs cannot be moved");
+        }
+        if source_len <= 1 {
+            return Err("last tab in workspace cannot be moved");
+        }
+        let key_before = self.space_key_of_tab(tab_id);
+        self.remove_from_split(tab_id);
+        let active = self.area_active_tab(source_area);
+        let (tab, next_active) = {
+            let tabs = self.area_tabs_mut(source_area).ok_or("unknown area")?;
+            let index = tabs
+                .iter()
+                .position(|tab| tab.id == tab_id)
+                .ok_or("unknown tab")?;
+            let next_active = if index < active {
+                active - 1
+            } else if index == active {
+                index.min(tabs.len().saturating_sub(2))
+            } else {
+                active
+            };
+            (tabs.remove(index), next_active)
+        };
+        self.set_active_tab_idx_for_area(source_area, next_active);
+        let tabs = self.area_tabs_mut(target_area).ok_or("unknown area")?;
+        tabs.push(tab);
+        Ok(self.space_key_of_tab(tab_id) != key_before)
+    }
+
+    /// Opens a new tab at `url` directly in `target_area` (link
+    /// filing). `private` is inherited from the source tab by the
+    /// caller and preserved verbatim. Never switches the active
+    /// area; when the target IS the active area the new tab is
+    /// selected there. Returns the new tab id (`None` for an
+    /// invalid area).
+    pub fn open_tab_in_area(
+        &mut self,
+        url: String,
+        target_area: usize,
+        private: bool,
+    ) -> Option<u64> {
+        self.area_tabs(target_area)?;
+        let id = allocate_tab_id();
+        let engine_name = self.engine_name;
+        let mut tab = Tab::new(id, url, engine_name);
+        tab.private = private;
+        let was_active_area = self.effective_area() == target_area;
+        let tabs = self.area_tabs_mut(target_area)?;
+        tabs.push(tab);
+        let len = tabs.len();
+        if was_active_area {
+            self.set_active_tab_idx_for_area(target_area, len.saturating_sub(1));
+        }
+        Some(id)
+    }
+
     /// Switches to `area` and opens a New Tab there (Space cards).
     pub fn open_space_with_new_tab(&mut self, area: usize) {
         let valid = if area == 0 {
@@ -3364,6 +3463,138 @@ mod tests {
         assert_eq!(restored.default_tabs.len(), 1, "synthesized New Tab");
         assert_eq!(restored.default_tabs[0].url, NEWTAB_URL);
         assert!(!restored.default_tabs[0].private);
+    }
+
+    #[test]
+    fn move_tab_between_default_and_named_preserves_history() {
+        let mut session = Session::starter();
+        let area = session.create_space("Research").expect("creates");
+        let tab_id = session.new_tab_with_url("https://example.com/a".to_owned(), false);
+        session.navigate_active("https://example.com/b".to_owned());
+        let history_before = session.tab_by_id(tab_id).expect("tab").history.clone();
+        assert_eq!(
+            session.move_tab_to_area(tab_id, area),
+            Ok(true),
+            "default -> named changes the isolation key"
+        );
+        let moved = session
+            .area_tabs(area)
+            .expect("target tabs")
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .expect("tab filed into target");
+        assert_eq!(moved.history, history_before, "history preserved");
+        assert_eq!(moved.url, "https://example.com/b");
+        assert_eq!(session.area_index_of_tab(tab_id), Some(area));
+        assert_eq!(
+            session.active_area(),
+            0,
+            "move never switches the active area"
+        );
+    }
+
+    #[test]
+    fn move_tab_refusals_and_noop() {
+        let mut session = Session::starter();
+        let area = session.create_space("Research").expect("creates");
+        // Same-area move is a no-op (not an error).
+        assert_eq!(
+            session.move_tab_to_area(session.default_tabs[0].id, 0),
+            Ok(false)
+        );
+        // Unknown tab / area.
+        assert_eq!(session.move_tab_to_area(u64::MAX, area), Err("unknown tab"));
+        let tab_id = session.new_tab_with_url("https://example.com/x".to_owned(), false);
+        assert_eq!(session.move_tab_to_area(tab_id, 99), Err("unknown area"));
+        // Private tabs are unfileable.
+        let private_id = session.new_private_tab();
+        assert_eq!(
+            session.move_tab_to_area(private_id, area),
+            Err("private tabs cannot be moved")
+        );
+        // Last tab of a named Space cannot leave it.
+        let seed_id = session.spaces[0].tabs[0].id;
+        assert_eq!(
+            session.move_tab_to_area(seed_id, 0),
+            Err("last tab in workspace cannot be moved")
+        );
+        // Default area also refuses to empty itself.
+        let solo = {
+            let mut s = Session::starter();
+            s.create_space("Solo").expect("creates");
+            s
+        };
+        let mut solo = solo;
+        assert!(matches!(
+            solo.move_tab_to_area(solo.default_tabs[0].id, 1),
+            Err("last tab in workspace cannot be moved")
+        ));
+    }
+
+    #[test]
+    fn move_pinned_tab_keeps_pin_and_split_leaf_is_pruned() {
+        let mut session = Session::starter();
+        let area = session.create_space("Research").expect("creates");
+        let first = session.default_tabs[0].id;
+        let second = session.new_tab_with_url("https://example.com/p".to_owned(), false);
+        let third = session.new_tab_with_url("https://example.com/q".to_owned(), false);
+        assert_eq!(session.toggle_pinned(second), Some(true));
+        let mut tree = SplitTree::new(first);
+        assert!(tree.add_right(first, second));
+        assert!(tree.add_right(second, third));
+        session.split = Some(tree);
+        session.split_focus = Some(second);
+        assert_eq!(session.move_tab_to_area(second, area), Ok(true));
+        let moved = session.tab_by_id(second).expect("moved tab");
+        assert!(moved.pinned, "pin preserved across filing");
+        let tree = session.split.as_ref().expect("split survives");
+        assert!(!tree.leaves().contains(&second), "leaf pruned on move-out");
+        assert_eq!(tree.leaves(), vec![first, third]);
+        assert_ne!(session.split_focus, Some(second));
+    }
+
+    #[test]
+    fn open_tab_in_named_area_keeps_active_area_and_privacy() {
+        let mut session = Session::starter();
+        let area = session.create_space("Research").expect("creates");
+        // Non-private link into a background area: active unchanged.
+        let id = session
+            .open_tab_in_area("https://example.com/link".to_owned(), area, false)
+            .expect("opens");
+        assert_eq!(session.active_area(), 0);
+        let tab = session.tab_by_id(id).expect("opened tab");
+        assert!(!tab.private);
+        assert_eq!(session.area_index_of_tab(id), Some(area));
+        // Private source stays private in the target area.
+        let private_id = session
+            .open_tab_in_area("https://example.com/secret".to_owned(), area, true)
+            .expect("opens");
+        assert!(session.tab_by_id(private_id).expect("tab").private);
+        // Into the active area: selected there.
+        let here = session
+            .open_tab_in_area("https://example.com/here".to_owned(), 0, false)
+            .expect("opens");
+        assert_eq!(session.active_tab().map(|t| t.id), Some(here));
+        // Invalid area.
+        assert_eq!(
+            session.open_tab_in_area("https://example.com/no".to_owned(), 42, false),
+            None
+        );
+    }
+
+    #[test]
+    fn moved_tab_keys_follow_area() {
+        let mut session = Session::starter();
+        let area = session.create_space("Research").expect("creates");
+        let tab_id = session.new_tab_with_url("https://example.com/k".to_owned(), false);
+        assert_eq!(session.space_key_of_tab(tab_id), "", "default is global");
+        assert_eq!(session.move_tab_to_area(tab_id, area), Ok(true));
+        assert_eq!(
+            session.space_key_of_tab(tab_id),
+            space_isolation_key(session.spaces[0].id)
+        );
+        assert_eq!(session.move_tab_to_area(tab_id, 0), Ok(true));
+        assert_eq!(session.space_key_of_tab(tab_id), "", "back to global");
     }
 
     #[test]
