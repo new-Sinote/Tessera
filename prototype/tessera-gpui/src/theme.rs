@@ -20,6 +20,7 @@ pub const TOOLBAR_HEIGHT: f32 = 44.;
 pub const SIDEBAR_WIDTH: f32 = 280.;
 #[allow(dead_code)] // kept for the floating-card geometry option.
 pub const SIDEBAR_MARGIN: f32 = 0.;
+#[allow(dead_code)] // Comfortable-density row height; density_metrics owns live values (M7).
 pub const TAB_ROW_HEIGHT: f32 = 32.;
 pub const RADIUS_ROW: f32 = 8.;
 #[allow(dead_code)]

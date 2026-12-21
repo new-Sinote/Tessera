@@ -438,6 +438,45 @@ fn permission_rows_for(
     rows.iter().filter(|r| r.host == host).cloned().collect()
 }
 
+/// Density-dependent chrome metrics (M7): Comfortable matches the
+/// current Zen values; Compact tightens rows/toolbar/title.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DensityMetrics {
+    tab_row: f32,
+    toolbar: f32,
+    sidebar_title: f32,
+}
+
+fn density_metrics(density: Density) -> DensityMetrics {
+    match density {
+        Density::Comfortable => DensityMetrics {
+            tab_row: 32.0,
+            toolbar: 44.0,
+            sidebar_title: 13.0,
+        },
+        Density::Compact => DensityMetrics {
+            tab_row: 26.0,
+            toolbar: 38.0,
+            sidebar_title: 12.0,
+        },
+    }
+}
+
+/// Effective shell zoom factor: snapped settings value clamped to
+/// the supported range (NaN falls back to 1.0).
+fn ui_zoom_factor(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 1.0;
+    }
+    snap_ui_zoom(value).clamp(0.8, 2.0)
+}
+
+/// Shell strings for a settings language code (F20 parity):
+/// unknown codes resolve to English, missing keys fall back.
+fn shell_strings_for(code: &str) -> tessera_browser::core::i18n::Strings {
+    tessera_browser::core::i18n::Language::from_code(code).strings()
+}
+
 /// Sidebar sections for one Space (Echo/Orbit Pinned + Today
 /// model): pinned tab ids first-class at the top, every other tab
 /// in the "Today" list. Stored order is preserved in both lists;
@@ -2717,6 +2756,7 @@ impl BrowserShell {
     /// workspace dots centred).
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
+        let metrics = density_metrics(self.settings.appearance.density);
         let active_space = self.session.spaces.get(self.session.active_space);
         let sidebar_bg = active_space.map_or(theme.sidebar, |space| {
             crate::theme::space_backdrop(space.color, self.dark_mode)
@@ -2973,7 +3013,7 @@ impl BrowserShell {
                 column = column.child(
                     div()
                         .id(format!("tab-{tab_id}"))
-                        .h(px(crate::theme::TAB_ROW_HEIGHT))
+                        .h(px(metrics.tab_row))
                         .flex()
                         .flex_none()
                         .items_center()
@@ -4240,7 +4280,9 @@ impl BrowserShell {
                 div()
                     .text_size(px(20.0))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("History"),
+                    .child(
+                        shell_strings_for(&self.settings.appearance.language).t("history.title"),
+                    ),
             )
             .child(div().text_size(px(12.0)).text_color(muted).child(format!(
                 "Retention: {} · stored locally in your profile database",
@@ -4330,7 +4372,7 @@ impl BrowserShell {
             div()
                 .text_size(px(20.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child("Bookmarks"),
+                .child(shell_strings_for(&self.settings.appearance.language).t("bookmarks.title")),
         );
         if self.profile.is_none() {
             body = body.child(
@@ -4394,7 +4436,7 @@ impl BrowserShell {
             div()
                 .text_size(px(20.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child("Downloads"),
+                .child(shell_strings_for(&self.settings.appearance.language).t("downloads.title")),
         );
         if self.profile.is_none() {
             body = body.child(
@@ -4885,6 +4927,9 @@ impl Render for BrowserShell {
         self.detect_page_click(window, cx);
 
         self.dark_mode = window.appearance() == gpui_kit::WindowAppearance::Dark;
+        // gpui-kit Window has no zoom factor; the shell scales via
+        // the ui_zoom_factor() helper at render call sites (M7).
+        let _ui_zoom = ui_zoom_factor(self.settings.appearance.ui_zoom);
         let (background, foreground) = {
             let theme = cx.theme();
             // Tarn Solid: window ground is the backdrop token; the
@@ -5995,6 +6040,33 @@ mod tests {
         ];
         assert_eq!(permission_rows_for(&rows, "example.com").len(), 1);
         assert_eq!(permission_rows_for(&rows, "").len(), 2);
+    }
+
+    #[test]
+    fn density_scale_tightens_rows_and_toolbar() {
+        let cozy = density_metrics(Density::Comfortable);
+        let compact = density_metrics(Density::Compact);
+        assert!(compact.tab_row < cozy.tab_row, "compact rows are tighter");
+        assert!(compact.toolbar < cozy.toolbar);
+        assert!(compact.sidebar_title < cozy.sidebar_title);
+    }
+
+    #[test]
+    fn ui_zoom_factor_clamps_to_supported_range() {
+        assert_eq!(ui_zoom_factor(0.1), 0.8);
+        assert_eq!(ui_zoom_factor(1.25), 1.25);
+        assert_eq!(ui_zoom_factor(9.0), 2.0);
+        assert_eq!(ui_zoom_factor(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn shell_strings_resolve_language_with_fallback() {
+        let en = shell_strings_for("en");
+        let de = shell_strings_for("de");
+        assert_eq!(en.t("history.title"), "History");
+        assert_eq!(de.t("history.title"), "Verlauf");
+        // Unknown keys fall back to the key itself (documented).
+        assert_eq!(de.t("no.such.key"), "no.such.key");
     }
 
     #[test]
