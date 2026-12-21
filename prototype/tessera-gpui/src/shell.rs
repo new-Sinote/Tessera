@@ -258,6 +258,72 @@ fn context_menu_rows(
     rows
 }
 
+/// Recursive split layout (egui `split_rects` twin) over logical
+/// bounds: returns `(tab id, physical rect, focused)` per leaf in
+/// layout order. Two-child nodes honour `ratio` (clamped 5..95%);
+/// wider nodes split evenly.
+type PaneRect = (i32, i32, i32, i32);
+fn split_specs(
+    tree: &tessera_browser::core::SplitTree,
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    scale: f64,
+    focused: u64,
+) -> Vec<(u64, PaneRect, bool)> {
+    use tessera_browser::core::SplitTree;
+    match tree {
+        SplitTree::Leaf(id) => {
+            let x = (bounds.origin.x.to_f64() * scale).round() as i32;
+            let y = (bounds.origin.y.to_f64() * scale).round() as i32;
+            let w = (bounds.size.width.to_f64() * scale).round() as i32;
+            let h = (bounds.size.height.to_f64() * scale).round() as i32;
+            vec![(*id, (x, y, w, h), *id == focused)]
+        }
+        SplitTree::Node {
+            vertical,
+            ratio,
+            children,
+        } => {
+            let span = if *vertical {
+                bounds.size.height.to_f64()
+            } else {
+                bounds.size.width.to_f64()
+            };
+            let mut cursor = if *vertical {
+                bounds.origin.y.to_f64()
+            } else {
+                bounds.origin.x.to_f64()
+            };
+            let mut out = Vec::new();
+            for (index, child) in children.iter().enumerate() {
+                let fraction = if children.len() == 2 {
+                    if index == 0 {
+                        (*ratio as f64).clamp(0.05, 0.95)
+                    } else {
+                        1.0 - (*ratio as f64).clamp(0.05, 0.95)
+                    }
+                } else {
+                    1.0 / children.len().max(1) as f64
+                };
+                let size = span * fraction;
+                let sub = if *vertical {
+                    gpui_kit::Bounds {
+                        origin: gpui_kit::point(bounds.origin.x, gpui_kit::px(cursor as f32)),
+                        size: gpui_kit::size(bounds.size.width, gpui_kit::px(size as f32)),
+                    }
+                } else {
+                    gpui_kit::Bounds {
+                        origin: gpui_kit::point(gpui_kit::px(cursor as f32), bounds.origin.y),
+                        size: gpui_kit::size(gpui_kit::px(size as f32), bounds.size.height),
+                    }
+                };
+                out.extend(split_specs(child, sub, scale, focused));
+                cursor += size;
+            }
+            out
+        }
+    }
+}
+
 /// Sidebar sections for one Space (Echo/Orbit Pinned + Today
 /// model): pinned tab ids first-class at the top, every other tab
 /// in the "Today" list. Stored order is preserved in both lists;
@@ -1079,6 +1145,102 @@ impl BrowserShell {
         groups
     }
 
+    /// Split pane specs for the current bounds (egui
+    /// `split_rects` twin over logical px): every leaf in layout
+    /// order with physical-pixel rects; exactly one focused pane
+    /// (the split-focus tab, else the first leaf). Web tabs only —
+    /// internal tabs render shell pages instead of CEF panes.
+    fn split_pane_specs(&self) -> Vec<PaneSpec> {
+        let Some(tree) = self.session.split.as_ref() else {
+            return Vec::new();
+        };
+        let Some(bounds) = self.content_bounds else {
+            return Vec::new();
+        };
+        let scale = f64::from(self.window_scale_factor.max(0.01));
+        let focused = self
+            .session
+            .split_focus
+            .filter(|id| tree.contains(*id))
+            .unwrap_or_else(|| tree.leaves().first().copied().unwrap_or(0));
+        split_specs(tree, bounds, scale, focused)
+            .into_iter()
+            .filter_map(|(id, rect, is_focused)| {
+                let url = self.session.tab_by_id(id).map(|t| t.url.clone())?;
+                if Engine::is_internal(&url) {
+                    None
+                } else {
+                    Some((id, rect, is_focused))
+                }
+            })
+            .collect()
+    }
+
+    /// Toggles `tab_id` in/out of the active Space's split (egui
+    /// `toggle_split_for_tab` twin). Returns false at the 4-pane cap.
+    pub fn toggle_split_for_tab(&mut self, tab_id: u64) -> bool {
+        let active = self.session.active_tab().map(|t| t.id);
+        let Some(tree) = self.session.split.as_mut() else {
+            // Start a split: active leaf + target on the right.
+            let (Some(a), av) = (active, self.session.tab_by_id(tab_id).is_some()) else {
+                return false;
+            };
+            if !av || a == tab_id {
+                return false;
+            }
+            self.session.split = Some(tessera_browser::core::SplitTree::Node {
+                vertical: false,
+                ratio: 0.5,
+                children: vec![
+                    tessera_browser::core::SplitTree::Leaf(a),
+                    tessera_browser::core::SplitTree::Leaf(tab_id),
+                ],
+            });
+            self.session.split_focus = Some(tab_id);
+            let now = now_ms();
+            self.mark_session_dirty(now);
+            self.reconcile_engine();
+            return true;
+        };
+        let changed = if tree.contains(tab_id) {
+            tree.remove(tab_id)
+        } else {
+            let anchor = self
+                .session
+                .split_focus
+                .filter(|id| tree.contains(*id))
+                .unwrap_or_else(|| tree.leaves().first().copied().unwrap_or(0));
+            tree.add_right(anchor, tab_id)
+        };
+        if self
+            .session
+            .split
+            .as_ref()
+            .is_some_and(|t| t.leaves().len() <= 1)
+        {
+            self.session.split = None;
+            self.session.split_focus = None;
+        }
+        if changed {
+            let now = now_ms();
+            self.mark_session_dirty(now);
+            self.reconcile_engine();
+        }
+        changed
+    }
+
+    /// Idle background tabs past `threshold_ms` (egui lifecycle
+    /// policy twin via `lifecycle_snapshot` + `should_discard`).
+    /// Applied by the lifecycle pass in `render`.
+    fn lifecycle_candidates(&self, now: i64, threshold_ms: i64) -> Vec<u64> {
+        self.session
+            .lifecycle_snapshot()
+            .into_iter()
+            .filter(|(_, lc)| tessera_browser::core::should_discard(*lc, now, threshold_ms))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// Opens a web URL in the active tab (library row click).
     fn open_library_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let was_editing = self.omnibox_editing;
@@ -1531,7 +1693,11 @@ impl BrowserShell {
                 self.reconcile_engine();
                 None
             }
-            ContextMenuChoice::ToggleSplit => None,
+            ContextMenuChoice::ToggleSplit => {
+                // Shell-handled (no CEF command): toggle in the split tree.
+                let _ = self.toggle_split_for_tab(tab_id);
+                None
+            }
             ContextMenuChoice::OpenLink => {
                 if !event.link_url.is_empty() {
                     // Open in a new tab beside the opener (egui twin).
@@ -2145,9 +2311,25 @@ impl BrowserShell {
             .session
             .active_tab()
             .map(|tab| (tab.id, tab.url.clone()));
+        // Split panes when splitting; single active pane otherwise.
+        let panes: Vec<PaneSpec> = if self.session.split.is_some() {
+            let specs = self.split_pane_specs();
+            if specs.is_empty() {
+                self.single_pane()
+            } else {
+                specs
+            }
+        } else {
+            self.single_pane()
+        };
+        (valid_tabs, active, panes)
+    }
+
+    /// The single-pane spec for the active web tab (no split).
+    fn single_pane(&self) -> Vec<PaneSpec> {
         let mut panes: Vec<PaneSpec> = Vec::new();
-        if let (Some(bounds), Some((tab_id, url))) = (self.content_bounds, &active) {
-            if !Engine::is_internal(url) {
+        if let (Some(bounds), Some(tab)) = (self.content_bounds, self.session.active_tab()) {
+            if !Engine::is_internal(&tab.url) {
                 let scale = f64::from(self.window_scale_factor.max(0.01));
                 let physical = (
                     (bounds.origin.x.to_f64() * scale).round() as i32,
@@ -2155,10 +2337,10 @@ impl BrowserShell {
                     (bounds.size.width.to_f64() * scale).round() as i32,
                     (bounds.size.height.to_f64() * scale).round() as i32,
                 );
-                panes.push((*tab_id, physical, true));
+                panes.push((tab.id, physical, true));
             }
         }
-        (valid_tabs, active, panes)
+        panes
     }
 
     /// Posts session state to the engine. A no-op while the engine is
@@ -4156,6 +4338,30 @@ impl Render for BrowserShell {
         // sync is not.
         self.sync_from_engine(window, cx);
         self.note_download_changes();
+        // Lifecycle pass (egui `run_lifecycle_policy` cadence twin):
+        // discard idle background tabs past the saver threshold.
+        {
+            let now = now_ms();
+            let threshold = match self.settings.performance.memory_saver {
+                tessera_browser::core::settings::MemorySaverMode::Relaxed => 0,
+                tessera_browser::core::settings::MemorySaverMode::Balanced => 30 * 60_000,
+                tessera_browser::core::settings::MemorySaverMode::Aggressive => 5 * 60_000,
+            };
+            if threshold > 0 {
+                for tab_id in self.lifecycle_candidates(now, threshold) {
+                    if let Some(engine) = &mut self.engine {
+                        engine.discard_tab(tab_id);
+                    }
+                    for space in self.session.spaces.iter_mut() {
+                        for tab in space.tabs.iter_mut() {
+                            if tab.id == tab_id {
+                                tab.discarded = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(bounds) = self.measured_bounds.get() {
             if self.content_bounds != Some(bounds) {
                 self.content_bounds = Some(bounds);
@@ -5115,6 +5321,102 @@ mod tests {
         let plain = context_menu_rows(false, false, false, false, false);
         assert!(plain.contains(&ContextMenuChoice::Back));
         assert!(!plain.contains(&ContextMenuChoice::OpenLink));
+    }
+
+    #[test]
+    fn split_pane_specs_cover_all_leaves_in_order() {
+        use tessera_browser::core::SplitTree;
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        // Web URLs so both leaves produce CEF panes (internal tabs
+        // are filtered out of split specs by design).
+        for space in shell.session.spaces.iter_mut() {
+            for tab in space.tabs.iter_mut() {
+                tab.url = "https://example.com".to_owned();
+            }
+        }
+        let a = active_id(&shell);
+        let b = shell
+            .session
+            .active_space()
+            .tabs
+            .iter()
+            .find(|t| t.id != a)
+            .expect("second tab")
+            .id;
+        shell.content_bounds = Some(gpui_kit::Bounds {
+            origin: gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+            size: gpui_kit::size(gpui_kit::px(1000.0), gpui_kit::px(600.0)),
+        });
+        shell.session.split = Some(SplitTree::Node {
+            vertical: false,
+            ratio: 0.5,
+            children: vec![SplitTree::Leaf(a), SplitTree::Leaf(b)],
+        });
+        let panes = shell.split_pane_specs();
+        assert_eq!(panes.len(), 2, "both leaves get panes: {panes:?}");
+        assert_eq!(panes[0].0, a);
+        assert_eq!(panes[1].0, b);
+        // Right pane starts where the left ends (half of 1000px).
+        assert_eq!(panes[1].1 .0, 500);
+        // Exactly one focused pane.
+        assert_eq!(panes.iter().filter(|p| p.2).count(), 1);
+    }
+
+    #[test]
+    fn toggle_split_adds_and_removes_leaf() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let a = active_id(&shell);
+        let b = shell
+            .session
+            .active_space()
+            .tabs
+            .iter()
+            .find(|t| t.id != a)
+            .expect("second tab")
+            .id;
+        assert!(shell.toggle_split_for_tab(b));
+        assert!(
+            shell.session.split.as_ref().is_some_and(|t| t.contains(b)),
+            "split created with b"
+        );
+        assert!(shell.toggle_split_for_tab(b));
+        assert!(
+            shell.session.split.as_ref().is_none_or(|t| !t.contains(b)),
+            "second toggle removes b from the split"
+        );
+    }
+
+    #[test]
+    fn lifecycle_discards_idle_background_tabs_only() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let active = active_id(&shell);
+        for tab in shell.session.active_space_mut().tabs.iter_mut() {
+            tab.last_active_ms = 0;
+        }
+        // Background idle tab older than the threshold discards.
+        let now = 100_000_000_i64;
+        let bg = shell
+            .session
+            .active_space()
+            .tabs
+            .iter()
+            .find(|t| t.id != active)
+            .expect("bg tab")
+            .id;
+        // last_active 0 = unknown -> left alone (egui rule).
+        assert_eq!(shell.lifecycle_candidates(now, 60_000), Vec::<u64>::new());
+        for space in shell.session.spaces.iter_mut() {
+            for tab in space.tabs.iter_mut() {
+                if tab.id == bg {
+                    tab.last_active_ms = now - 120_000;
+                }
+            }
+        }
+        assert_eq!(
+            shell.lifecycle_candidates(now, 60_000),
+            vec![bg],
+            "only the idle background tab is a candidate"
+        );
     }
 
     #[test]
