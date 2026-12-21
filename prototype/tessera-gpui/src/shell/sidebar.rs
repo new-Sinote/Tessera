@@ -156,7 +156,9 @@ impl BrowserShell {
                     cx.notify();
                 },
             ))
-            .child(div().w(px(crate::theme::HEADER_GAP)).flex_none())
+            // No gap before the window cluster: the fixed row must
+            // fit 271px exactly (264px of buttons/gaps + pads);
+            // an 8px gap here pushed Close past the sidebar edge.
             .child(Self::window_controls(window_is_maximized, cx));
         column = column.child(header);
 

@@ -7,13 +7,11 @@ disagree, current code and Git win.
 
 ## Snapshot
 
-- Date basis: 2026-12-21.
+- Date basis: 2026-12-22.
 - Working branch: `agent/overnight-2026-12-20`.
-- `main` is at `2354711`. The agent branch is ahead with the Slice A design,
-  Slice A plan, and Slice B plan (`96b5fde`, `bbd02a5`); those are documents,
-  not implemented features. This CONTEXT rewrite is the next commit on the
-  agent branch and is not fast-forwarded to `main` unless separately pushed.
-- Last full Rust gate: browser 201/201, GPUI 91/91 (Slice B complete,
+- `main` is at `2354711` (unchanged). The agent branch carries the
+  overnight queue slices A–D committed and pushed.
+- Last full Rust gate: browser 209/209, GPUI 96/96 (Slices C+D+E,
   2026-12-22), fmt/clippy clean, plain + sandbox release builds and
   bundle assembly passed. Rerun the gate before citing counts after the
   next code change.
@@ -96,6 +94,13 @@ Build a calm, fast, private Windows desktop browser in Rust:
   crash marker, split state, and sealed credentials persist locally.
 - Split view works and persists. Memory saver discards idle tabs and
   auto-archives stale tabs with audible/pinned/split/private exemptions.
+- Live tab feedback (Slice D): real favicons (CEF `download_image` on the
+  tab's own context; memory-only PNGs, shed on close), loading glyph in
+  the avatar slot, and audible/muted speaker button with click-to-mute.
+- Tab ergonomics (Slice C): Ctrl+Shift+T reopens closed tabs
+  (memory-only stack, cap 20; private/blank-newtab never recorded),
+  Duplicate Tab / Close Other Tabs menu rows, middle-click close,
+  dimmed discarded (sleeping) rows.
 
 ### Privacy and credentials
 
@@ -245,10 +250,12 @@ user's running profile is never disturbed. Close any running Tessera before
 rebuilding a locked release executable. Never claim a check passed unless it
 was run.
 
-The 21-check E2E harness currently lives outside the repo at
-`%TEMP%\opencode\tessera-engine-test.ps1`; moving it into
-`scripts/` or `tests/` remains an open task. Recreate it from
-`docs/prototype/DEVELOPMENT_REPORT.md` §7 if missing.
+The E2E harness lives in-repo at `scripts/tessera-engine-test.ps1`
+(Slice E). It drives the GPUI bundle (`-Exe` defaults to
+`target/bundled-release/tessera_gpui.exe`) with synthesized Win32
+input + screenshots; page-state checks are screenshot-verified
+because the GPUI window title is the constant "Tessera". Recreate
+notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
 
 ## Known limits and blockers
 

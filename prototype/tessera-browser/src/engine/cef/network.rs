@@ -87,13 +87,39 @@ pub fn set_block_fingerprinting(enabled: bool) {
 
 /// HTTPS-first upgrade (R6): an `http://` main-frame navigation becomes
 /// `https://` (same host/port/path/query/fragment). Returns the upgraded
-/// URL when an upgrade applies. Pure and unit-tested.
+/// URL when an upgrade applies. Loopback hosts (`localhost`,
+/// `127.0.0.0/8`, `[::1]`) are exempt: they are potentially trustworthy
+/// origins (secure contexts without TLS, like Chrome) and an upgrade
+/// would break local dev servers with a spurious SSL error.
+/// Pure and unit-tested.
 pub(super) fn https_upgrade(url: &str) -> Option<String> {
     let rest = url.strip_prefix("http://")?;
     if rest.is_empty() || rest.starts_with('/') {
         return None;
     }
+    if is_loopback_authority(rest) {
+        return None;
+    }
     Some(format!("https://{rest}"))
+}
+
+/// Loopback authority check: host part (before `:` port or `/` path,
+/// IPv6 brackets kept) is `localhost`, `127.x.x.x`, or `[::1]`.
+fn is_loopback_authority(rest: &str) -> bool {
+    let host = if let Some(stripped) = rest.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        rest.split([':', '/']).next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
+    }
+    // Dotted-quad 127.0.0.0/8 only (127.example.com is a hostname).
+    let mut octets = lower.split('.');
+    octets.next() == Some("127")
+        && octets.clone().count() == 3
+        && octets.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Third-party determination for the cookie filter (R6): a cookie is
@@ -385,5 +411,35 @@ wrap_resource_request_handler! {
             }
             ReturnValue::CONTINUE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::https_upgrade;
+
+    #[test]
+    fn https_upgrade_skips_loopback_hosts() {
+        // Loopback is a secure context without TLS: upgrading breaks
+        // local dev servers (ERR_SSL_PROTOCOL_ERROR). Chrome exempts
+        // the same hosts; Tessera now matches.
+        assert_eq!(https_upgrade("http://127.0.0.1:8765/x.html"), None);
+        assert_eq!(https_upgrade("http://127.0.0.1/x"), None);
+        assert_eq!(https_upgrade("http://127.5.0.9/x"), None);
+        assert_eq!(https_upgrade("http://localhost:3000/app"), None);
+        assert_eq!(https_upgrade("http://LOCALHOST/x"), None);
+        assert_eq!(https_upgrade("http://[::1]:8080/x"), None);
+        // Non-loopback still upgrades.
+        assert_eq!(
+            https_upgrade("http://example.com/x"),
+            Some("https://example.com/x".to_owned())
+        );
+        assert_eq!(
+            https_upgrade("http://127.example.com/x"),
+            Some("https://127.example.com/x".to_owned())
+        );
+        // Already-https / malformed stay untouched.
+        assert_eq!(https_upgrade("https://example.com/x"), None);
+        assert_eq!(https_upgrade("http://"), None);
     }
 }

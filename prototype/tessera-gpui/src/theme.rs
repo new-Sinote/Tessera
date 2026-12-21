@@ -29,7 +29,7 @@ use tessera_browser::core::SpaceColor;
 /// the search/URL pill; there is no separate top toolbar strip.
 pub const SIDEBAR_WIDTH: f32 = 271.;
 pub const SIDEBAR_PAD_LEFT: f32 = 7.;
-pub const SIDEBAR_PAD_RIGHT: f32 = 8.;
+pub const SIDEBAR_PAD_RIGHT: f32 = 4.;
 pub const SIDEBAR_PAD_TOP: f32 = 0.;
 pub const SIDEBAR_PAD_BOTTOM: f32 = 0.;
 #[allow(dead_code)] // kept for the floating-card geometry option.
