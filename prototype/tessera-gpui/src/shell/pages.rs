@@ -1375,6 +1375,8 @@ impl BrowserShell {
             .as_ref()
             .map(|e| e.cef_release_age_days())
             .unwrap_or(0);
+        // Boolean-backed rows only (feature_enabled returns None
+        // for invariants/enum rows) — label says so honestly.
         let enabled = tessera_browser::core::settings::FEATURES_V2
             .iter()
             .filter(|def| {
@@ -1398,7 +1400,7 @@ impl BrowserShell {
                 "CEF 158.1.1 (Chromium 158.0.7) · pinned release 2025-12-02 · {age_days} days old"
             )))
             .child(div().text_size(px(12.0)).text_color(muted).child(format!(
-                "DevTools {} · GPU {} · Sandbox bundled layout",
+                "DevTools {} · GPU (env override {}) · Sandbox {}",
                 if devtools {
                     "on (TESSERA_DEVTOOLS=1)"
                 } else {
@@ -1407,11 +1409,16 @@ impl BrowserShell {
                 if std::env::var("TESSERA_DISABLE_GPU").is_ok() {
                     "off"
                 } else {
-                    "on"
+                    "on (default)"
+                },
+                if cfg!(feature = "sandbox") {
+                    "bundled ON"
+                } else {
+                    "bundled OFF (plain binary)"
                 }
             )))
             .child(div().text_size(px(12.0)).text_color(muted).child(format!(
-                "Active preset: {} · Enabled features: {enabled}/{total}",
+                "Active preset: {} · Boolean features on: {enabled} (of {total} catalog rows; invariants/enum rows always on)",
                 tessera_browser::core::settings::feature_preset_matching(&self.settings)
                     .map(|preset| preset.name())
                     .unwrap_or("Custom")

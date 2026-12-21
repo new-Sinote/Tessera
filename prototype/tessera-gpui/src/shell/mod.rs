@@ -2974,7 +2974,7 @@ impl BrowserShell {
                 if !raw.is_empty() {
                     let cleaned = self.copy_link_url(tab_id, raw);
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(cleaned));
-                    self.show_toast("Link copied (cleaned)".to_owned());
+                    self.show_toast("Link address copied".to_owned());
                 }
                 None
             }
@@ -2986,7 +2986,7 @@ impl BrowserShell {
                 if !raw.is_empty() {
                     let cleaned = self.copy_link_url(tab_id, raw);
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(cleaned));
-                    self.show_toast("Image address copied (cleaned)".to_owned());
+                    self.show_toast("Image address copied".to_owned());
                 }
                 None
             }
@@ -3332,7 +3332,7 @@ impl BrowserShell {
         };
         let cleaned = self.copy_link_url(tab.id, &tab.url);
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(cleaned));
-        self.show_toast("Page address copied (cleaned)".to_owned());
+        self.show_toast("Page address copied".to_owned());
     }
 
     /// Parses `text` with the shared omnibox parser and navigates the

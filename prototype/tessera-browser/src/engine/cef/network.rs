@@ -106,6 +106,8 @@ pub(super) fn https_upgrade(url: &str) -> Option<String> {
 /// Loopback authority check: host part (before `:` port or `/` path,
 /// IPv6 brackets kept) is `localhost`, `127.x.x.x`, or `[::1]`.
 fn is_loopback_authority(rest: &str) -> bool {
+    // Strip userinfo first (http://127.0.0.1@evil.com/ is evil.com).
+    let rest = rest.rsplit('@').next().unwrap_or(rest);
     let host = if let Some(stripped) = rest.strip_prefix('[') {
         stripped.split(']').next().unwrap_or("")
     } else {
@@ -306,6 +308,7 @@ pub(super) fn adblock_request_type(resource_type: i32) -> &'static str {
 wrap_cookie_access_filter! {
     pub(super) struct CefThirdPartyCookieFilter {
         state: Arc<crate::engine::cef_state::CefState>,
+        is_private: bool,
     }
 
     impl CookieAccessFilter {
@@ -316,6 +319,13 @@ wrap_cookie_access_filter! {
             request: Option<&mut Request>,
             cookie: Option<&Cookie>,
         ) -> ::std::os::raw::c_int {
+            if self.is_private {
+                // M3 (audit): private tabs ignore Shields
+                // relaxations and the global 3P block alike here —
+                // CEF's ephemeral context already isolates them;
+                // allow (no filter interference).
+                return 1;
+            }
             third_party_cookie_decision(&self.state, request, cookie)
         }
 
@@ -327,6 +337,13 @@ wrap_cookie_access_filter! {
             _response: Option<&mut Response>,
             cookie: Option<&Cookie>,
         ) -> ::std::os::raw::c_int {
+            if self.is_private {
+                // M3 (audit): private tabs ignore Shields
+                // relaxations and the global 3P block alike here —
+                // CEF's ephemeral context already isolates them;
+                // allow (no filter interference).
+                return 1;
+            }
             third_party_cookie_decision(&self.state, request, cookie)
         }
     }
@@ -425,7 +442,10 @@ wrap_resource_request_handler! {
                 guard.values().any(|ov| ov.allow_third_party_cookies)
             };
             if block_third_party_cookies_enabled() || any_allow {
-                Some(CefThirdPartyCookieFilter::new(Arc::clone(&self.state)))
+                Some(CefThirdPartyCookieFilter::new(
+                    Arc::clone(&self.state),
+                    self.is_private,
+                ))
             } else {
                 None
             }

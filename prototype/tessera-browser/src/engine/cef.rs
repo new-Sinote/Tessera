@@ -563,6 +563,24 @@ impl CefEngine {
                 }
             }
         }
+        // Rust-review (blocker 3): tabs whose key became empty (moved
+        // into the default area) never appear in `keys` (empty keys
+        // are filtered shell-side), so clear stale keys explicitly:
+        // any registered tab whose id is absent gets space_key=None
+        // UNLESS it is private/ephemeral (already None). This makes
+        // discard->recreate land in the global context as intended.
+        let present: std::collections::HashSet<u64> = keys.iter().map(|(id, _)| *id).collect();
+        for (tab_id, tab) in &self.tabs {
+            if !present.contains(tab_id) {
+                let mut state = lock_state(&tab.shared);
+                if state.space_key.is_some() && state.created {
+                    // Only clear for LIVE tabs we can prove moved:
+                    // shell sends empty-key tabs every frame, so a
+                    // live tab absent from keys is in default/legacy.
+                    state.space_key = None;
+                }
+            }
+        }
     }
 
     fn take_pending_space_key(&mut self, tab_id: u64) -> Option<String> {

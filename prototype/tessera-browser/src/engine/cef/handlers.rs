@@ -164,6 +164,8 @@ wrap_download_image_callback! {
             image: Option<&mut Image>,
         ) {
             if http_status_code != 200 {
+                // Allow a later retry for this URL (rust-review).
+                lock_state(&self.shared).icon_url = None;
                 return;
             }
             let Some(image) = image else {
@@ -259,15 +261,21 @@ wrap_display_handler! {
                 return;
             };
             {
-                let mut state = lock_state(&self.shared);
+                let state = lock_state(&self.shared);
                 if state.icon_url.as_deref() == Some(url.as_str()) {
                     return;
                 }
-                state.icon_url = Some(url.clone());
+                // Do NOT latch icon_url yet: if host() is missing or
+                // the download fails, a later attempt must retry.
+                // The callback clears it on non-200 (below).
             }
             let Some(host) = browser.host() else {
                 return;
             };
+            {
+                let mut state = lock_state(&self.shared);
+                state.icon_url = Some(url.clone());
+            }
             let mut callback = CefFaviconCallback::new(
                 self.tab_id,
                 Arc::clone(&self.shared),

@@ -1521,6 +1521,9 @@ impl Session {
             }
         }
         self.active_space = target;
+        // A split from another area must not survive the switch.
+        self.split = None;
+        self.split_focus = None;
         if let Some(tabs) = self.area_tabs(target) {
             if let Some(index) = tabs.iter().position(|tab| tab.id == id) {
                 self.set_active_tab_idx_for_area(target, index);
