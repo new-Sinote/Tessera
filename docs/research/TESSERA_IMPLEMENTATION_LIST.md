@@ -44,6 +44,11 @@ review bundle, and repo research (`docs/research/*`, `docs/knowledge-base/*`).
 >   `SCHEMA_VERSION = 7` confirmed. Rerun gates, do not cite these numbers.
 > - Item numbering here is 1–75 plus `G-01..G-08`; older docs that say
 >   "95-item merged backlog" refer to the previous numbering.
+> - **#4 is done in core, not `[todo]`** — `core/mod.rs` already has an
+>   immutable `Space.id: u64` (F1), id-keyed isolation
+>   (`space_isolation_key` → `id:<n>`), `rename_space`, and the passing test
+>   `space_ids_survive_round_trip_and_rename_keeps_key`. What is still
+>   missing is the GPUI create/rename/delete Space UI, not the data model.
 
 ---
 

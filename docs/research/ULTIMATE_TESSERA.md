@@ -48,6 +48,11 @@ the disagreement is flagged (§14.4, "Known doc–code drifts").
 > - **§14.3 item 6** — `bundle-sandbox.ps1` accepts
 >   `-SourceRoot/-DllName/-ExeName` and the GPUI bundle was live-verified;
 >   defaults still target `tessera_browser.*`.
+> - **§3.4, §9, §14.4 "Spaces keyed by display name" is stale** — the code
+>   already has an immutable `Space.id: u64` (F1), id-keyed isolation
+>   (`space_isolation_key` → `id:<n>`), `rename_space`, and the passing test
+>   `space_ids_survive_round_trip_and_rename_keeps_key` in `core/mod.rs`.
+>   The missing piece is the GPUI create/rename/delete Space UI.
 > - **§2.1 / §5 measured-not-claimed** — no benchmarks exist; Acrylic is the
 >   default GPUI backdrop (`TESSERA_BACKDROP=opaque|mica|mica-alt` is a dev
 >   comparison switch).
