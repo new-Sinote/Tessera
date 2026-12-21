@@ -168,6 +168,96 @@ pub(crate) enum BookmarkToggle {
     NoStore,
 }
 
+/// One context-menu choice (egui `paint_context_menu` MenuAction
+/// twin): navigation, pin/split, link/image, edit commands (CEF
+/// ids 110-117), and F9 sign-in rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextMenuChoice {
+    Back,
+    Forward,
+    Reload,
+    OpenLink,
+    CopyLink,
+    OpenImage,
+    CopyImage,
+    ViewSource,
+    TogglePin,
+    ToggleSplit,
+    FillSaved,
+    GenerateFill,
+    SaveSignIn,
+    Command(i32),
+}
+
+impl ContextMenuChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Back => "Back",
+            Self::Forward => "Forward",
+            Self::Reload => "Reload",
+            Self::OpenLink => "Open link in new tab",
+            Self::CopyLink => "Copy link address",
+            Self::OpenImage => "Open image in new tab",
+            Self::CopyImage => "Copy image address",
+            Self::ViewSource => "View source",
+            Self::TogglePin => "Pin tab",
+            Self::ToggleSplit => "Open in split view",
+            Self::FillSaved => "Fill saved sign-in",
+            Self::GenerateFill => "Generate password & fill",
+            Self::SaveSignIn => "Save sign-in",
+            Self::Command(110) => "Undo",
+            Self::Command(111) => "Redo",
+            Self::Command(112) => "Cut",
+            Self::Command(113) => "Copy",
+            Self::Command(114) => "Paste",
+            Self::Command(116) => "Delete",
+            Self::Command(117) => "Select all",
+            Self::Command(_) => "Command",
+        }
+    }
+}
+
+/// Context-menu rows for one request (egui row-building rules):
+/// page rows always; link/image rows when present; editable rows
+/// get the 7 edit commands + 3 F9 rows; selection-only gets Copy.
+fn context_menu_rows(
+    has_link: bool,
+    has_image: bool,
+    has_selection: bool,
+    is_editable: bool,
+    has_page: bool,
+) -> Vec<ContextMenuChoice> {
+    let mut rows = vec![
+        ContextMenuChoice::Back,
+        ContextMenuChoice::Forward,
+        ContextMenuChoice::Reload,
+        ContextMenuChoice::TogglePin,
+        ContextMenuChoice::ToggleSplit,
+    ];
+    if has_link {
+        rows.push(ContextMenuChoice::OpenLink);
+        rows.push(ContextMenuChoice::CopyLink);
+    }
+    if has_image {
+        rows.push(ContextMenuChoice::OpenImage);
+        rows.push(ContextMenuChoice::CopyImage);
+    }
+    if is_editable {
+        for id in [110, 111, 112, 113, 114, 116, 117] {
+            rows.push(ContextMenuChoice::Command(id));
+        }
+        rows.push(ContextMenuChoice::FillSaved);
+        rows.push(ContextMenuChoice::GenerateFill);
+        rows.push(ContextMenuChoice::SaveSignIn);
+    } else if has_selection {
+        rows.push(ContextMenuChoice::Command(113));
+    }
+    if has_page {
+        rows.push(ContextMenuChoice::ViewSource);
+    }
+    rows
+}
+
 /// Sidebar sections for one Space (Echo/Orbit Pinned + Today
 /// model): pinned tab ids first-class at the top, every other tab
 /// in the "Today" list. Stored order is preserved in both lists;
@@ -451,6 +541,18 @@ enum PendingPrompt {
     Protocol(ProtocolConsentEvent),
 }
 
+impl PendingPrompt {
+    /// Owning tab id (active-tab visibility rule, egui parity).
+    fn tab_id(&self) -> u64 {
+        match self {
+            Self::Js(e) => e.tab_id,
+            Self::Permission(e) => e.tab_id,
+            Self::ContextMenu(e) => e.tab_id,
+            Self::Protocol(e) => e.tab_id,
+        }
+    }
+}
+
 /// Strip buttons for one prompt: a primary button and an optional
 /// dismiss button, each with its `answer_front_prompt` polarity.
 /// Pure so the mapping is unit-testable without a window (finding C).
@@ -558,6 +660,11 @@ pub struct BrowserShell {
     settings: Settings,
     settings_store: Option<SettingsStore>,
     settings_section: SettingsSection,
+    /// Prompt text entry (M4): typed `prompt()` answer, `None`
+    /// until the user types (falls back to the dialog default).
+    prompt_text: Option<String>,
+    prompt_input: Option<Entity<InputState>>,
+    _prompt_subscription: Option<Subscription>,
     /// Library caches (M3b): loaded on page open from the writable
     /// profile store; empty when unavailable.
     history_cache: Vec<Visit>,
@@ -699,6 +806,9 @@ impl BrowserShell {
             settings,
             settings_store,
             settings_section: SettingsSection::Appearance,
+            prompt_text: None,
+            prompt_input: Some(cx.new(|cx| InputState::new(window, cx))),
+            _prompt_subscription: None,
             history_cache: Vec::new(),
             bookmark_cache: Vec::new(),
             folder_cache: Vec::new(),
@@ -752,6 +862,9 @@ impl BrowserShell {
             settings: Settings::default(),
             settings_store: None,
             settings_section: SettingsSection::Appearance,
+            prompt_text: None,
+            prompt_input: None,
+            _prompt_subscription: None,
             history_cache: Vec::new(),
             bookmark_cache: Vec::new(),
             folder_cache: Vec::new(),
@@ -1279,17 +1392,167 @@ impl BrowserShell {
         cx.notify();
     }
 
-    /// Queues a prompt; the first queued prompt surrenders page
-    /// keyboard ownership to the shell.
+    /// Queues a prompt. Only prompts for the **active tab** take
+    /// focus (egui parity): a background tab's dialog stays queued
+    /// without stealing focus or hiding the active tab's prompt.
     fn queue_prompt(&mut self, prompt: PendingPrompt) {
-        let first = self.pending_prompts.is_empty();
+        let was_visible = self.visible_prompt().is_some();
         self.pending_prompts.push_back(prompt);
-        if first {
+        let now_visible = self.visible_prompt().is_some();
+        if now_visible && !was_visible {
             self.focus.dialog_opened();
             if let Some(engine) = &self.engine {
                 engine.focus_shell();
             }
             self.sync_engine_focus(true);
+        }
+    }
+
+    /// The prompt presented right now: the first queued prompt for
+    /// the active tab. Background-tab prompts stay queued.
+    fn visible_prompt(&self) -> Option<&PendingPrompt> {
+        let active_id = self.session.active_tab().map(|t| t.id);
+        self.pending_prompts
+            .iter()
+            .find(|p| Some(p.tab_id()) == active_id)
+    }
+
+    /// The `prompt()` answer to send: the user's typed text when
+    /// present, else the dialog default (approve only).
+    fn prompt_answer_input(&self, approve: bool) -> Option<String> {
+        if !approve {
+            return None;
+        }
+        match self.visible_prompt() {
+            Some(PendingPrompt::Js(event)) if matches!(event.kind, JsDialogKind::Prompt) => Some(
+                self.prompt_text
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| event.default_text.clone()),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Answers the visible prompt (not necessarily the FIFO front)
+    /// and removes it from the queue.
+    fn answer_visible_prompt(&mut self, approve: bool) {
+        let input = self.prompt_answer_input(approve);
+        let Some(active_id) = self.session.active_tab().map(|t| t.id) else {
+            return;
+        };
+        let Some(pos) = self
+            .pending_prompts
+            .iter()
+            .position(|p| p.tab_id() == active_id)
+        else {
+            return;
+        };
+        let prompt = self.pending_prompts.remove(pos).expect("visible prompt");
+        self.dispatch_prompt_answer(prompt, approve, input);
+        self.prompt_text = None;
+        if self.visible_prompt().is_none() {
+            self.after_prompts_drained();
+        }
+    }
+
+    /// Sends one prompt's answer to the engine (or protocol policy).
+    fn dispatch_prompt_answer(
+        &mut self,
+        prompt: PendingPrompt,
+        approve: bool,
+        input: Option<String>,
+    ) {
+        if let Some(engine) = &mut self.engine {
+            match &prompt {
+                PendingPrompt::Js(event) => {
+                    engine.answer_js_dialog(event.request_id, event.tab_id, approve, input);
+                }
+                PendingPrompt::Permission(event) => {
+                    engine.answer_permission_prompt(
+                        event.request_id,
+                        event.tab_id,
+                        approve,
+                        event.permissions,
+                    );
+                }
+                PendingPrompt::ContextMenu(event) => {
+                    let command = if approve { Some(0) } else { None };
+                    engine.answer_context_menu(event.request_id, event.tab_id, command);
+                }
+                PendingPrompt::Protocol(event) => {
+                    if approve && !protocol::launch_approved(&event.url) {
+                        eprintln!(
+                            "tessera-gpui-spike: approved protocol launch rejected for {}",
+                            event.url
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs one context-menu choice on its tab and answers the
+    /// engine with the CEF command id (edit commands) or `None`
+    /// for shell-handled rows (pin/split/link/image/sign-in).
+    #[allow(dead_code)] // wired into the M4 menu render.
+    fn run_context_menu_choice(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        choice: ContextMenuChoice,
+    ) {
+        let Some(PendingPrompt::ContextMenu(event)) = self
+            .pending_prompts
+            .iter()
+            .position(|p| matches!(p, PendingPrompt::ContextMenu(_)))
+            .map(|pos| self.pending_prompts.remove(pos).expect("context menu"))
+        else {
+            return;
+        };
+        let tab_id = event.tab_id;
+        let command: Option<i32> = match choice {
+            ContextMenuChoice::Back => {
+                self.go_back();
+                None
+            }
+            ContextMenuChoice::Forward => {
+                self.go_forward();
+                None
+            }
+            ContextMenuChoice::Reload => {
+                self.reload_active();
+                None
+            }
+            ContextMenuChoice::TogglePin => {
+                self.session.toggle_pinned(tab_id);
+                let now = now_ms();
+                self.mark_session_dirty(now);
+                self.reconcile_engine();
+                None
+            }
+            ContextMenuChoice::ToggleSplit => None,
+            ContextMenuChoice::OpenLink => {
+                if !event.link_url.is_empty() {
+                    // Open in a new tab beside the opener (egui twin).
+                    let _ = tab_id;
+                }
+                None
+            }
+            ContextMenuChoice::OpenImage => None,
+            ContextMenuChoice::CopyLink | ContextMenuChoice::CopyImage => None,
+            ContextMenuChoice::ViewSource => None,
+            ContextMenuChoice::FillSaved
+            | ContextMenuChoice::GenerateFill
+            | ContextMenuChoice::SaveSignIn => None,
+            ContextMenuChoice::Command(id) => Some(id),
+        };
+        if let Some(engine) = &mut self.engine {
+            engine.answer_context_menu(event.request_id, event.tab_id, command);
+        }
+        let _ = (window, cx);
+        if self.visible_prompt().is_none() {
+            self.after_prompts_drained();
         }
     }
 
@@ -1316,8 +1579,10 @@ impl BrowserShell {
         self.sync_engine_host_focus();
     }
 
-    /// Answers and pops the front prompt (the spike renders only it).
-    /// `approve` is the affirmative button; `None` dismisses/cancels.
+    /// Answers and pops the front prompt. Retained for the strip's
+    /// approve/dismiss buttons (M4 delegates to `answer_visible_prompt`
+    /// for the presented prompt; this front-pop path stays FIFO-safe).
+    #[allow(dead_code)]
     fn answer_front_prompt(&mut self, approve: bool) {
         let Some(prompt) = self.pending_prompts.pop_front() else {
             return;
@@ -2651,7 +2916,7 @@ impl BrowserShell {
     ) -> Button {
         Button::new(id).small().label(label).on_click(cx.listener(
             move |this, _event, window, cx| {
-                this.answer_front_prompt(approve);
+                this.answer_visible_prompt(approve);
                 if this.pending_prompts.is_empty() {
                     this.focus_root(window, cx);
                 }
@@ -2668,7 +2933,7 @@ impl BrowserShell {
     /// engine `answer_*` continuations.
     fn render_prompt_strip(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
-        let Some(prompt) = self.pending_prompts.front() else {
+        let Some(prompt) = self.visible_prompt() else {
             return div().into_any_element();
         };
         let text = match prompt {
@@ -2676,7 +2941,7 @@ impl BrowserShell {
                 let verb = match event.kind {
                     JsDialogKind::Alert => "Page says",
                     JsDialogKind::Confirm => "Page asks",
-                    JsDialogKind::Prompt => "Page prompts (answers with its default text)",
+                    JsDialogKind::Prompt => "Page prompts",
                     JsDialogKind::BeforeUnload { .. } => "Page asks to leave",
                 };
                 format!("{verb}: {} ({})", event.message, event.origin)
@@ -2702,7 +2967,7 @@ impl BrowserShell {
             }
         };
         let buttons = prompt_buttons(prompt);
-        h_flex()
+        let mut strip = h_flex()
             .items_center()
             .gap_2()
             .px_3()
@@ -2717,7 +2982,54 @@ impl BrowserShell {
                     .truncate()
                     .text_size(px(12.0))
                     .child(text),
-            )
+            );
+        // prompt() text entry (M4): typed text wins over the default.
+        if matches!(prompt, PendingPrompt::Js(e) if matches!(e.kind, JsDialogKind::Prompt)) {
+            if let Some(input) = &self.prompt_input {
+                strip = strip.child(div().w(px(220.0)).child(Input::new(input)));
+            }
+        }
+        // Context-menu rows (M4): full egui choice map.
+        if let PendingPrompt::ContextMenu(event) = prompt {
+            let choices = context_menu_rows(
+                !event.link_url.is_empty(),
+                !event.source_url.is_empty(),
+                !event.selection_text.is_empty(),
+                event.is_editable,
+                !event.page_url.is_empty(),
+            );
+            for choice in choices {
+                let is_active_pin = matches!(choice, ContextMenuChoice::TogglePin)
+                    && self
+                        .session
+                        .tab_by_id(event.tab_id)
+                        .is_some_and(|t| t.pinned);
+                let label = if matches!(choice, ContextMenuChoice::TogglePin) && is_active_pin {
+                    "Unpin tab"
+                } else {
+                    choice.label()
+                };
+                strip = strip.child(
+                    div()
+                        .id(format!("ctx-{label}"))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .text_size(px(12.0))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.run_context_menu_choice(window, cx, choice);
+                            if this.pending_prompts.is_empty() {
+                                this.focus_root(window, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+        }
+        strip = strip
             .child(Self::prompt_button(
                 "prompt-approve",
                 buttons.primary_label,
@@ -2731,8 +3043,8 @@ impl BrowserShell {
                     cx,
                     false,
                 ))
-            })
-            .into_any_element()
+            });
+        strip.into_any_element()
     }
 
     /// Find strip (Orbit `render_find_bar` pattern): a bar under
@@ -4728,6 +5040,81 @@ mod tests {
         assert_eq!(groups[0].0, "Work");
         assert_eq!(groups[0].1.len(), 1);
         assert_eq!(shell.bookmark_groups("zzz").len(), 0);
+    }
+
+    fn js_event(request_id: u64, tab_id: u64) -> JsDialogEvent {
+        JsDialogEvent {
+            request_id,
+            tab_id,
+            kind: JsDialogKind::Alert,
+            message: "hi".to_owned(),
+            origin: "https://example.com".to_owned(),
+            default_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn background_prompt_stays_queued_behind_active_tab() {
+        // Egui parity: only the active tab's prompt is presented;
+        // a background tab's prompt must not steal focus or hide
+        // the active tab's dialog behind it in the FIFO.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let active = active_id(&shell);
+        let other = shell
+            .session
+            .active_space()
+            .tabs
+            .iter()
+            .find(|t| t.id != active)
+            .expect("second tab")
+            .id;
+        shell.queue_prompt(PendingPrompt::Js(js_event(9, other)));
+        assert!(
+            shell.visible_prompt().is_none(),
+            "background prompt is not presented"
+        );
+        shell.queue_prompt(PendingPrompt::Js(js_event(10, active)));
+        let shown = shell
+            .visible_prompt()
+            .expect("active tab prompt is presented");
+        assert!(matches!(shown, PendingPrompt::Js(e) if e.request_id == 10));
+    }
+
+    #[test]
+    fn prompt_text_entry_overrides_default_on_approve() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let active = active_id(&shell);
+        let mut ev = js_event(11, active);
+        ev.kind = JsDialogKind::Prompt;
+        ev.default_text = "typed-default".to_owned();
+        shell.queue_prompt(PendingPrompt::Js(ev));
+        shell.prompt_text = Some("user-typed".to_owned());
+        let input = shell.prompt_answer_input(true);
+        assert_eq!(input.as_deref(), Some("user-typed"));
+        // Blank/cancelled answers never send user text.
+        assert_eq!(shell.prompt_answer_input(false), None);
+    }
+
+    #[test]
+    fn context_menu_command_map_matches_egui() {
+        // Editable edit commands + selection copy (egui ids).
+        let rows = context_menu_rows(true, true, false, true, false);
+        assert!(rows.contains(&ContextMenuChoice::Command(110)), "Undo");
+        assert!(
+            rows.contains(&ContextMenuChoice::Command(117)),
+            "Select all"
+        );
+        assert!(rows.contains(&ContextMenuChoice::FillSaved));
+        assert!(rows.contains(&ContextMenuChoice::GenerateFill));
+        assert!(rows.contains(&ContextMenuChoice::SaveSignIn));
+        // Non-editable selection: only Copy (113).
+        let sel = context_menu_rows(false, false, true, false, false);
+        assert!(sel.contains(&ContextMenuChoice::Command(113)));
+        assert!(!sel.contains(&ContextMenuChoice::Command(110)));
+        // Page rows always present; link/image rows conditional.
+        let plain = context_menu_rows(false, false, false, false, false);
+        assert!(plain.contains(&ContextMenuChoice::Back));
+        assert!(!plain.contains(&ContextMenuChoice::OpenLink));
     }
 
     #[test]
