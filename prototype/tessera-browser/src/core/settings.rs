@@ -122,6 +122,10 @@ pub struct PrivacySettings {
     pub block_third_party_cookies: bool,
     pub https_first: bool,
     pub block_fingerprinting: bool,
+    /// F2: letterbox the web viewport (Tor-style size snapping).
+    /// Default OFF; Privacy-First preset only. Session-only effect
+    /// on pane rects; the shell chrome rect is untouched.
+    pub letterbox_viewport: bool,
     /// S8: crash dumps are local-only (owner decision 2026-12-20);
     /// no upload server exists. Kept for settings compatibility.
     pub crash_reporting: bool,
@@ -136,6 +140,7 @@ impl Default for PrivacySettings {
             block_third_party_cookies: true,
             https_first: true,
             block_fingerprinting: true,
+            letterbox_viewport: false,
             crash_reporting: false,
             history_retention: HistoryRetention::Days30,
         }
@@ -329,6 +334,11 @@ pub const FEATURES: &[(&str, &str, FeatureClass)] = &[
         "Block fingerprinting",
         FeatureClass::Optional,
     ),
+    (
+        "letterbox_viewport",
+        "Letterbox viewport",
+        FeatureClass::Optional,
+    ),
     ("memory_saver", "Memory saver mode", FeatureClass::Optional),
     (
         "never_sleep_pinned",
@@ -454,6 +464,17 @@ pub const FEATURES_V2: &[FeatureDef] = &[
         presets: &FeaturePreset::ALL,
     },
     FeatureDef {
+        id: "letterbox_viewport",
+        title: "Letterbox viewport",
+        category: "Privacy",
+        summary: "Tor-style window-size snapping; off by default, Privacy-First only.",
+        class: FeatureClass::Optional,
+        cost: CostBadge::LocalOnly,
+        implemented: true,
+        origins: &[BrowserOrigin::BravePrivacy],
+        presets: &[FeaturePreset::PrivacyFirst],
+    },
+    FeatureDef {
         id: "memory_saver",
         title: "Memory saver mode",
         category: "Performance",
@@ -571,6 +592,7 @@ fn bool_feature_slot<'a>(settings: &'a mut Settings, id: &str) -> Option<&'a mut
         "block_third_party_cookies" => Some(&mut settings.privacy.block_third_party_cookies),
         "https_first" => Some(&mut settings.privacy.https_first),
         "block_fingerprinting" => Some(&mut settings.privacy.block_fingerprinting),
+        "letterbox_viewport" => Some(&mut settings.privacy.letterbox_viewport),
         "never_sleep_pinned" => Some(&mut settings.performance.never_sleep_pinned),
         "reduce_motion" => Some(&mut settings.appearance.reduce_motion),
         _ => None,
@@ -658,6 +680,7 @@ pub fn feature_enabled(settings: &Settings, id: &str) -> Option<bool> {
         "block_third_party_cookies" => Some(settings.privacy.block_third_party_cookies),
         "https_first" => Some(settings.privacy.https_first),
         "block_fingerprinting" => Some(settings.privacy.block_fingerprinting),
+        "letterbox_viewport" => Some(settings.privacy.letterbox_viewport),
         "never_sleep_pinned" => Some(settings.performance.never_sleep_pinned),
         "reduce_motion" => Some(settings.appearance.reduce_motion),
         _ => None,
@@ -1777,14 +1800,9 @@ mod tests {
     fn feature_preset_matching_ignores_welcome_flag() {
         for preset in FeaturePreset::ALL {
             let mut s = welcome_preset_settings(&Settings::default(), preset);
-            // Balanced and PrivacyFirst currently produce identical
-            // Settings (defaults are already privacy-first), so the
-            // PrivacyFirst candidate matches Balanced first.
-            let expected = if preset == FeaturePreset::PrivacyFirst {
-                FeaturePreset::Balanced
-            } else {
-                preset
-            };
+            // PrivacyFirst now differs from Balanced (letterbox
+            // viewport on), so every preset matches itself.
+            let expected = preset;
             assert_eq!(feature_preset_matching(&s), Some(expected), "{preset:?}");
             s.welcome_completed = false;
             assert_eq!(
@@ -1800,8 +1818,8 @@ mod tests {
 
     #[test]
     fn search_catalog_filters_in_registry_order() {
-        assert_eq!(search_catalog("").len(), 17);
-        assert_eq!(search_catalog("  ").len(), 17);
+        assert_eq!(search_catalog("").len(), 18);
+        assert_eq!(search_catalog("  ").len(), 18);
         let hits = search_catalog("privacy");
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|d| {
@@ -1871,6 +1889,7 @@ mod tests {
                 block_third_party_cookies: false,
                 https_first: false,
                 block_fingerprinting: false,
+                letterbox_viewport: false,
                 crash_reporting: false,
                 history_retention: HistoryRetention::Days7,
             },
@@ -1878,7 +1897,7 @@ mod tests {
         }
     }
 
-    fn bool_optional_fields(s: &Settings) -> [(&'static str, bool); 6] {
+    fn bool_optional_fields(s: &Settings) -> [(&'static str, bool); 7] {
         [
             ("block_ads_trackers", s.privacy.block_ads_trackers),
             (
@@ -1887,6 +1906,7 @@ mod tests {
             ),
             ("https_first", s.privacy.https_first),
             ("block_fingerprinting", s.privacy.block_fingerprinting),
+            ("letterbox_viewport", s.privacy.letterbox_viewport),
             ("never_sleep_pinned", s.performance.never_sleep_pinned),
             ("reduce_motion", s.appearance.reduce_motion),
         ]
@@ -1895,7 +1915,7 @@ mod tests {
     #[test]
     fn v2_catalog_matches_legacy_registry() {
         assert_eq!(FEATURES_V2.len(), FEATURES.len());
-        assert_eq!(FEATURES_V2.len(), 17);
+        assert_eq!(FEATURES_V2.len(), 18);
         let mut seen = std::collections::HashSet::new();
         for ((id, title, class), def) in FEATURES.iter().zip(FEATURES_V2.iter()) {
             assert_eq!(def.id, *id, "id lockstep");
@@ -1948,6 +1968,7 @@ mod tests {
             "block_third_party_cookies",
             "https_first",
             "block_fingerprinting",
+            "letterbox_viewport",
             "never_sleep_pinned",
             "reduce_motion",
         ];

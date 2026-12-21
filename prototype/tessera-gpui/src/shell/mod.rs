@@ -1771,6 +1771,24 @@ impl BrowserShell {
     /// order with physical-pixel rects; exactly one focused pane
     /// (the split-focus tab, else the first leaf). Web tabs only —
     /// internal tabs render shell pages instead of CEF panes.
+    /// F2: snap a physical pane rect into step-aligned buckets
+    /// when letterboxing is on (200px steps, Tor-style). Off =
+    /// identity. Pure over the settings flag + rect.
+    fn letterboxed(&self, rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        if !self.settings.privacy.letterbox_viewport {
+            return rect;
+        }
+        let (x, y, w, h) = rect;
+        let (w, h) = (w.max(0) as u32, h.max(0) as u32);
+        let (ox, oy, iw, ih) = tessera_browser::engine::geometry::letterbox_rect(w, h, 200, 200);
+        (
+            x.saturating_add(ox as i32),
+            y.saturating_add(oy as i32),
+            iw as i32,
+            ih as i32,
+        )
+    }
+
     fn split_pane_specs(&self) -> Vec<PaneSpec> {
         let Some(tree) = self.session.split.as_ref() else {
             return Vec::new();
@@ -1791,7 +1809,7 @@ impl BrowserShell {
                 if Engine::is_internal(&url) {
                     None
                 } else {
-                    Some((id, rect, is_focused))
+                    Some((id, self.letterboxed(rect), is_focused))
                 }
             })
             .collect()
@@ -3596,7 +3614,7 @@ impl BrowserShell {
                     (bounds.size.width.to_f64() * scale).round() as i32,
                     (bounds.size.height.to_f64() * scale).round() as i32,
                 );
-                panes.push((tab.id, physical, true));
+                panes.push((tab.id, self.letterboxed(physical), true));
             }
         }
         panes
@@ -4102,7 +4120,7 @@ mod tests {
         let mut shell = BrowserShell::new_for_test(Session::starter());
         assert!(shell.open_settings_section(SettingsSection::Features));
         assert_eq!(shell.settings_section, SettingsSection::Features);
-        assert_eq!(shell.catalog_rows("").len(), 17, "empty query lists all");
+        assert_eq!(shell.catalog_rows("").len(), 18, "empty query lists all");
         assert_eq!(shell.catalog_rows("cookies").len(), 1);
         assert_eq!(
             shell.catalog_rows("cookies")[0].id,
@@ -5663,6 +5681,24 @@ mod tests {
             shell.copy_link_url(u64::MAX, "tessera://settings"),
             "tessera://settings",
             "non-http(s) passes through"
+        );
+    }
+
+    #[test]
+    fn letterboxed_pane_snaps_when_enabled_and_identity_when_off() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let rect = (100, 50, 1920, 1080);
+        assert_eq!(shell.letterboxed(rect), rect, "off by default: identity");
+        shell.settings.privacy.letterbox_viewport = true;
+        assert_eq!(
+            shell.letterboxed(rect),
+            (160, 90, 1800, 1000),
+            "on: 200px-step snap, centered"
+        );
+        assert_eq!(
+            shell.letterboxed((0, 0, 801, 601)),
+            (0, 0, 800, 600),
+            "small remainders snap down"
         );
     }
 
