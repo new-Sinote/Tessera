@@ -5,6 +5,8 @@ stage has an exit criterion that can be verified. It complements the product
 roadmap in `README.md` / `docs/knowledge-base/15_ROADMAP_AND_MILESTONES.md`
 rather than replacing it. Item numbers refer to `IMPLEMENTATION_OPPORTUNITIES.md`.
 
+> **Historical evidence note (2026-12-21):** `VERIFICATION.md`, `REPOSITORY_AUDIT.md`, `CEF_PRIVACY_SECURITY.md`, `OPEN_SOURCE_LIBRARIES.md`, and `OPEN_SOURCE_SOURCE_REVIEW.md` cited below are not present in this repository; those citations are historical input references, not available evidence. Current status/tests/schema live in `CONTEXT.md`.
+
 ## R0 - Baseline honesty and safety
 
 **Scope:** #1 relabel (or wire) privacy toggles, #2 cert warning, #3 download

@@ -5,7 +5,7 @@
 - This repository is the workspace for developing new Rust applications with a project-local OpenCode setup.
 - No Cargo package exists at the root yet. Place each new Rust app or library in its own directory with its own `Cargo.toml`.
 - `.opencode/` holds project-local OpenCode config and active skills; `.opencode/disabled/` holds inactive components kept for rollback. Do not edit global OpenCode config, its service registration, database, or credentials.
-- `RUST_AGENT_RESOURCES.md` records installed resources. `ANTI_SLOP_WEBSITES.md` is an existing reference list.
+- `docs/agent-resources.md` records installed resources. `docs/research/ANTI_SLOP_WEBSITES.md` is an existing reference list.
 
 ## Snapshot license rule (owner, 2026-12-21, permanent)
 
@@ -173,7 +173,7 @@ stale docs when they disagree.
    change.
 4. **Move `%TEMP%\opencode\tessera-engine-test.ps1`** into `scripts/` (or
    `tests/`) so temp cleanup cannot delete it.
-5. **Fix drift:** update `CONTEXT.md`/`README.md` (`SCHEMA_VERSION = 7`, not
+5. **Fix drift:** update `CONTEXT.md`/`README.md` (`SCHEMA_VERSION = 8`, not
    v4), `core/vault.rs` header, `ui/content.rs` stale Engine limits copy, and
    `GPUI_UI_REPLICATION.md` §9 wording.
 

@@ -6,6 +6,8 @@
 
 > **Prime decision:** Servo is the rendering engine. We never silently substitute Chromium, Blink, Gecko, WebKit, WebView2, or CEF. If Servo cannot do something yet, we document the gap and build toward it.
 
+> **SUPERSEDED 2026-12-18:** the prime decision above was reversed by owner direction — Servo was removed and CEF is now the sole engine (see `docs/prototype/ENGINE_COMPARISON.md` and `decisions/README.md`). The engine-framing docs (03/04/05/08/10/11/15, ADR-0001/0002) are historical; surviving principles remain as marked in each doc.
+
 ## How to read this knowledge base
 
 1. Start with [Project Vision](01_PROJECT_VISION.md) and [Market and Competitor Landscape](02_MARKET_AND_COMPETITOR_LANDSCAPE.md).
@@ -101,7 +103,7 @@ All access dates are **2026-12-17** unless stated otherwise. Release dates, star
 ## Current status and next step
 
 - Phase 1 research and KB: this directory. Research files are evidence notes; core docs are the synthesis.
-- Phase 2: the first Windows shell prototype and its plan/report live under `docs/prototype/`: [Development Plan](../prototype/DEVELOPMENT_PLAN.md), [Design Direction](../prototype/DESIGN_DIRECTION.md), [Development Report](../prototype/DEVELOPMENT_REPORT.md), [executable](../prototype/bin/tessera-browser.exe) and [14 screenshots](../prototype/screenshots/). The final build implements the Pure Black edition (AIX × Dia) shell. Project overview, current state and roadmap are summarized in the top-level [`README.md`](../../README.md).
+- Phase 2: the first Windows shell prototype and its plan/report live under `docs/prototype/`: [Development Plan](../prototype/DEVELOPMENT_PLAN.md), [Design Direction](../prototype/DESIGN_DIRECTION.md), [Development Report](../prototype/DEVELOPMENT_REPORT.md), [executable](https://github.com/new-Sinote/continue) (bundle rebuilt locally; `docs/prototype/bin/` copy removed in cleanup) and [14 screenshots](../prototype/screenshots/). The final build implements the Pure Black edition (AIX × Dia) shell. Project overview, current state and roadmap are summarized in the top-level [`README.md`](../../README.md).
 - The prototype's content area is clearly labelled and is **not** a rendering engine: Servo is not attached in Phase 2. See the Development Report for verified scope, commands and known gaps (keyboard traversal, screen readers, DPI).
 
 ## Maintenance rules

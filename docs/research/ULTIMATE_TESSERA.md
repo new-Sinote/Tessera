@@ -44,7 +44,7 @@ the disagreement is flagged (§14.4, "Known doc–code drifts").
 >   tarn_icon,assets}.rs` in `tessera-gpui`.
 > - **Counts:** `tessera-browser/src` 140 `#[test]` (not 154),
 >   `tessera-gpui/src` 53 (not 24); `shell.rs` is 6,082 lines, not 2,929
->   (G-02 split still todo); `SCHEMA_VERSION = 7` confirmed.
+>   (G-02 split still todo); `SCHEMA_VERSION = 8` confirmed (2026-12-21 cleanup; storage.rs).
 > - **§14.3 item 6** — `bundle-sandbox.ps1` accepts
 >   `-SourceRoot/-DllName/-ExeName` and the GPUI bundle was live-verified;
 >   defaults still target `tessera_browser.*`.
@@ -329,8 +329,8 @@ root-rect scope pattern). One native child HWND per visible pane.
 dark `#0f141b` backdrop etc., metrics toolbar 46 / sidebar 256+6 margin /
 row 30 / radii 6·9·12·14·16) + `src/tarn_icon.rs` (Tarn icon macro) +
 `src/assets.rs`. Reference-only snapshots (never compiled): `reference/
-tarn-ui/` (163 files: Tarn `crates/ui` + window-shell files; brand/AI/sync/
-extensions excluded) and `reference/orbit-ui/` (11 files, 12,242 lines).
+tarn-ui/` (126 files: Tarn `crates/ui` + window-shell files; brand/AI/sync/
+extensions excluded). The former `reference/orbit-ui/ (removed 2026-12-21)` snapshot (11 files) was removed in the 2026-12-21 Tier-2 cleanup; recoverable from git history.
 
 Live layout: floating sidebar card (toggle/title/new-tab, Pinned/Today
 30 px rows with initial avatars, footer downloads toggle + Space dots +
@@ -489,7 +489,7 @@ full paths in §16.
 
 ## 6. Screen-by-screen UI spec for the goal
 
-Derived from Zen (§3) + Tarn GPUI shell (§4.2) + Magnetite specs (`docs/research/magnetite/spec/`). **Same features, GPUI framework** (owner decision): every row below is implemented on GPUI; egui wording marks the deleted reference implementation where it survives in prose. "Goal" = Zen-paradigm layout on Tessera's CEF child-HWND seam. States shorthand: D=default, H=hover, F=focused, Dis=disabled.
+Derived from Zen (§3) + Tarn GPUI shell (§4.2) + Magnetite specs (`docs/research/magnetite/spec/` (removed 2026-12-21; recoverable from git history)). **Same features, GPUI framework** (owner decision): every row below is implemented on GPUI; egui wording marks the deleted reference implementation where it survives in prose. "Goal" = Zen-paradigm layout on Tessera's CEF child-HWND seam. States shorthand: D=default, H=hover, F=focused, Dis=disabled.
 
 | Screen | Purpose / layout | Controls & states | Keyboard |
 |---|---|---|---|
@@ -538,7 +538,7 @@ Derived from Zen (§3) + Tarn GPUI shell (§4.2) + Magnetite specs (`docs/resear
 | Ctrl+Shift+C / Ctrl+Alt+Shift+C | Copy URL / copy as Markdown | Alt+L (Win) / Ctrl+Alt+N (Mac) | Little window (global) |
 | (unbound <key> slots) | Workspace create, sidebar toggle, pinned reset, duplicate tab, rename tab | CustomKeys | `about:keyboard` remapping; conflict policy zen/website/ask per key; repeats blocked 3 s |
 
-### 7.3 Magnetite model (adopt-pattern, `docs/research/magnetite/spec/shortcuts.md`)
+### 7.3 Magnetite model (adopt-pattern, `docs/research/magnetite/spec/shortcuts.md` (removed 2026-12-21; recoverable from git history))
 
 Everything rebindable except fixed set (quit/copy/paste/undo, reload/back/fwd/zoom, `Cmd+1..9` tab-by-place, `Ctrl+1..9` space-by-place, F12, peek-internal keys); capture-mode rebinding (20 s timeout, steals keys while waiting); conflict prompt "Use here" transfers chord; **who-gets-first** per shortcut ("App first" vs "Page first", deviation shown in accent — Tessera: neutral marker) + per-site "Site's shortcuts first" override; per-space global keys; global quick-search `Ctrl+Alt+Space` (Win). Tarn reference code (`reference/tarn-ui/src/app/*`, `ui/controls.rs`) contains key handling but **no canonical shortcut table was extracted — unverified gap**; do not invent Tarn chords.
 
@@ -650,7 +650,7 @@ prototype/tessera-browser/ (shared core/engine) prototype/tessera-gpui/ (only sh
 ├─ (egui theme.rs deleted at f9f9c57)       │   pages.rs · dialogs.rs · find.rs · toasts.rs
 │                                           ├─ src/theme.rs — Tarn Solid DARK/LIGHT + metrics + space tint
 ├─ src/core/ (shared)                       ├─ src/tarn_icon.rs · assets.rs (37 glyph SVGs)
-│   ├─ mod.rs Session/Space/Tab/SplitTree   ├─ reference/tarn-ui/ (163 files, NON-compiling) · reference/orbit-ui/
+│   ├─ mod.rs Session/Space/Tab/SplitTree   ├─ reference/tarn-ui/ (126 files, NON-compiling) · reference/orbit-ui/ (removed 2026-12-21)
 │   ├─ settings.rs (sealed service, F3/F4)  └─ Cargo: gpui-kit 1.0.0 + gpui 0.3.0 + tessera-browser (no-default-features)
 │   ├─ storage.rs (SQLite v7, F12/F13)          vendor/gpui-platform-web stub (resolution fix)
 │   ├─ vault.rs (DPAPI/Hello, S2) · csv.rs (F9/F23)
@@ -670,7 +670,7 @@ prototype/tessera-browser/ (shared core/engine) prototype/tessera-gpui/ (only sh
 **Crate-split / egui retirement — done (`f9f9c57`):** `tessera-browser` is
 `core/`+`engine/`+`platform/` only (no shared-crate split); `winit`/
 `glutin`/`glow`/`egui` dropped. Still open: document repo hygiene for
-`reference/tarn-ui/` (163 files), `reference/orbit-ui/` (12,242 lines), and
+`reference/tarn-ui/` (126 files), and
 `vendor/gpui-platform-web` (why the stub is required and which `gpui-kit`
 upgrade removes it).
 
@@ -694,7 +694,7 @@ cargo fmt --check
 cargo clippy --offline --all-targets -- -D warnings
 cargo test --offline            # 140 #[test] in src; rerun before citing
 cargo build --offline --release
-powershell -File ..\..\docs\prototype\bundle-sandbox.ps1 -Release
+powershell -File ..\scripts\bundle-sandbox.ps1 -Release
 .\target\bundled-release\tessera_browser.exe   # bootstrap + client DLL (sandbox ON)
 # Escape hatch (unsandboxed): cargo build --offline --no-default-features
 # Isolated live check: $env:LOCALAPPDATA=<temp> before launch (never disturb user instance)
@@ -762,7 +762,7 @@ Plus the §9.4 parity slices (settings/downloads/bookmarks/history/newtab/dialog
 
 ### 14.4 Known doc–code drifts (trust code when they conflict)
 
-- DB schema: code truth `core/storage.rs` `SCHEMA_VERSION = 7` (CONTEXT/README v4 wording is stale — fix in the step-3 sweep).
+- DB schema: code truth `core/storage.rs` `SCHEMA_VERSION = 8` (corrected 2026-12-21; CONTEXT/README agree).
 - `core/vault.rs` header still says "not yet wired / no DPAPI FFI"; seal/unseal + Hello flows are wired (`ui/content.rs` F9 paths) — header is stale.
 - Engine-page copy (`shell/pages.rs` `render_engine_page`, ex-`ui/content.rs`): verify the "Current limits" wording matches the attached GPUI/CEF engine (sandbox ON in bundle, memory saver + blocking implemented) — fix when next touching shell copy.
 - `docs/GAP_ANALYSIS.md` + `CEF_INTEGRATION.md` handler tables are 2026-12-18 snapshots (pre-R0 wiring) — historical.
@@ -797,9 +797,9 @@ Plus the §9.4 parity slices (settings/downloads/bookmarks/history/newtab/dialog
 
 **Knowledge base (`docs/knowledge-base/`):** `README.md` (index/labels) · `01` vision · `02` market (13+ browsers) · `03` Servo strategy (superseded) · `04` architecture · `05` Rust stack · `06` memory/perf · `07` privacy/security · `08` extensions · `09` functionality tiers (ownership table Servo-shaped — see GAP §5) · `10` UI/UX system · `11` theming · `12` Windows integration · `13` data/storage · `14` testing · `15` roadmap (14 stages) · `16` open questions · `17` vault threat model (R6) · `MISTAKES.md` (entries 30–41 load-bearing, §11) · `decisions/ADR-0001` Servo (superseded), `ADR-0002` embedding (historical), `ADR-0003` feature classes · `research/` (24 notes: ARC, BRAVE, COMPETITIVE_LESSONS, DIA, EXTENSION_COMPATIBILITY, FERRITE_RUSTCHROME, FIREFOX, FLOORP, GALILEO, HELIUM, IMC_BROWSE, LIGHT_BROWSER, MAGNETITE, OYA, PEER_SOURCE_IMPLEMENTABLES, PERFORMANCE_MEMORY_BENCHMARK, PRIVACY_SECURITY, QUTEBROWSER, RUST_STACK_AND_WINDOWS, SERVO, UNGOOGLED_CHROMIUM, VIVALDI, WOVEN, ZEN).
 
-**Research (`docs/research/`):** `GPUI_UI_REPLICATION.md` (§§1–11; §9 pre-decision verdict superseded by owner GPUI decision — see header/§14.4, §9.3 closure list, §11 Tarn) · `TESSERA_IMPLEMENTATION_LIST.md` (GPUI-final 1–75 + G-01..G-08 merged backlog) · `IMPLEMENTATION_ROADMAP.md` (R0–R7) · `IMPLEMENTATION_OPPORTUNITIES.md` (#1–24 origins) · `CEF_INTEGRATION.md` (upstream comparison, dated §1) · `SUBSYSTEM_INTEGRATION.md` (adblock/CDP/downloadcraft/rusqlite) · `MAGNETITE_SNAPSHOT_ANALYSIS.md` + `MAGNETITE_SPECS_ANALYSIS.md` (30-spec triage) · `G1_OVERLAY_SPIKE.md` · `G2_CODEC_VERIFICATION.md` · `G4_SPIKES.md` · `GUI_FRAMEWORK_COMPARISON.md` + `PAINT_PATH_COMPARISON.md` (untracked pre-decision research — egui verdict superseded by owner GPUI decision) · `ARDIA_RESEARCH.md`, `CRABROWSER_RESEARCH.md`, `THORIUM_RESEARCH.md` (peer notes) · `echo/` (72 docs + DOWNLOADS_INTEGRATION, verbatim) · `orbit/` (16 docs incl. benchmarks — Orbit numbers ≠ Tessera) · `magnetite/` (`architecture.md`, 17 ADRs, `design/security.md`, 30 `spec/*.md`, `development/`, `legal/` + `snapshot/` 513-file full mirror) · `docs/GAP_ANALYSIS.md` (2026-12-18 scope-vs-code, dated) · `docs/prototype/` (`DEVELOPMENT_REPORT/PLAN`, `ENGINE_COMPARISON`, `DESIGN_DIRECTION`, `CEF_HANDLER_PROBES`, `bundle-sandbox.ps1`, `screenshots/`).
+**Research (`docs/research/`):** `GPUI_UI_REPLICATION.md` (§§1–11; §9 pre-decision verdict superseded by owner GPUI decision — see header/§14.4, §9.3 closure list, §11 Tarn) · `TESSERA_IMPLEMENTATION_LIST.md` (GPUI-final 1–75 + G-01..G-08 merged backlog) · `IMPLEMENTATION_ROADMAP.md` (R0–R7) · `IMPLEMENTATION_OPPORTUNITIES.md` (#1–24 origins) · `CEF_INTEGRATION.md` (upstream comparison, dated §1) · `SUBSYSTEM_INTEGRATION.md` (adblock/CDP/downloadcraft/rusqlite) · `MAGNETITE_SNAPSHOT_ANALYSIS.md` + `MAGNETITE_SPECS_ANALYSIS.md` (30-spec triage) · `G1_OVERLAY_SPIKE.md` · `G2_CODEC_VERIFICATION.md` · `G4_SPIKES.md` · `GUI_FRAMEWORK_COMPARISON.md` + `PAINT_PATH_COMPARISON.md` (untracked pre-decision research — egui verdict superseded by owner GPUI decision) · `ARDIA_RESEARCH.md`, `CRABROWSER_RESEARCH.md`, `THORIUM_RESEARCH.md` (peer notes) · `echo/`, `orbit/`, and `magnetite/` snapshot trees (removed 2026-12-21 Tier-2 cleanup; analyses retained above, trees recoverable from git history) · `docs/GAP_ANALYSIS.md` (2026-12-18 scope-vs-code, dated) · `docs/prototype/` (`DEVELOPMENT_REPORT/PLAN`, `ENGINE_COMPARISON`, `DESIGN_DIRECTION`, `CEF_HANDLER_PROBES`, `scripts/bundle-sandbox.ps1`, `screenshots/`).
 
-**Code truth:** `prototype/tessera-browser/src/` (`core/` mod/settings/storage/vault/csv/network/protocol/crash/i18n; `engine/` cef.rs+cef/ submodules, focus/geometry/repaint/cef_state; `platform/` hardening/job/ACL/single-instance — egui `ui/`+`app.rs`+`gl_context.rs` deleted at `f9f9c57`) · `prototype/tessera-gpui/src/` (`shell/` mod+sidebar+toolbar+pages+dialogs+find+toasts, `theme.rs`, `tarn_icon.rs`, `assets.rs`, `lib.rs`, `main.rs`) + `reference/tarn-ui|orbit-ui/` (non-compiling) · Cargo manifests/locks in both crates (§13 pins).
+**Code truth:** `prototype/tessera-browser/src/` (`core/` mod/settings/storage/vault/csv/network/protocol/crash/i18n; `engine/` cef.rs+cef/ submodules, focus/geometry/repaint/cef_state; `platform/` hardening/job/ACL/single-instance — egui `ui/`+`app.rs`+`gl_context.rs` deleted at `f9f9c57`) · `prototype/tessera-gpui/src/` (`shell/` mod+sidebar+toolbar+pages+dialogs+find+toasts, `theme.rs`, `tarn_icon.rs`, `assets.rs`, `lib.rs`, `main.rs`) + `reference/tarn-ui/` (non-compiling) · Cargo manifests/locks in both crates (§13 pins).
 
 **Skills (load per AGENTS routing):** `gpui-kit`+`gpui-kit-design-guides` (official shell), `tessera-cef-integration`, `tessera-browser-storage`, `rust-best-practices`, `ponytail`, `systematic-debugging`, `verification-before-completion`; `tessera-ui-design-system` for product copy rules (the egui shell it described is deleted; `egui`/`egui-ui-design` skills are historical only). Tessera-specific skill wins over generic on conflict.
 

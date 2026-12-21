@@ -123,9 +123,8 @@ Build a calm, fast, private Windows desktop browser in Rust:
 ### Not built / not wired yet
 
 - Borderless window with custom Min/Max/Close and drag region (Slice A).
-- Embedded executable app icon. `assets/app.ico` and
-  `prototype/tessera-gpui/assets/app.ico` exist, but no `build.rs` embeds
-  them yet, so the native title bar/taskbar uses the placeholder icon.
+- Embedded executable app icon. `assets/app.ico` exists, but no `build.rs`
+  embeds it yet, so the native title bar/taskbar uses the placeholder icon.
 - Zero-workspace fresh-profile model and default area (Slice B).
 - Move existing tab or link into a workspace by menu/drag.
 - Live copy-clean-link clipboard path; the cleaning helper is tested, but
@@ -174,9 +173,11 @@ Build a calm, fast, private Windows desktop browser in Rust:
   hardening, job object, profile ACL, session watch, accessibility helpers,
   and existence-only browser detection.
 - `assets/logo.png` — transparent T used by the README.
-- `assets/app-icon.png` and `assets/app.ico` — app-icon artwork/source.
-- `prototype/tessera-gpui/assets/app.ico` — staged icon for the future bundle
-  wiring.
+- `assets/app-icon.png` and `assets/app.ico` — app-icon artwork/source
+  (single canonical `.ico`; the duplicate GPUI-crate copy was removed in
+  the 2026-12-21 repo cleanup).
+- `reference/tarn-ui/` — non-compiling Tarn reference snapshot (provenance
+  for live icons/tokens); not built.
 - `docs/superpowers/specs/2026-12-21-borderless-window-design.md` — Slice A
   design.
 - `docs/superpowers/plans/2026-12-21-borderless-window.md` — Slice A plan.
@@ -184,7 +185,7 @@ Build a calm, fast, private Windows desktop browser in Rust:
 - `docs/research/TESSERA_IMPLEMENTATION_LIST.md` — full backlog.
 - `docs/research/IMPLEMENTATION_ROADMAP.md` — stage roadmap.
 - `docs/research/GPUI_UI_REPLICATION.md` — GPUI parity record.
-- `docs/prototype/bundle-sandbox.ps1` — sandbox bundle assembly; its defaults
+- `scripts/bundle-sandbox.ps1` — sandbox bundle assembly; its defaults
   assemble the current GPUI bundle.
 - `docs/prototype/screenshots/` — older verification captures; fresh GPUI
   screenshots are still needed.
@@ -209,7 +210,7 @@ From `prototype/tessera-gpui`:
 
 ```powershell
 cargo build --offline --release --features sandbox --lib
-powershell -File ..\..\docs\prototype\bundle-sandbox.ps1 -Release
+powershell -File ..\..\scripts\bundle-sandbox.ps1 -Release
 .\target\bundled-release\tessera_gpui.exe
 ```
 

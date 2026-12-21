@@ -13,11 +13,8 @@ env:
 
 jobs:
   gate:
-    name: fmt / clippy / test / license / audit / sbom
+    name: fmt / clippy / test / bundle / license / audit / sbom
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: prototype/tessera-browser
     steps:
       - uses: actions/checkout@v4
 
@@ -27,39 +24,49 @@ jobs:
           toolchain: "1.95"
           components: rustfmt, clippy
 
-      - name: Cache cargo registry + target
+      - name: Cache cargo registry + targets
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             prototype/tessera-browser/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('prototype/tessera-browser/Cargo.lock') }}
+            prototype/tessera-gpui/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('prototype/tessera-browser/Cargo.lock', 'prototype/tessera-gpui/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: rustfmt (check)
-        run: cargo fmt --check
+      - name: rustfmt (check, both crates)
+        run: |
+          cargo fmt --check --manifest-path prototype/tessera-browser/Cargo.toml
+          cargo fmt --check --manifest-path prototype/tessera-gpui/Cargo.toml
 
-      - name: clippy (warnings denied)
-        run: cargo clippy --offline --all-targets -- -D warnings
+      - name: clippy (warnings denied, both crates)
+        run: |
+          cargo clippy --offline --manifest-path prototype/tessera-browser/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --offline --manifest-path prototype/tessera-gpui/Cargo.toml --all-targets -- -D warnings
 
-      - name: tests
-        run: cargo test --offline
+      - name: tests (both crates)
+        run: |
+          cargo test --offline --manifest-path prototype/tessera-browser/Cargo.toml
+          cargo test --offline --manifest-path prototype/tessera-gpui/Cargo.toml
 
-      - name: Build release + assemble sandbox bundle
+      - name: Build GPUI sandbox bundle (release)
         shell: pwsh
         run: |
-          cargo build --offline --release
-          & ../../docs/prototype/bundle-sandbox.ps1 -Release
+          cargo build --offline --release --features sandbox --lib --manifest-path prototype/tessera-gpui/Cargo.toml
+          & ./scripts/bundle-sandbox.ps1 -Release
+
+      - name: Build GPUI plain binary (release)
+        run: cargo build --offline --release --manifest-path prototype/tessera-gpui/Cargo.toml
 
       - name: Dist check (bundled files match bundle-sandbox list)
         shell: pwsh
         run: |
-          $bundle = 'target/bundled-release'
+          $bundle = 'prototype/tessera-gpui/target/bundled-release'
           $expected = @(
-            'tessera_browser.exe',
-            'tessera_browser.dll',
+            'tessera_gpui.exe',
+            'tessera_gpui.dll',
             'libcef.dll', 'chrome_elf.dll', 'd3dcompiler_47.dll',
             'dxcompiler.dll', 'vk_swiftshader.dll', 'vulkan-1.dll',
             'icudtl.dat', 'resources.pak',
@@ -82,11 +89,13 @@ jobs:
           command: check licenses
 
       - name: Vulnerability audit (cargo audit)
+        working-directory: prototype/tessera-browser
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: SBOM (CycloneDX from cargo metadata)
+        working-directory: prototype/tessera-browser
         shell: pwsh
         run: |
           cargo install cargo-cyclonedx --locked

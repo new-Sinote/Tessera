@@ -1,3 +1,5 @@
+> **SUPERSEDED IN PART.** Sections 1-9 are the historical spike record (spike-gated, conditional NO-GO, the deleted egui shell as replication source). Sections 12-13 are current: GPUI is the shipping shell and the egui shell was retired. Keep section numbers as cited elsewhere.
+
 # Tessera GPUI UI replication brief
 
 Status: **spike-gated**. Do not start the full GPUI rewrite until the
@@ -220,13 +222,13 @@ metadata is outdated — recorded in both import indexes).
 2. **Orbit UI reference snapshot (commit `9b94e75`).** 11 UI files
    / 12,242 lines from Orbit `app/src` (style, window chrome, text
    input, command bar, browser shell, downloads/page UI) copied
-   verbatim to `prototype/tessera-gpui/reference/orbit-ui/`,
+   verbatim to the former `prototype/tessera-gpui/reference/orbit-ui/` (removed in Tier-2 cleanup; recoverable from git history),
    outside `src/` so nothing compiles from it; removed in the same
    Tier-2 cleanup. Orbit's engine seam
    (macOS OSR / Windows WebView2) differs from Tessera's CEF 158
    child-HWND seam; agent/extensions/meeting/sync subsystems were
    not imported (no AI/agent/MCP product features by rule).
-3. **Live ports into `prototype/tessera-gpui/src/shell.rs`**
+3. **Live ports into `prototype/tessera-gpui/src/shell/`**
    (adapted to Tessera `Session`/`Engine`, keeping the frozen
    focus/bounds/shutdown contracts):
    - **Sidebar Pinned/Today sections** (Echo/Orbit model): pinned
@@ -288,7 +290,7 @@ LICENSE authoritative per the permanent rule).
    text_input) + generic `icons/*.svg` + window-shell files from
    `crates/app` (browser/toolbar/sidebar/tabs/spaces/content/
    address/toast/command-bar) verbatim under
-   `prototype/tessera-gpui/reference/tarn-ui/` (163 files).
+   `reference/tarn-ui/` (126 files).
    Brand marks, service logos (`brand/`, `brands/`), AI assistant,
    sync, and extensions excluded by product rule. The 37 generic
    glyph SVGs the shell draws are embedded live from
@@ -656,7 +658,7 @@ is the parity record; §9 above remains the spike-era evidence.
 `no_sandbox = 0`) and a new `gpui-shell` feature that suppresses
 the egui `RunWinMain` export so the bundle DLL has exactly one
 entry (verified: `dumpbin /exports` shows a single `RunWinMain`).
-`docs/prototype/bundle-sandbox.ps1` gained `-SourceRoot` /
+`scripts/bundle-sandbox.ps1` gained `-SourceRoot` /
 `-DllName` / `-ExeName` parameters (defaults preserve the egui
 bundle byte-for-byte in behavior). Live proof (2026-12-21,
 isolated `LOCALAPPDATA`): bundled `tessera_gpui.exe --engine=cef`

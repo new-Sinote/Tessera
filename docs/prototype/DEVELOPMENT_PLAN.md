@@ -44,7 +44,7 @@
 - **Custom drawing:** shell surfaces and controls are painted with egui's painter (flat neutral surfaces, hairline borders, monochrome 2×2 mosaic mark, toggle switches, segmented control, radio option rows, custom window buttons with Lucide glyphs).
 - **Pure Black palette:** `#000000` canvas, `#090909` surface, `#101010` elevated, `#171717` hover, `#1C1C1C` border, `#2E2E2E` border_strong, `#EEEEEE` primary text, `#858585` secondary, `#484848` disabled, `#2A2A2A` selection. No accent hues, gradients, glows, coloured shadows or blobs.
 - **Motion:** egui animation time 0.16 s (within the 120–200 ms target), set to 0.0 by the Reduce motion toggle. No looping or layout-shifting animation.
-- **Design direction and audit:** [DESIGN_DIRECTION.md](DESIGN_DIRECTION.md) records the Pure Black brief, the earlier anti-slop pass applied by hand from the upstream Unslop method (CC BY 4.0), and the screenshot-based PASS/FAIL audit. Anti-slop links in `ANTI_SLOP_WEBSITES.md` were bookmarks only; no anti-slop skill was installed.
+- **Design direction and audit:** [DESIGN_DIRECTION.md](DESIGN_DIRECTION.md) records the Pure Black brief, the earlier anti-slop pass applied by hand from the upstream Unslop method (CC BY 4.0), and the screenshot-based PASS/FAIL audit. Anti-slop links in `docs/research/ANTI_SLOP_WEBSITES.md` were bookmarks only; no anti-slop skill was installed.
 - **Density:** Comfortable and Compact, applied live from Settings → Appearance.
 
 ## 4. Prototype scope

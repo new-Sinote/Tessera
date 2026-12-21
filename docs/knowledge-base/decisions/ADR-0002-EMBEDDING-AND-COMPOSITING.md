@@ -1,9 +1,14 @@
 # ADR-0002: Embedding and Compositing Architecture (egui Chrome + Servo Offscreen GL Contexts)
 
-- **Status:** Accepted — conditional go (see Conditions / open blockers)
+> **SUPERSEDED 2026-12-18.** The Servo/egui architecture below was replaced
+> by the CEF pivot and the later GPUI shell. See
+> [`ENGINE_COMPARISON.md`](../../prototype/ENGINE_COMPARISON.md).
+> Retained as a historical record only.
+
+- **Status:** Superseded by the 2026-12-18 CEF decision and the GPUI shell migration
 - **Date:** 2026-12-17
 - **Deciders:** Project founder/direction (approved architecture in the Stage 1b brief); evidence from the Stage 1b prototype.
-- **Related:** [ADR-0001](ADR-0001-SERVO-AS-RENDERING-ENGINE.md), [Architecture overview](../04_ARCHITECTURE_OVERVIEW.md), [Servo engine strategy](../03_SERVO_ENGINE_STRATEGY.md), [Memory and performance](../06_MEMORY_AND_PERFORMANCE.md), [UI/UX design system](../10_UI_UX_DESIGN_SYSTEM.md), [Testing and quality](../14_TESTING_AND_QUALITY.md), [Open questions](../16_OPEN_QUESTIONS.md), [Servo research](../research/SERVO_RESEARCH.md), [Rust stack and Windows research](../research/RUST_STACK_AND_WINDOWS_RESEARCH.md), [Stage 1b report](../../../spikes/servo-stage1b/REPORT.md), [Stage 1 report](../../../spikes/servo-stage1/REPORT.md).
+- **Related:** [ADR-0001](ADR-0001-SERVO-AS-RENDERING-ENGINE.md), [Architecture overview](../04_ARCHITECTURE_OVERVIEW.md), [Servo engine strategy](../03_SERVO_ENGINE_STRATEGY.md), [Memory and performance](../06_MEMORY_AND_PERFORMANCE.md), [UI/UX design system](../10_UI_UX_DESIGN_SYSTEM.md), [Testing and quality](../14_TESTING_AND_QUALITY.md), [Open questions](../16_OPEN_QUESTIONS.md), [Servo research](../research/SERVO_RESEARCH.md), [Rust stack and Windows research](../research/RUST_STACK_AND_WINDOWS_RESEARCH.md), Stage 1b/1 reports (deleted `spikes/` tree; recoverable from git history).
 
 ## Context
 

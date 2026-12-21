@@ -1,6 +1,6 @@
 # cargo-packager config (R3). The packaged binary is the sandbox
 # bundle's bootstrap.exe (target/bundled-release/tessera_browser.exe),
-# produced by docs/prototype/bundle-sandbox.ps1 -Release BEFORE
+# produced by scripts/bundle-sandbox.ps1 -Release BEFORE
 # packaging. Resources are the whole bundle directory (CEF runtime,
 # locales, notices, licence).
 

@@ -1,5 +1,8 @@
 # 04 - Architecture Overview
 
+> **SUPERSEDED (engine/shell) 2026-12-18.** The Servo/egui framing in this document is historical. Current engine/shell decisions live in `CONTEXT.md` and `docs/prototype/ENGINE_COMPARISON.md`; surviving principles (memory, privacy, data, testing) remain valid where marked otherwise.
+
+
 **Status:** Target architecture for Stages 1+. Phase 2 prototype implements a module-level slice of it (noted below).
 **Evidence basis:** [RUST_STACK_AND_WINDOWS_RESEARCH.md](research/RUST_STACK_AND_WINDOWS_RESEARCH.md), [Servo research](research/SERVO_RESEARCH.md), [Extension research](research/EXTENSION_COMPATIBILITY_RESEARCH.md), [Privacy research](research/PRIVACY_SECURITY_RESEARCH.md), [ADR-0001](decisions/ADR-0001-SERVO-AS-RENDERING-ENGINE.md).
 

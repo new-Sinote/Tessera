@@ -5,8 +5,8 @@ R4/R5 (owner-held keys) and are `not implemented`.
 
 ## What exists (`verified` for what it is)
 
-- Bundled sandbox layout: `bootstrap.exe` + `tessera_browser.dll`
-  + CEF binaries via `docs/prototype/bundle-sandbox.ps1 -Release`.
+- Bundled sandbox layout: `tessera_gpui.exe` (CEF `bootstrap.exe`) +
+  `tessera_gpui.dll` + CEF binaries via `scripts/bundle-sandbox.ps1 -Release`.
   Sandbox is ON in this layout (child command lines verified free
   of `--no-sandbox`).
 - Plain-binary escape hatch: `--no-default-features` builds run

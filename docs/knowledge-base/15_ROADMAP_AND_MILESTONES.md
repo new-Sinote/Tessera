@@ -1,5 +1,8 @@
 # 15 - Roadmap and Milestones
 
+> **SUPERSEDED (engine/shell) 2026-12-18.** The Servo/egui framing in this document is historical. Current engine/shell decisions live in `CONTEXT.md` and `docs/prototype/ENGINE_COMPARISON.md`; surviving principles (memory, privacy, data, testing) remain valid where marked otherwise.
+
+
 **Status:** Preliminary roadmap, 14 stages, no invented deadlines or dates. Sequence is logical, not calendar-based; parallel tracks are expected. Updated 2026-12-17.
 **Evidence basis:** all KB docs; stage gates synthesize [Servo strategy](03_SERVO_ENGINE_STRATEGY.md), [Architecture](04_ARCHITECTURE_OVERVIEW.md), [Extension plan](08_EXTENSION_COMPATIBILITY.md), [Functionality scope](09_BROWSER_FUNCTIONALITY_SCOPE.md), [Testing](14_TESTING_AND_QUALITY.md), and [Open Questions](16_OPEN_QUESTIONS.md).
 

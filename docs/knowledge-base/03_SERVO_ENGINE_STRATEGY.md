@@ -1,5 +1,8 @@
 # 03 - Servo Engine Strategy
 
+> **SUPERSEDED (engine/shell) 2026-12-18.** The Servo/egui framing in this document is historical. Current engine/shell decisions live in `CONTEXT.md` and `docs/prototype/ENGINE_COMPARISON.md`; surviving principles (memory, privacy, data, testing) remain valid where marked otherwise.
+
+
 **Status:** Strategic decision and working plan. Engine choice is fixed by [ADR-0001](decisions/ADR-0001-SERVO-AS-RENDERING-ENGINE.md).
 **Evidence basis:** [SERVO_RESEARCH.md](research/SERVO_RESEARCH.md), [RUST_STACK_AND_WINDOWS_RESEARCH.md](research/RUST_STACK_AND_WINDOWS_RESEARCH.md), [PRIVACY_SECURITY_RESEARCH.md](research/PRIVACY_SECURITY_RESEARCH.md), [PERFORMANCE_MEMORY_BENCHMARK_RESEARCH.md](research/PERFORMANCE_MEMORY_BENCHMARK_RESEARCH.md).
 

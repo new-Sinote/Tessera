@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-18 (CEF pivot; original Servo build 2026-12-17 — see addendum note in §1)
 **Crate:** `prototype/tessera-browser` (version 0.1.0)
-**Final build:** `target/release/tessera-browser.exe`, built 2026-12-18 20:20:02 local time, copied byte-identically to [`bin/tessera-browser.exe`](bin/tessera-browser.exe) with the CEF runtime files beside it
+**Final build:** `target/release/tessera-browser.exe`, built 2026-12-18 20:20:02 local time, copied byte-identically to [`bin/tessera-browser.exe`](https://github.com/new-Sinote/continue) (bundle rebuilt locally) with the CEF runtime files beside it
 **Status:** Phase 2 prototype complete and verified on Windows for the scope below. **CEF 158.1.1 is attached** and renders real web pages inside the Tessera shell. Known gaps are listed in [Limitations and known gaps](#8-limitations-and-known-gaps).
 
 ## 1. Summary

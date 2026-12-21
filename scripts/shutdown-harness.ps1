@@ -8,7 +8,7 @@
 # Per-cycle stdout/stderr + probe logs land in -OutDir.
 param(
   [string]$Label = 'run',
-  [string]$Exe = 'C:\New folder\prototype\tessera-browser\target\bundled-debug\tessera_browser.exe',
+  [string]$Exe = 'C:\New folder\prototype\tessera-gpui\target\bundled-debug\tessera_gpui.exe',
   [string]$Profile = 'C:\Users\Me\AppData\Local\Temp\opencode\tessera-test-profile17',
   [string]$Driver = 'C:\Users\Me\AppData\Local\Temp\opencode\youtube-signin.ps1',
   [string]$OutDir = 'C:\Users\Me\AppData\Local\Temp\opencode\shutdown-runs',

@@ -19,7 +19,7 @@ The AIX inspiration is restraint and clarity (flat hierarchy, generous negative 
 
 ## Anti-slop guidance used
 
-- `ANTI_SLOP_WEBSITES.md` is a bookmark list saved from an X feed. **Nothing in it was installed** in this workspace, and `.opencode/installed-skills.md` records only the separately installed Rust/skills groups. No anti-slop CLI, plugin, hook or MCP server was run.
+- `docs/research/ANTI_SLOP_WEBSITES.md` is a bookmark list saved from an X feed. **Nothing in it was installed** in this workspace, and `.opencode/installed-skills.md` records only the separately installed Rust/skills groups. No anti-slop CLI, plugin, hook or MCP server was run.
 - The upstream **Unslop** skill by Damir Sokolovsky ([`heydamir/unslop`](https://github.com/heydamir/unslop), CC BY 4.0) was read in full during the first pass (`SKILL.md`, `references/signs.md`, `references/tokens.md`) and its audit / five-line direction / fix-pass method was applied by hand. The Pure Black pass reused that method against the owner's stricter brief.
 - One other bookmarked rulebook informed the audit-format expectations without being installed or executed: [`miqdadbadjuber/anti-slop`](https://github.com/miqdadbadjuber/anti-slop) (MIT; tiered anti-slop rules and a mandatory PASS/FAIL report). No claim is made that every rule from it was applied; the table below records what was actually checked.
 - The Pure Black prompt's own constraints were treated as the acceptance standard, including the screenshot-based PASS/FAIL gate.
@@ -38,7 +38,7 @@ The AIX inspiration is restraint and clarity (flat hierarchy, generous negative 
 
 ## Screenshot-based visual audit (PASS/FAIL)
 
-Screenshots audited are the 14 files in [`screenshots/`](screenshots/), captured from the final 04:27:25 release binary (`target/release/tessera-browser.exe`, copied to [`bin/tessera-browser.exe`](bin/tessera-browser.exe)). Each image was opened and inspected against the brief.
+Screenshots audited are the 14 files in [`screenshots/`](screenshots/), captured from the final 04:27:25 release binary (`target/release/tessera-browser.exe`, copied to [`bin/tessera-browser.exe`](https://github.com/new-Sinote/continue) (bundle rebuilt locally)). Each image was opened and inspected against the brief.
 
 | # | Criterion | Result | Evidence and notes |
 |---|---|---|---|

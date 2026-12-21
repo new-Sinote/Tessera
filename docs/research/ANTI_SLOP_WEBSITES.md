@@ -3,7 +3,7 @@
 Bookmarks saved from **@rammcodes' X feed** (CSV export `XPorter_posts_rammcodes_exported_2026-12-17-at-00-38-36.csv`, posts from Feb–Dec 2026) for avoiding generic "vibe-coded" / AI-looking UI, copy and code.
 
 > All links below were checked with an HTTP request on **2026-12-17**; every one returned `200` unless noted.
-> **Nothing in this file was installed.** These are saved links only. (The Rust skills that *were* installed are listed in `RUST_AGENT_RESOURCES.md`.)
+> **Nothing in this file was installed.** These are saved links only. (The Rust skills that *were* installed are listed in `docs/agent-resources.md`.)
 
 ---
 

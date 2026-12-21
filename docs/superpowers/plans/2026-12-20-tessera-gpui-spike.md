@@ -1,3 +1,5 @@
+> **EXECUTED / SUPERSEDED.** This spike plan was executed; the GPUI shell shipped. Retained as the dated plan record.
+
 # Tessera GPUI Spike Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

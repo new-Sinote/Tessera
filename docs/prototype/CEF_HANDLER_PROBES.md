@@ -720,7 +720,7 @@ intended semantic (window close already requested by the user), so
 for mandatory-close partial states; with `do_close == 1` + parent
 destroy, step 4 is our mandatory-close completion.
 
-Repeatable harness: `docs/prototype/shutdown-harness.ps1`
+Repeatable harness: `scripts/shutdown-harness.ps1`
 (launch → WM_CLOSE cycles per live-browser scenario below; per-cycle
 exit path gated on stderr fallback/`startup failed` absence + exit
 code 0 + expected navigation/browsers verified via the Task 5 probe).
@@ -912,7 +912,7 @@ page focused they go to the page (MISTAKES 47).
   `sandbox` is a default feature (`cef/sandbox`) mapping to
   `no_sandbox = 0` (`--no-default-features` builds the plain binary
   with `no_sandbox = 1` as escape hatch). Bundle assembled by
-  `docs/prototype/bundle-sandbox.ps1` (mirrors bundle-cef-app's
+  `scripts/bundle-sandbox.ps1` (mirrors bundle-cef-app's
   `copy_app`: CEF `bootstrap.exe` renamed `tessera_browser.exe` +
   `tessera_browser.dll`/.pdb + runtime + manifest) because the
   upstream tool's cef-package rebuild hits the cmake PATH issue in

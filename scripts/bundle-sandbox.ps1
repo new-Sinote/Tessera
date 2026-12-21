@@ -24,7 +24,7 @@ param(
   [string]$ExeName = 'tessera_gpui.exe'
 )
 $ErrorActionPreference = 'Stop'
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $root = if ($SourceRoot) { (Resolve-Path $SourceRoot).Path } else { Join-Path $repoRoot 'prototype\tessera-gpui' }
 $profile = if ($Release) { 'release' } else { 'debug' }
 if (-not $OutDir) { $OutDir = Join-Path $root "target\bundled-$profile" }

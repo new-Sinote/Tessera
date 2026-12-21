@@ -8,7 +8,7 @@ param(
   [switch]$Wix
 )
 $ErrorActionPreference = 'Stop'
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $root = Join-Path $repoRoot 'prototype\tessera-browser'
 Set-Location $root
 

@@ -1,4 +1,4 @@
-# Project-local downloaded binaries and dependencies (restore per RUST_AGENT_RESOURCES.md)
+# Project-local downloaded binaries and dependencies (restore per docs/agent-resources.md)
 .opencode/bin/
 .opencode/mcp/fast-anything/node_modules/
 # Preserved on agent/ecc-and-research-preserve; keep the overnight

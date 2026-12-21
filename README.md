@@ -145,13 +145,13 @@ cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 $env:HTTP_PROXY=$null; $env:HTTPS_PROXY=$null; $env:ALL_PROXY=$null   # + lowercase variants
 cd prototype\tessera-gpui
 cargo build --offline --release --features sandbox --lib
-powershell -File ..\..\docs\prototype\bundle-sandbox.ps1 -Release   # defaults target this GPUI bundle
+powershell -File ..\..\scripts\bundle-sandbox.ps1 -Release   # defaults target this GPUI bundle
 .\target\bundled-release\tessera_gpui.exe
 ```
 
 Plain (unsandboxed escape hatch): in `prototype\tessera-gpui`, `cargo build --offline --release`, then run `target\release\tessera-gpui-spike.exe`.
 
-`target/` is git-ignored. `docs/prototype/bin/` holds a local copy of the release bundle (gitignored; `libcef.dll` alone exceeds GitHub's file limit). Isolate test launches with `$env:LOCALAPPDATA=<temp dir>` so the running profile is never disturbed.
+`target/` is git-ignored; the assembled bundle lives in `prototype/tessera-gpui/target/bundled-release/` (gitignored; `libcef.dll` alone exceeds GitHub's file limit). Isolate test launches with `$env:LOCALAPPDATA=<temp dir>` so the running profile is never disturbed.
 
 ## Repository structure
 
@@ -166,14 +166,13 @@ continue/
 │       ├── DEVELOPMENT_REPORT.md     # Phase 2 verified scope, evidence, hashes, gaps
 │       ├── ENGINE_COMPARISON.md      # CEF decision record, limits, E2E status
 │       ├── CEF_HANDLER_PROBES.md     # handler probe evidence (M1+)
-│       ├── bundle-sandbox.ps1        # sandbox bundle assembly (GPUI defaults)
-│       ├── bin/                      # delivered release bundle (gitignored)
 │       └── screenshots/              # Phase 2 captures (egui era)
+├── scripts/                              # bundle-sandbox.ps1, build-installer.ps1, shutdown-harness.ps1
+├── reference/                            # tarn-ui/ non-compiling snapshot (provenance only)
 ├── assets/                               # logo.png (transparent T), app-icon.png, app.ico
 ├── prototype/
 │   ├── tessera-gpui/                     # production GPUI shell (Zen chrome)
 │   │   ├── Cargo.toml / Cargo.lock
-│   │   ├── assets/app.ico                # app icon artwork (exe embedding deferred)
 │   │   └── src/                          # lib.rs run + RunWinMain, main.rs, shell/ modules, theme.rs
 │   └── tessera-browser/                  # shared core/engine library (rlib)
 │       ├── Cargo.toml / Cargo.lock
@@ -185,7 +184,7 @@ continue/
 │           ├── engine/                   # CEF backend + focus state + geometry helpers
 │           └── platform/                   # app-data paths, single-instance, OS info, browser detection
 ├── .opencode/                            # project-local agent configuration and skills
-├── AGENTS.md / CONTEXT.md / RUST_AGENT_RESOURCES.md / ANTI_SLOP_WEBSITES.md
+├── AGENTS.md / CONTEXT.md / docs/agent-resources.md / docs/research/ANTI_SLOP_WEBSITES.md
 └── README.md
 ```
 

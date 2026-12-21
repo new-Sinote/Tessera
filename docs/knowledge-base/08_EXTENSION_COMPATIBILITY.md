@@ -1,5 +1,8 @@
 # 08 - Extension Compatibility
 
+> **SUPERSEDED (engine/shell) 2026-12-18.** The Servo/egui framing in this document is historical. Current engine/shell decisions live in `CONTEXT.md` and `docs/prototype/ENGINE_COMPARISON.md`; surviving principles (memory, privacy, data, testing) remain valid where marked otherwise.
+
+
 **Status:** Architecture and phased plan. **Servo does not support extensions as of 2026-12-17; the Phase 2 prototype ships no extension runtime.** Nothing in this document is a claim of current compatibility.
 **Evidence basis:** [EXTENSION_COMPATIBILITY_RESEARCH.md](research/EXTENSION_COMPATIBILITY_RESEARCH.md) (full source table), [GALILEO_RESEARCH.md](research/GALILEO_RESEARCH.md), [SERVO_RESEARCH.md](research/SERVO_RESEARCH.md).
 

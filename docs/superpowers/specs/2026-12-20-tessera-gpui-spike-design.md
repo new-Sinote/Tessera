@@ -1,3 +1,5 @@
+> **EXECUTED / SUPERSEDED.** This spike design was executed; the GPUI shell shipped and the prior shell was retired. Retained as the dated design record.
+
 # Tessera GPUI spike design
 
 ## Intent

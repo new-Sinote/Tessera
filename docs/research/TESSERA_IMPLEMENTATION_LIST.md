@@ -36,13 +36,13 @@ review bundle, and repo research (`docs/research/*`, `docs/knowledge-base/*`).
 > - **G-06 is done, not `[todo]`** — `app.rs`, `gl_context.rs`, `theme.rs`, and
 >   `ui/` are deleted; `egui`/`winit`/`glow`/`glutin` deps removed; shared
 >   crates split out as above.
-> - **G-03 is partially done** — `docs/prototype/bundle-sandbox.ps1` takes
+> - **G-03 is partially done** — `scripts/bundle-sandbox.ps1` takes
 >   `-SourceRoot/-DllName/-ExeName` and the GPUI bundle was live-verified;
 >   its defaults still point at `tessera_browser.*`.
 > - **G-02 still open** — `prototype/tessera-gpui/src/shell.rs` is 6,082
 >   lines today (not 2,929); split by surface before the next parity slice.
 > - **Counts:** `tessera-browser/src` 140 `#[test]`, `tessera-gpui/src` 53;
->   `SCHEMA_VERSION = 7` confirmed. Rerun gates, do not cite these numbers.
+>   `SCHEMA_VERSION = 8` confirmed (2026-12-21). Rerun gates, do not cite these numbers.
 > - Item numbering here is 1–75 plus `G-01..G-08`; older docs that say
 >   "95-item merged backlog" refer to the previous numbering.
 > - **#4 is done in core, not `[todo]`** — `core/mod.rs` already has an
@@ -60,7 +60,7 @@ review bundle, and repo research (`docs/research/*`, `docs/knowledge-base/*`).
 - **G-03 `[done]` GPUI sandbox bundling** — `RunWinMain` entry + `bundle-sandbox.ps1` parity: defaults flipped to `tessera_gpui.dll`/`.exe` at `0badbe1` (`-SourceRoot`/`-DllName`/`-ExeName` still select the legacy bundle); sandbox bundle assembles and launches.
 - **G-04 `[partial]` GPUI live closure proofs** — tab create/switch/close bounds & zero orphans, OS-level page-click focus handoff, end-to-end dialogs (`alert` → permission; `prompt()` text entry M5 gap; M6 background-tab prompt must not steal focus & strip becomes modal), graceful shutdown (or WM_CLOSE-only note), 150% DPI re-check.
 - **G-05 `[done]` GPUI §9.4 parity slices** — Settings, Downloads, Bookmarks, History, New Tab, Dialogs, Split View, Find, Zoom, and A11y re-implemented on GPUI to the legacy egui behaviour before retirement (`f9f9c57`).
-- **G-06 `[done]` Crate-split & egui retirement** — done at `f9f9c57`: `app.rs`/`gl_context.rs`/`theme.rs`/`ui/` deleted, `egui`/`winit`/`glow`/`glutin` deps dropped; `tessera-browser` is now `core/`+`engine/`+`platform/` only. Still open: document `reference/tarn-ui/`, `reference/orbit-ui/`, and `vendor/gpui-platform-web` repo hygiene.
+- **G-06 `[done]` Crate-split & egui retirement** — done at `f9f9c57`: `app.rs`/`gl_context.rs`/`theme.rs`/`ui/` deleted, `egui`/`winit`/`glow`/`glutin` deps dropped; `tessera-browser` is now `core/`+`engine/`+`platform/` only. Still open: document `reference/tarn-ui/` (126 files, repo root) and `vendor/gpui-platform-web` repo hygiene; `reference/orbit-ui/` was removed in Tier-2 cleanup.
 - **G-07 `[todo]` Move E2E harness into repo** — commit `%TEMP%\opencode\tessera-engine-test.ps1` (21 checks) into `scripts/` or `tests/` so temp cleanup cannot wipe it; add locked regression test per fix.
 - **G-08 `[todo]` Doc & copy drift cleanup** — update `CONTEXT.md`/`README.md` DB version (v7, not v4), `core/vault.rs` stale header, `ui/content.rs` stale Engine limits copy, `GPUI_UI_REPLICATION.md` §9 pre-decision wording; verify Geist vs `gpui-kit` font bundling and `webdriver=undefined` vs `false` + `languages` vs UI language in `FINGERPRINT_TEST_METHOD.md`.
 
@@ -73,7 +73,7 @@ review bundle, and repo research (`docs/research/*`, `docs/knowledge-base/*`).
 - **5 `[todo]` Feature Registry v2 (modular packs)** — extend `FEATURES` with category, cost/network badge (`UI only` / `Local only` / `User endpoint`), `from_browser` preset tags, and real enable/disable lifecycle hooks. Keep heavy optional tools behind lean compile/runtime boundaries.
 - **6 `[todo]` First-run Welcome & Browser-Origin Picker (GPUI)** — reads zero profiles and makes zero network requests until confirmed. Local existence check of installed browsers (Windows paths / Registry) offers matching feature packs (*Arc/Zen*, *Chrome/Edge*, *Firefox/Floorp*, *Vivaldi*, *Brave/Privacy*) **or** presets (*Calm*, *Balanced*, *Workspace*, *Privacy-First*, *Everything*). Only exposes built features; abandonment writes nothing; re-runnable anytime.
 - **7 `[todo]` Settings → Feature Catalog** — searchable gallery showing every optional feature's `On/Off` state, cost/privacy badge, one-click toggle, and *Switch Preset / Re-run Welcome*. Zero nags/popups elsewhere.
-- **8 `[todo]` Repository status matrix refresh** — keep `CONTEXT.md` synced to `SCHEMA_VERSION = 7`, GPUI-final status, and rerun test counts.
+- **8 `[todo]` Repository status matrix refresh** — keep `CONTEXT.md` synced to `SCHEMA_VERSION = 8`, GPUI-final status, and rerun test counts.
 - **9 `[partial]` Media compatibility report** — separate rows for codecs (H.264/AAC unverified live — G2), EME, and Widevine. No copied CDM; "Open in default browser" (user-initiated) for blocked protected media.
 
 ## P0 — Security Hardening & Trust Baseline
@@ -132,7 +132,7 @@ review bundle, and repo research (`docs/research/*`, `docs/knowledge-base/*`).
 - **49 `[todo]` Startup critical-path audit & CEF low-RAM flags** — paint GPUI shell immediately, defer non-essential DB/adblock-cache init off first frame, lazy per-Space CEF request contexts (instantiate on first entry). Apply safe switches (`--disable-extensions`, `--disable-background-networking`, `--no-pings`, `--disable-sync`, keep background timer throttling ON; **do not** disable PDF plugin). Benchmark before enabling `--renderer-process-limit`, `--enable-low-end-device-mode`, or V8 `--max_old_space_size`.
 - **50 `[todo]` Memory dashboard + budget discarding** — `about:unloads`-style tab priority/memory view, per-site *Never sleep / Keep awake*, optional LRU discarding past threshold (after #48).
 - **51 `[todo]` Task manager** — per-tab/process memory & CPU, kill tab (`sysinfo` / `GetProcessMemoryInfo`).
-- **52 `[done]` Storage & session stability (F12, F13)** — SQLite WAL (`SCHEMA_VERSION = 7`), backup-before-migrate, `quick_check` + quarantine fallback; discarded-on-restore, active loads only, ~500 ms debounce, crash recovery marker (`clean_exit`).
+- **52 `[done]` Storage & session stability (F12, F13)** — SQLite WAL (`SCHEMA_VERSION = 8`), backup-before-migrate, `quick_check` + quarantine fallback; discarded-on-restore, active loads only, ~500 ms debounce, crash recovery marker (`clean_exit`).
 - **53 `[done]` Single shell-modal owner (F10) & shutdown sequence** — verify DB/session flush happens *before* entering the 5 s `process::exit(0)` fallback wait.
 - **54 `[partial]` Engine correctness & patch-cadence transparency** — honest certificate-error surface (`ssl_info`, remember denied hosts in `OnBeforeBrowse`); `log_severity: WARNING` in debug; replace global `OnceLock<Mutex<...>>` registries with engine-owned state & split `cef.rs`; `FrameHandler` subframe precision; search-template encoding test vectors (`a&b=c#d`, `Straße`); one-shot JS message-router discipline; **CEF version/age "Patch Cadence" row in `tessera://engine`** (answers #1 Helium security critique).
 

@@ -1,5 +1,8 @@
 # 05 - Rust Tech Stack
 
+> **SUPERSEDED (engine/shell) 2026-12-18.** The Servo/egui framing in this document is historical. Current engine/shell decisions live in `CONTEXT.md` and `docs/prototype/ENGINE_COMPARISON.md`; surviving principles (memory, privacy, data, testing) remain valid where marked otherwise.
+
+
 **Status:** Target stack chosen; Phase 2 subset in use. Versions verified on 2026-12-17 via crates.io/`cargo info` unless noted.
 **Evidence basis:** [RUST_STACK_AND_WINDOWS_RESEARCH.md](research/RUST_STACK_AND_WINDOWS_RESEARCH.md) (full evaluation and sources).
 

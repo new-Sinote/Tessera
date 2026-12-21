@@ -1,5 +1,8 @@
 # 10 - UI/UX Design System
 
+> **SUPERSEDED (engine/shell) 2026-12-18.** The Servo/egui framing in this document is historical. Current engine/shell decisions live in `CONTEXT.md` and `docs/prototype/ENGINE_COMPARISON.md`; surviving principles (memory, privacy, data, testing) remain valid where marked otherwise.
+
+
 **Status:** Design direction and Phase 2 implementation record. Refreshed on 2026-12-17 for the **Pure Black edition (AIX × Dia)**; the prototype implements the tokens, typography, layout and components described here. Redesign rationale, PASS/FAIL screenshot audit and limitations: [DESIGN_DIRECTION.md](../prototype/DESIGN_DIRECTION.md). Verified results: [DEVELOPMENT_REPORT.md](../prototype/DEVELOPMENT_REPORT.md).
 **Evidence labels:** Design tokens and UI behaviour in this document are **[Implemented]** in `prototype/tessera-browser` unless marked **[Planned]**. Product ideas from competitors are **[Interpretation]**; see linked research files.
 **Inspirations (ideas only):** AIX minimalism (flat, calm, negative space, no decorative chrome) and Dia/Arc (sidebar-first spatial model, Spaces, quiet polish). Zen informed compact mode and calm surfaces; Vivaldi informed customization depth; Brave/Helium informed visible privacy controls; Chrome/Edge informed reliability expectations. qutebrowser is not a UX inspiration; it was researched for low-RAM behaviour only. No third-party assets, copy or exact layouts are copied.
@@ -196,7 +199,7 @@ Each is a centered 320–580 px column with "Library" eyebrow, 28 px SemiBold ti
 - Brave/Helium privacy UX, Vivaldi customization depth: respective research files.
 - Geist: <https://github.com/vercel/geist-font> (SIL OFL 1.1; licence texts bundled in `assets/fonts/`).
 - Lucide: <https://lucide.dev>, <https://github.com/lucide-icons/lucide> (ISC; Feather-derived icons MIT).
-- Anti-slop direction, audit and limitations: [DESIGN_DIRECTION.md](../prototype/DESIGN_DIRECTION.md). `ANTI_SLOP_WEBSITES.md` is a bookmark list; no anti-slop skill or tool was installed.
+- Anti-slop direction, audit and limitations: [DESIGN_DIRECTION.md](../prototype/DESIGN_DIRECTION.md). `docs/research/ANTI_SLOP_WEBSITES.md` is a bookmark list; no anti-slop skill or tool was installed.
 
 ## Acceptance criteria for the Phase 2 UI
 
@@ -207,4 +210,4 @@ Each is a centered 320–580 px column with "Library" eyebrow, 28 px SemiBold ti
 5. Settings controls actually change density, Reduce motion, memory-saver mode and stored toggles, and persist; Reset works — [x] verified live and via settings file.
 6. Primary screens are intentional, uncluttered and coherent at 1440×920, in compact density and at 1040×680 minimum; one neutral palette, Geist typography and Lucide icons — [x] visual PASS (`DESIGN_DIRECTION.md`).
 7. Clean exit; no panics/crashes — [x] verified via window Close button.
-8. Evidence saved in [screenshots/](../prototype/screenshots/), [DEVELOPMENT_REPORT.md](../prototype/DEVELOPMENT_REPORT.md) and [bin/tessera-browser.exe](../prototype/bin/tessera-browser.exe).
+8. Evidence saved in [screenshots/](../prototype/screenshots/), [DEVELOPMENT_REPORT.md](../prototype/DEVELOPMENT_REPORT.md) and [bin/tessera-browser.exe](https://github.com/new-Sinote/continue) (bundle rebuilt locally).

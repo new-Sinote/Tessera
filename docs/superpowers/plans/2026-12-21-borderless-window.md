@@ -159,7 +159,7 @@ git push origin agent/overnight-2026-12-20
 - Create: `prototype/tessera-gpui/build.rs`
 - Modify: `prototype/tessera-gpui/Cargo.toml` (`[build-dependencies]`)
 - Modify: `prototype/tessera-gpui/Cargo.lock` (resolution only — expect embed-resource edges added under the root package, version stays 3.0.12)
-- Asset (already staged): `prototype/tessera-gpui/assets/app.ico`
+- Asset (already staged): `assets/app.ico` (single canonical copy; the GPUI-crate duplicate was removed in the 2026-12-21 cleanup)
 
 **Interfaces:**
 - Consumes: `embed_resource::compile_for_everything("tessera-gpui.rc", embed_resource::NONE)` — no, use the minimal form: `embed_resource::compile("app.rc", embed_resource::NONE)` per the 3.0.12 API (`compile_for_everything` is for lib+bin coverage; this crate is cdylib + bin — the "everything" variant exists precisely for that. Use `compile_for_everything` and state why in a comment.) RC content: `1 ICON "assets/app.ico"` (icon group id 1 = main), generated from `build.rs` itself or a checked-in `app.rc` next to it — prefer checked-in `app.rc` (reviewable) + `cargo:rerun-if-changed`.

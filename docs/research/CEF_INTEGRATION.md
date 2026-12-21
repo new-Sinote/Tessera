@@ -257,7 +257,7 @@ repo. **[verified locally]**
 - **In this environment** `bundle-cef-app` itself fails: it re-resolves the
   `cef` package from the registry checkout and its cef-dll-sys build script
   cannot find cmake. We assemble the identical layout with
-  `docs/prototype/bundle-sandbox.ps1` instead.
+  `scripts/bundle-sandbox.ps1` instead.
 - **Verification method:** inspect child command lines of the running
   bootstrap process (`Win32_Process` filtered by ParentProcessId) for
   `--no-sandbox`; all gpu/utility/renderer children must be clean.

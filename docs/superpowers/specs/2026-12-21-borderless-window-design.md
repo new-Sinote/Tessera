@@ -57,7 +57,7 @@ Alternatives considered and rejected:
    of `tessera-gpui` (already in `Cargo.lock` transitively at 3.0.12 — check
    pinning against the lockfile; if Cargo resolves a newer patch, accept and
    note it) + `build.rs` embedding **only** the icon group from
-   `assets/app.ico` (already staged at `prototype/tessera-gpui/assets/app.ico`).
+   `assets/app.ico` (single canonical copy at repo-root `assets/`; the GPUI-crate duplicate was removed in the 2026-12-21 cleanup).
    No manifest, no version strings. This serves taskbar / Alt-Tab / Explorer /
    system-menu icon now that the title-bar icon surface is gone.
 4. **Docs**: `CONTEXT.md` + README "Window and chrome" row updated (native bar →

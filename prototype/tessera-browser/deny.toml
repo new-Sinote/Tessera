@@ -21,9 +21,8 @@ allow = [
     # download-cef pulls bzip2 + a TLS stack at build time only).
     "bzip2-1.0.6",
     "CDLA-Permissive-2.0",
-    # egui default-fonts bundle (SIL OFL + Ubuntu Font Licence).
+    # Font licences via transitive deps (OFL-1.1 kept for font bundles).
     "OFL-1.1",
-    "Ubuntu-font-1.0",
 ]
 
 [bans]

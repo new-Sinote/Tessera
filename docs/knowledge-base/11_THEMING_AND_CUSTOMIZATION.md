@@ -1,5 +1,8 @@
 # 11 - Theming and Customization
 
+> **SUPERSEDED (engine/shell) 2026-12-18.** The Servo/egui framing in this document is historical. Current engine/shell decisions live in `CONTEXT.md` and `docs/prototype/ENGINE_COMPARISON.md`; surviving principles (memory, privacy, data, testing) remain valid where marked otherwise.
+
+
 **Status:** Design and policy, reconciled on 2026-12-17 with the Pure Black edition. The Phase 2 prototype implements **one Pure Black theme**, two density modes, a Reduce motion toggle, and persisted performance/privacy policy settings. Additional themes, accent colours, layout modes, remappable shortcuts, CSS snippets and theme packs are future work and are labelled **[Planned]** / **[Recommendation]** below; none are in the Phase 2 binary.
 **Evidence basis:** [UI/UX Design System](10_UI_UX_DESIGN_SYSTEM.md), [Design Direction](../prototype/DESIGN_DIRECTION.md), [Development Report](../prototype/DEVELOPMENT_REPORT.md), [Zen research](research/ZEN_RESEARCH.md), [Vivaldi research](research/VIVALDI_RESEARCH.md), [Arc research](research/ARC_RESEARCH.md).
 

@@ -4,805 +4,886 @@ Copyright 2026 The Tessera contributors. Tessera itself is licensed
 under the Apache License, Version 2.0 (see LICENSE shipped beside
 this file).
 
-This file is generated from the exact dependency graph in
-prototype/tessera-browser/Cargo.lock by `cargo deny list` (see
-deny.toml for the enforced licence policy; CI fails on any
-non-permissive transitive licence). Component versions below are
-the pinned crates.io versions in Cargo.lock.
+This file lists the third-party components in the shipped dependency
+graphs of `tessera-browser` and `tessera-gpui` (both Cargo.lock files),
+regenerated 2026-12-21 from `cargo metadata` + `cargo deny list`.
+Exact versions are pinned in the two Cargo.lock files; the CI licence
+gate (cargo deny, prototype/tessera-browser/deny.toml) enforces the
+policy. Runtime-relevant components are called out first; the full
+resolved graph (both crates) follows grouped by metadata licence.
 
 Principal components (runtime)
 ------------------------------
 - CEF (Chromium Embedded Framework) 158.0.7 binary distribution and
-  the `cef` / `cef-dll-sys` 158.1.1 crates — BSD-3-Clause (CEF);
-  Chromium runtime components keep their upstream licences.
+  the `cef` / `cef-dll-sys` 158.1.1+158.0.7 crates — the cef crate is
+  Apache-2.0 OR MIT; the CEF/Chromium binaries keep their upstream
+  licences (BSD-3-Clause for CEF itself; see the distribution licences
+  shipped with the CEF runtime).
 - Chromium — BSD-3-Clause (see CEF distribution licences).
-- adblock-rust (`adblock` 0.13.9) — Mozilla Public License 2.0,
+- adblock-rust (`adblock` per Cargo.lock) — Mozilla Public License 2.0,
   linked unmodified. Bundled EasyList snapshot under its own terms
   (prototype/tessera-browser/assets/easylist.txt).
-- egui / egui_glow / egui_extras / epaint 0.38.1 — MIT or Apache-2.0.
-- egui-lucide 0.2.10 icons — ISC (Feather-derived icons MIT);
-  egui default fonts include the Ubuntu font under the Ubuntu Font
-  Licence 1.0 (epaint_default_fonts 0.38.1).
+- gpui / gpui-kit 0.3.0 / 1.0.0 stack (gpui, gpui-base, gpui-kit,
+  gpui_platform_windows, d3d11 renderer crates) — Apache-2.0.
 - Geist fonts — SIL Open Font License 1.1
-  (assets/fonts/OFL.txt, LICENSE.txt).
-- winit 0.30.13 — Apache-2.0; glutin 0.32 / glow 0.17 — MIT or
-  Apache-2.0.
-- rusqlite 0.38 (bundled SQLite) — MIT; SQLite itself is public
-  domain.
-- windows-sys 0.61 / windows 0.61.3 — MIT or Apache-2.0.
-- url 2.5, serde / serde_json, directories, sha2, hmac, time — MIT
-  or Apache-2.0.
+  (prototype/tessera-browser/assets/fonts/OFL.txt, LICENSE.txt).
+- Lucide icons — ISC (Feather-derived icons MIT); the embedded
+  glyphs under prototype/tessera-gpui/assets/icons/ are byte-identical
+  copies from the Tarn reference snapshot (see reference/tarn-ui/).
+- rusqlite 0.38 (bundled SQLite) — MIT; SQLite itself is public domain.
+- windows-sys / windows crates — MIT or Apache-2.0.
+- serde / serde_json / url / directories / sha2 / hmac / time — MIT or
+  Apache-2.0 (serde_json MIT).
 
 No Widevine CDM or other proprietary media component is included.
-No code from EUPL/GPL/no-licence projects is included; such projects
-were studied for patterns only (see docs/research/LICENSING.md).
+No code from EUPL/GPL/no-licence projects is shipped as product code;
+such projects were studied for patterns only (see LICENSING notes in
+docs/research/TESSERA_IMPLEMENTATION_LIST.md G-08 and deny.toml).
 
-All crates in the resolved graph, grouped by licence
-----------------------------------------------------
-Generated 2026-12-20. Regenerate with: cargo deny list
-(offline, in prototype/tessera-browser).
+All crates in the resolved graphs (both crates), grouped by licence
+--------------------------------------------------------------------
+Regenerated 2026-12-21 with `cargo deny list` (see above) and
+`cargo metadata` license fields. Build-only and other-platform
+crates in the resolved graph are included for completeness.
 
-0BSD (1):
-  - adler2 2.0.1
+(Apache-2.0 OR MIT) AND BSD-3-Clause (1):
+  - encoding_rs 0.8.44 [gpui]
 
-Apache-2.0 (289):
-  - ab_glyph 0.2.33
-  - ab_glyph_rasterizer 0.1.10
-  - accesskit 0.25.2
-  - addr 0.15.6
-  - adler2 2.0.1
-  - ahash 0.8.17
-  - android-activity 0.6.1
-  - android_system_properties 0.1.7
-  - anstream 1.0.1
-  - anstyle 1.0.15
-  - anstyle-parse 1.0.1
-  - anstyle-query 1.1.6
-  - anstyle-wincon 3.0.12
-  - anyhow 1.0.105
-  - arboard 3.7.0
-  - arrayvec 0.7.9
-  - as-raw-xcb-connection 1.0.1
-  - atomic-waker 1.1.2
-  - autocfg 1.5.2
-  - aws-lc-rs 1.20.0
-  - aws-lc-sys 0.48.0
-  - base64 0.23.1
-  - bitflags 1.3.2
-  - bitflags 2.13.2
-  - block-buffer 0.10.4
-  - bumpalo 3.20.4
-  - bytemuck 1.25.2
-  - bytemuck_derive 1.12.1
-  - bzip2 0.6.1
-  - cc 1.14.0
-  - cef 158.1.1+158.0.7
-  - cef-dll-sys 158.1.1+158.0.7
-  - cfg-if 1.0.5
-  - cgl 0.3.2
-  - clap 4.6.10
-  - clap_builder 4.6.10
-  - clap_derive 4.6.9
-  - clap_lex 1.1.2
-  - cmake 0.1.58
-  - color 0.3.3
-  - colorchoice 1.0.6
-  - concurrent-queue 2.5.0
-  - core-foundation 0.9.4
-  - core-foundation-sys 0.8.7
-  - core-graphics 0.23.2
-  - core-graphics-types 0.1.3
-  - cpufeatures 0.2.17
-  - crc32fast 1.5.6
-  - crossbeam-utils 0.8.23
-  - crypto-common 0.1.7
-  - cursor-icon 1.2.0
-  - data-url 0.3.2
-  - deranged 0.5.9
-  - digest 0.10.7
-  - directories 6.0.0
-  - dirs-sys 0.5.0
-  - dispatch2 0.3.1
-  - displaydoc 0.2.7
-  - downcast-rs 1.2.1
-  - download-cef 3.0.1
-  - dpi 0.1.2
-  - dunce 1.0.5
-  - ecolor 0.38.1
-  - egui 0.38.1
-  - egui-winit 0.38.1
-  - egui_extras 0.38.1
-  - egui_glow 0.38.1
-  - either 1.19.0
-  - emath 0.38.1
-  - encode_unicode 1.0.0
-  - enum-map 3.1.0
-  - enum-map-derive 1.0.1
-  - epaint 0.38.1
-  - epaint_default_fonts 0.38.1
-  - equivalent 1.0.3
-  - errno 0.3.15
-  - euclid 0.22.14
-  - fallible-iterator 0.3.0
-  - fallible-streaming-iterator 0.1.9
-  - fdeflate 0.3.7
-  - fearless_simd 1.3.0
-  - fearless_simd_macros 0.1.0
-  - filetime 0.2.30
-  - find-msvc-tools 0.1.18
-  - flatbuffers 25.12.19
-  - flate2 1.1.11
-  - font-types 0.12.7
-  - foreign-types 0.5.0
-  - foreign-types-macros 0.2.4
-  - foreign-types-shared 0.3.1
-  - form_urlencoded 1.2.3
-  - fs-err 3.3.2
-  - futures-core 0.3.34
-  - futures-task 0.3.34
-  - futures-util 0.3.34
-  - gethostname 1.1.0
-  - getrandom 0.4.4
-  - gl_generator 0.14.0
-  - glow 0.17.0
-  - glutin 0.32.3
-  - glutin_egl_sys 0.7.1
-  - glutin_glx_sys 0.6.1
-  - glutin_wgl_sys 0.6.1
-  - guillotiere 0.7.0
-  - half 2.7.1
-  - hashbrown 0.16.1
-  - hashbrown 0.17.2
-  - heck 0.5.0
-  - hermit-abi 0.5.3
-  - hmac 0.12.1
-  - http 1.6.0
-  - httparse 1.10.1
-  - idna 1.1.0
-  - idna_adapter 1.2.1
-  - image 0.25.10
-  - indexmap 2.15.0
-  - is_terminal_polyfill 1.70.2
-  - itertools 0.14.0
-  - itertools 0.15.0
-  - itoa 1.0.19
-  - jni 0.22.5
-  - jni-macros 0.22.5
-  - jni-sys 0.3.1
-  - jni-sys 0.4.1
-  - jni-sys-macros 0.4.1
-  - jobserver 0.1.36
-  - js-sys 0.3.107
-  - khronos_api 3.1.0
-  - kurbo 0.13.1
-  - libc 0.2.191
-  - linebender_resource_handle 0.1.1
-  - linux-raw-sys 0.12.1
-  - linux-raw-sys 0.4.15
-  - lock_api 0.4.14
-  - log 0.4.35
-  - memmap2 0.9.12
-  - miniz_oxide 0.8.9
-  - miniz_oxide 0.9.1
-  - moxcms 0.8.2
-  - ndk 0.9.0
-  - ndk-context 0.1.1
-  - ndk-sys 0.6.0+11769913
-  - nohash-hasher 0.2.0
-  - num-conv 0.2.2
-  - num-traits 0.2.19
-  - num_enum 0.7.6
-  - num_enum_derive 0.7.6
-  - num_threads 0.1.8
-  - objc2-app-kit 0.3.2
-  - objc2-core-foundation 0.3.2
-  - objc2-core-graphics 0.3.2
-  - objc2-ui-kit 0.3.2
-  - once_cell 1.21.4
-  - once_cell_polyfill 1.70.2
-  - owned_ttf_parser 0.25.3
-  - parking_lot 0.12.5
-  - parking_lot_core 0.9.12
-  - peniko 0.6.1
-  - percent-encoding 2.3.2
-  - pin-project 1.2.0
-  - pin-project-internal 1.2.0
-  - pin-project-lite 0.2.19
-  - pkg-config 0.3.34
-  - plain 0.2.3
-  - png 0.18.1
-  - polling 3.12.0
-  - polycool 0.4.0
-  - portable-atomic 1.15.0
-  - powerfmt 0.2.1
-  - proc-macro-crate 3.5.0
-  - proc-macro2 1.0.107
-  - profiling 1.0.18
-  - psl 2.1.281
-  - psl-types 2.0.11
-  - pxfm 0.2.2
-  - quick-error 2.0.1
-  - quote 1.0.47
-  - r-efi 7.2.0
-  - raw-window-handle 0.6.2
-  - read-fonts 0.46.0
-  - regex 1.13.2
-  - regex-automata 0.4.19
-  - regex-syntax 0.8.12
-  - resvg 0.50.0
-  - roxmltree 0.21.3
-  - rustc-hash 2.1.5
-  - rustc_version 0.4.1
-  - rustix 0.38.44
-  - rustix 1.1.6
-  - rustls 0.23.49
-  - rustls-pki-types 1.16.0
-  - rustversion 1.0.23
-  - scoped-tls 1.0.1
-  - scopeguard 1.2.0
-  - self_cell 1.3.0
-  - semver 1.0.28
-  - serde 1.0.230
-  - serde_core 1.0.230
-  - serde_derive 1.0.230
-  - serde_json 1.0.157
-  - sha2 0.10.9
-  - shlex 2.0.1
-  - simd_cesu8 1.2.1
-  - simdutf8 0.1.5
-  - simplecss 0.2.2
-  - siphasher 1.0.5
-  - skrifa 0.49.0
-  - smallvec 1.16.6
-  - smol_str 0.2.2
-  - stable_deref_trait 1.2.1
-  - svgtypes 0.16.2
-  - syn 2.0.119
-  - syn 3.0.10
-  - tar 0.4.47
-  - tessera-browser 0.1.0
-  - thiserror 1.0.69
-  - thiserror 2.0.21
-  - thiserror-impl 1.0.69
-  - thiserror-impl 2.0.21
-  - time 0.3.55
-  - time-core 0.1.9
-  - toml_datetime 1.1.3+spec-1.1.0
-  - toml_edit 0.25.22+spec-1.1.0
-  - toml_parser 1.1.7+spec-1.1.0
-  - ttf-parser 0.25.1
-  - typenum 1.20.1
-  - unicode-general-category 1.1.0
-  - unicode-ident 1.0.27
-  - unicode-properties 0.1.5
-  - unicode-segmentation 1.14.0
-  - unicode-width 0.2.3
-  - ureq 3.6.0
-  - ureq-proto 0.7.2
-  - url 2.5.9
-  - usvg 0.50.0
-  - utf8-zero 0.8.1
-  - utf8_iter 1.1.0
-  - utf8parse 0.2.2
-  - utf_types 1.0.0
-  - uuid 1.29.3
-  - vcpkg 0.2.15
-  - vello_common 0.4.0
-  - vello_cpu 0.4.0
-  - version_check 0.9.5
-  - wasm-bindgen 0.2.130
-  - wasm-bindgen-futures 0.4.80
-  - wasm-bindgen-macro 0.2.130
-  - wasm-bindgen-macro-support 0.2.130
-  - wasm-bindgen-shared 0.2.130
-  - web-sys 0.3.107
-  - web-time 1.1.0
-  - weezl 0.1.12
-  - windows 0.61.3
-  - windows-collections 0.2.0
-  - windows-core 0.61.2
-  - windows-future 0.2.1
-  - windows-implement 0.60.2
-  - windows-interface 0.59.3
-  - windows-link 0.1.3
-  - windows-link 0.100.0
-  - windows-link 0.101.0
-  - windows-link 0.2.1
-  - windows-numerics 0.2.0
-  - windows-result 0.3.4
-  - windows-strings 0.4.2
-  - windows-sys 0.101.0
-  - windows-sys 0.52.0
-  - windows-sys 0.59.0
-  - windows-sys 0.61.2
-  - windows-targets 0.52.6
-  - windows-threading 0.1.0
-  - windows_aarch64_gnullvm 0.52.6
-  - windows_aarch64_msvc 0.52.6
-  - windows_i686_gnu 0.52.6
-  - windows_i686_gnullvm 0.52.6
-  - windows_i686_msvc 0.52.6
-  - windows_x86_64_gnu 0.52.6
-  - windows_x86_64_gnullvm 0.52.6
-  - windows_x86_64_msvc 0.52.6
-  - winit 0.30.13
-  - x11rb 0.13.2
-  - x11rb-protocol 0.13.2
-  - xattr 1.7.0
-  - xkeysym 0.2.1
-  - zerocopy 0.8.66
-  - zerocopy-derive 0.8.66
-  - zeroize 1.9.2
-  - zune-core 0.5.5
-  - zune-jpeg 0.5.17
+(MIT OR Apache-2.0) AND Unicode-3.0 (1):
+  - unicode-ident 1.0.27 [browser, gpui]
 
-Apache-2.0 WITH LLVM-exception (4):
-  - linux-raw-sys 0.12.1
-  - linux-raw-sys 0.4.15
-  - rustix 0.38.44
-  - rustix 1.1.6
+0BSD (2):
+  - enum-iterator 2.3.0 [gpui]
+  - enum-iterator-derive 1.5.0 [gpui]
 
-BSD-2-Clause (3):
-  - arrayref 0.3.9
-  - zerocopy 0.8.66
-  - zerocopy-derive 0.8.66
+0BSD OR MIT OR Apache-2.0 (1):
+  - adler2 2.0.1 [browser, gpui]
 
-BSD-3-Clause (11):
-  - aws-lc-sys 0.48.0
-  - moxcms 0.8.2
-  - num_enum 0.7.6
-  - num_enum_derive 0.7.6
-  - pxfm 0.2.2
-  - sha1_smol 1.0.1
-  - subtle 2.6.1
-  - tiny-skia 0.11.4
-  - tiny-skia 0.12.0
-  - tiny-skia-path 0.11.4
-  - tiny-skia-path 0.12.0
+Apache-2.0 (36):
+  - codespan-reporting 0.13.1 [gpui]
+  - flatbuffers 25.12.19 [browser, gpui]
+  - gethostname 1.1.0 [gpui]
+  - gl_generator 0.14.0 [gpui]
+  - glutin_wgl_sys 0.6.1 [gpui]
+  - gpui 0.3.0 [gpui]
+  - gpui-base 1.0.0 [gpui]
+  - gpui-component 1.0.0 [gpui]
+  - gpui-component-macros 1.0.0 [gpui]
+  - gpui-kit 1.0.0 [gpui]
+  - gpui-kit-assets 1.0.0 [gpui]
+  - gpui-macros 0.3.0 [gpui]
+  - gpui-pre-macros 0.3.16 [gpui]
+  - gpui_derive_refineable 0.3.0 [gpui]
+  - gpui_http_client 0.3.0 [gpui]
+  - gpui_platform 0.3.0 [gpui]
+  - gpui_platform_apple 0.3.0 [gpui]
+  - gpui_platform_ios 0.3.0 [gpui]
+  - gpui_platform_linux 0.3.0 [gpui]
+  - gpui_platform_macos 0.3.0 [gpui]
+  - gpui_platform_web 0.3.0 [gpui]
+  - gpui_platform_windows 0.3.0 [gpui]
+  - gpui_refineable 0.3.0 [gpui]
+  - gpui_renderer_d3d11 0.3.0 [gpui]
+  - gpui_renderer_wgpu 0.3.0 [gpui]
+  - gpui_scheduler 0.3.0 [gpui]
+  - gpui_shared_string 0.3.0 [gpui]
+  - gpui_sum_tree 0.3.0 [gpui]
+  - gpui_util 0.3.0 [gpui]
+  - khronos_api 3.1.0 [gpui]
+  - similar 2.7.0 [gpui]
+  - spirv 0.4.0+sdk-1.4.341.0 [gpui]
+  - sync_wrapper 1.0.3 [gpui]
+  - tessera-browser 0.1.0 [browser, gpui]
+  - tessera-gpui-spike 0.1.0 [gpui]
+  - unicode-linebreak 0.1.5 [gpui]
 
-BSL-1.0 (2):
-  - clipboard-win 5.5.0
-  - error-code 3.4.0
+Apache-2.0/MIT (5):
+  - console_error_panic_hook 0.1.7 [gpui]
+  - flume 0.12.0 [gpui]
+  - fnv 1.0.7 [gpui]
+  - pollster 0.4.0 [gpui]
+  - rustc-hash 1.1.0 [gpui]
 
-CC0-1.0 (1):
-  - dunce 1.0.5
+Apache-2.0 AND ISC (1):
+  - ring 0.17.14 [gpui]
+
+Apache-2.0 OR BSL-1.0 (1):
+  - ryu 1.0.23 [gpui]
+
+Apache-2.0 OR GPL-2.0-only (1):
+  - self_cell 1.3.0 [gpui]
+
+Apache-2.0 OR ISC OR MIT (3):
+  - hyper-rustls 0.27.11 [gpui]
+  - rustls 0.23.49 [browser, gpui]
+  - rustls-native-certs 0.8.5 [gpui]
+
+Apache-2.0 OR MIT (65):
+  - addr2line 0.27.1 [gpui]
+  - async-channel 2.5.0 [gpui]
+  - async-executor 1.14.1 [gpui]
+  - async-fs 2.3.0 [gpui]
+  - async-io 2.7.0 [gpui]
+  - async-lock 3.5.0 [gpui]
+  - async-net 2.0.0 [gpui]
+  - async-process 2.6.0 [gpui]
+  - async-signal 0.2.15 [gpui]
+  - async-task 4.8.0 [gpui]
+  - atomic-waker 1.1.2 [gpui]
+  - atspi 0.29.0 [gpui]
+  - atspi-common 0.13.0 [gpui]
+  - atspi-proxies 0.13.0 [gpui]
+  - autocfg 1.5.2 [browser, gpui]
+  - bit-set 0.11.1 [gpui]
+  - bit-vec 0.10.2 [gpui]
+  - blocking 1.7.0 [gpui]
+  - cef 158.1.1+158.0.7 [browser, gpui]
+  - cef-dll-sys 158.1.1+158.0.7 [browser, gpui]
+  - cmov 0.5.4 [gpui]
+  - concurrent-queue 2.5.0 [gpui]
+  - const-oid 0.10.3 [gpui]
+  - ctor 1.0.15 [gpui]
+  - ctutils 0.4.9 [gpui]
+  - download-cef 3.0.1 [browser, gpui]
+  - encode_unicode 1.0.0 [browser, gpui]
+  - equivalent 1.0.3 [gpui]
+  - event-listener 5.4.2 [gpui]
+  - event-listener-strategy 0.5.4 [gpui]
+  - fastrand 2.5.0 [gpui]
+  - futures-lite 2.7.0 [gpui]
+  - idna_adapter 1.2.1 [browser]
+  - idna_adapter 1.2.2 [gpui]
+  - indexmap 2.15.0 [gpui]
+  - kurbo 0.13.2 [gpui]
+  - linebender_resource_handle 0.1.1 [gpui]
+  - link-section 0.19.5 [gpui]
+  - linktime-proc-macro 0.2.3 [gpui]
+  - multiversion_no_op 1.0.0 [gpui]
+  - nohash-hasher 0.2.0 [gpui]
+  - object 0.40.0 [gpui]
+  - parking 2.2.1 [gpui]
+  - pin-project 1.2.0 [gpui]
+  - pin-project-internal 1.2.0 [gpui]
+  - pin-project-lite 0.2.19 [browser, gpui]
+  - polling 3.12.0 [gpui]
+  - portable-atomic 1.15.0 [browser, gpui]
+  - portable-atomic-util 0.2.8 [gpui]
+  - resvg 0.49.0 [gpui]
+  - rustc-hash 2.1.5 [browser, gpui]
+  - simplecss 0.2.2 [gpui]
+  - smol 2.0.2 [gpui]
+  - svgtypes 0.16.2 [gpui]
+  - swash 0.2.11 [gpui]
+  - usvg 0.49.0 [gpui]
+  - utf8_iter 1.1.0 [browser, gpui]
+  - utf8parse 0.2.2 [browser, gpui]
+  - utf_types 1.0.0 [browser, gpui]
+  - uuid 1.29.3 [gpui]
+  - waker-fn 1.2.0 [gpui]
+  - yazi 0.2.2 [gpui]
+  - zeno 0.3.3 [gpui]
+  - zeroize 1.9.2 [browser, gpui]
+  - zeroize_derive 1.5.0 [gpui]
+
+Apache-2.0 OR MIT OR Zlib (2):
+  - macro_rules_attribute 0.2.3 [gpui]
+  - macro_rules_attribute-proc_macro 0.2.3 [gpui]
+
+Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (5):
+  - linux-raw-sys 0.12.1 [browser, gpui]
+  - rustix 1.1.6 [browser, gpui]
+  - wasi 0.11.1+wasi-snapshot-preview1 [gpui]
+  - wasip2 1.0.4+wasi-0.2.12 [gpui]
+  - wit-bindgen 0.57.1 [gpui]
+
+BSD-2-Clause (1):
+  - arrayref 0.3.9 [gpui]
+
+BSD-2-Clause OR Apache-2.0 OR MIT (2):
+  - zerocopy 0.8.66 [gpui]
+  - zerocopy-derive 0.8.66 [gpui]
+
+BSD-2-Clause OR MIT OR Apache-2.0 (1):
+  - mach2 0.6.0 [gpui]
+
+BSD-3-Clause (6):
+  - exr 1.74.3 [gpui]
+  - lebe 0.5.3 [gpui]
+  - sha1_smol 1.0.1 [browser, gpui]
+  - subtle 2.6.1 [browser, gpui]
+  - tiny-skia 0.12.0 [gpui]
+  - tiny-skia-path 0.12.0 [gpui]
+
+BSD-3-Clause OR Apache-2.0 (2):
+  - moxcms 0.8.2 [gpui]
+  - pxfm 0.2.2 [gpui]
+
+BSL-1.0 (1):
+  - xxhash-rust 0.8.21 [gpui]
+
+CC0-1.0 (2):
+  - notify 9.0.1 [gpui]
+  - tiny-keccak 2.0.2 [gpui]
+
+CC0-1.0 OR MIT-0 OR Apache-2.0 (1):
+  - dunce 1.0.5 [browser, gpui]
 
 CDLA-Permissive-2.0 (1):
-  - webpki-roots 1.0.12
+  - webpki-roots 1.0.12 [browser, gpui]
 
-GPL-2.0-only (1):
-  - self_cell 1.3.0
+ISC (6):
+  - inotify 0.11.5 [gpui]
+  - inotify-sys 0.1.8 [gpui]
+  - libloading 0.8.9 [gpui]
+  - libloading 0.9.1 [browser, gpui]
+  - rustls-webpki 0.103.17 [browser, gpui]
+  - untrusted 0.9.0 [browser, gpui]
 
-ISC (8):
-  - aws-lc-rs 1.20.0
-  - aws-lc-sys 0.48.0
-  - egui-lucide 0.2.10
-  - libloading 0.8.9
-  - libloading 0.9.1
-  - rustls 0.23.49
-  - rustls-webpki 0.103.17
-  - untrusted 0.9.0
+ISC AND (Apache-2.0 OR ISC) (1):
+  - aws-lc-rs 1.20.0 [browser, gpui]
 
-LGPL-2.1-or-later (1):
-  - r-efi 7.2.0
+ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (1):
+  - aws-lc-sys 0.48.0 [browser, gpui]
 
-MIT (347):
-  - accesskit 0.25.2
-  - addr 0.15.6
-  - adler2 2.0.1
-  - ahash 0.8.17
-  - aho-corasick 1.1.5
-  - android-activity 0.6.1
-  - android-properties 0.2.2
-  - android_system_properties 0.1.7
-  - anstream 1.0.1
-  - anstyle 1.0.15
-  - anstyle-parse 1.0.1
-  - anstyle-query 1.1.6
-  - anstyle-wincon 3.0.12
-  - anyhow 1.0.105
-  - arboard 3.7.0
-  - arrayvec 0.7.9
-  - as-raw-xcb-connection 1.0.1
-  - atomic-waker 1.1.2
-  - autocfg 1.5.2
-  - aws-lc-sys 0.48.0
-  - base64 0.23.1
-  - bitflags 1.3.2
-  - bitflags 2.13.2
-  - block-buffer 0.10.4
-  - block2 0.5.1
-  - block2 0.6.2
-  - bumpalo 3.20.4
-  - bytemuck 1.25.2
-  - bytemuck_derive 1.12.1
-  - byteorder-lite 0.1.0
-  - bytes 1.12.2
-  - bzip2 0.6.1
-  - calloop 0.13.0
-  - calloop 0.14.5
-  - calloop-wayland-source 0.3.0
-  - calloop-wayland-source 0.4.2
-  - cc 1.14.0
-  - cef 158.1.1+158.0.7
-  - cef-dll-sys 158.1.1+158.0.7
-  - cfg-if 1.0.5
-  - cfg_aliases 0.2.2
-  - cgl 0.3.2
-  - clap 4.6.10
-  - clap_builder 4.6.10
-  - clap_derive 4.6.9
-  - clap_lex 1.1.2
-  - cmake 0.1.58
-  - color 0.3.3
-  - colorchoice 1.0.6
-  - concurrent-queue 2.5.0
-  - console 0.16.8
-  - core-foundation 0.9.4
-  - core-foundation-sys 0.8.7
-  - core-graphics 0.23.2
-  - core-graphics-types 0.1.3
-  - cpufeatures 0.2.17
-  - crc32fast 1.5.6
-  - crossbeam-utils 0.8.23
-  - crunchy 0.2.4
-  - crypto-common 0.1.7
-  - cursor-icon 1.2.0
-  - data-url 0.3.2
-  - deranged 0.5.9
-  - digest 0.10.7
-  - directories 6.0.0
-  - dirs-sys 0.5.0
-  - dispatch 0.2.0
-  - dispatch2 0.3.1
-  - displaydoc 0.2.7
-  - dlib 0.5.3
-  - downcast-rs 1.2.1
-  - download-cef 3.0.1
-  - dpi 0.1.2
-  - ecolor 0.38.1
-  - egui 0.38.1
-  - egui-lucide 0.2.10
-  - egui-winit 0.38.1
-  - egui_extras 0.38.1
-  - egui_glow 0.38.1
-  - either 1.19.0
-  - emath 0.38.1
-  - encode_unicode 1.0.0
-  - enum-map 3.1.0
-  - enum-map-derive 1.0.1
-  - epaint 0.38.1
-  - epaint_default_fonts 0.38.1
-  - equivalent 1.0.3
-  - errno 0.3.15
-  - euclid 0.22.14
-  - fallible-iterator 0.3.0
-  - fallible-streaming-iterator 0.1.9
-  - fax 0.2.7
-  - fdeflate 0.3.7
-  - fearless_simd 1.3.0
-  - fearless_simd_macros 0.1.0
-  - filetime 0.2.30
-  - find-msvc-tools 0.1.18
-  - flate2 1.1.11
-  - float-cmp 0.9.0
-  - font-types 0.12.7
-  - foreign-types 0.5.0
-  - foreign-types-macros 0.2.4
-  - foreign-types-shared 0.3.1
-  - form_urlencoded 1.2.3
-  - fs-err 3.3.2
-  - futures-core 0.3.34
-  - futures-task 0.3.34
-  - futures-util 0.3.34
-  - generic-array 0.14.7
-  - getrandom 0.4.4
-  - glow 0.17.0
-  - glutin-winit 0.5.0
-  - guillotiere 0.7.0
-  - half 2.7.1
-  - harfrust 0.15.0
-  - hashbrown 0.16.1
-  - hashbrown 0.17.2
-  - heck 0.5.0
-  - hermit-abi 0.5.3
-  - hmac 0.12.1
-  - http 1.6.0
-  - httparse 1.10.1
-  - idna 1.1.0
-  - idna_adapter 1.2.1
-  - image 0.25.10
-  - imagesize 0.15.0
-  - indexmap 2.15.0
-  - indicatif 0.18.6
-  - is_terminal_polyfill 1.70.2
-  - itertools 0.14.0
-  - itertools 0.15.0
-  - itoa 1.0.19
-  - jni 0.22.5
-  - jni-macros 0.22.5
-  - jni-sys 0.3.1
-  - jni-sys 0.4.1
-  - jni-sys-macros 0.4.1
-  - jobserver 0.1.36
-  - js-sys 0.3.107
-  - kurbo 0.13.1
-  - libc 0.2.191
-  - libredox 0.1.25
-  - libsqlite3-sys 0.36.0
-  - linebender_resource_handle 0.1.1
-  - linux-raw-sys 0.12.1
-  - linux-raw-sys 0.4.15
-  - lock_api 0.4.14
-  - log 0.4.35
-  - memchr 2.8.4
-  - memmap2 0.9.12
-  - miniz_oxide 0.8.9
-  - miniz_oxide 0.9.1
-  - ndk 0.9.0
-  - ndk-context 0.1.1
-  - ndk-sys 0.6.0+11769913
-  - nohash-hasher 0.2.0
-  - num-conv 0.2.2
-  - num-traits 0.2.19
-  - num_enum 0.7.6
-  - num_enum_derive 0.7.6
-  - num_threads 0.1.8
-  - objc-sys 0.3.5
-  - objc2 0.5.3
-  - objc2 0.6.5
-  - objc2-app-kit 0.2.2
-  - objc2-app-kit 0.3.2
-  - objc2-core-foundation 0.3.2
-  - objc2-core-graphics 0.3.2
-  - objc2-encode 4.1.0
-  - objc2-foundation 0.2.2
-  - objc2-foundation 0.3.2
-  - objc2-ui-kit 0.2.2
-  - objc2-ui-kit 0.3.2
-  - once_cell 1.21.4
-  - once_cell_polyfill 1.70.2
-  - orbclient 0.3.55
-  - parking_lot 0.12.5
-  - parking_lot_core 0.9.12
-  - peniko 0.6.1
-  - percent-encoding 2.3.2
-  - pico-args 0.5.0
-  - pin-project 1.2.0
-  - pin-project-internal 1.2.0
-  - pin-project-lite 0.2.19
-  - pkg-config 0.3.34
-  - plain 0.2.3
-  - png 0.18.1
-  - polling 3.12.0
-  - polycool 0.4.0
-  - portable-atomic 1.15.0
-  - powerfmt 0.2.1
-  - proc-macro-crate 3.5.0
-  - proc-macro2 1.0.107
-  - profiling 1.0.18
-  - psl 2.1.281
-  - psl-types 2.0.11
-  - quick-error 2.0.1
-  - quick-xml 0.41.0
-  - quote 1.0.47
-  - r-efi 7.2.0
-  - raw-window-handle 0.6.2
-  - read-fonts 0.46.0
-  - redox_syscall 0.4.1
-  - redox_syscall 0.5.18
-  - redox_syscall 0.9.5
-  - redox_users 0.5.3
-  - regex 1.13.2
-  - regex-automata 0.4.19
-  - regex-syntax 0.8.12
-  - resvg 0.50.0
-  - rgb 0.8.53
-  - roxmltree 0.21.3
-  - rsqlite-vfs 0.1.1
-  - rusqlite 0.38.0
-  - rustc-hash 2.1.5
-  - rustc_version 0.4.1
-  - rustix 0.38.44
-  - rustix 1.1.6
-  - rustls 0.23.49
-  - rustls-pki-types 1.16.0
-  - rustversion 1.0.23
-  - scoped-tls 1.0.1
-  - scopeguard 1.2.0
-  - sctk-adwaita 0.10.1
-  - seahash 4.1.0
-  - semver 1.0.28
-  - serde 1.0.230
-  - serde_core 1.0.230
-  - serde_derive 1.0.230
-  - serde_json 1.0.157
-  - sha2 0.10.9
-  - shlex 2.0.1
-  - simd-adler32 0.3.10
-  - simd_cesu8 1.2.1
-  - simdutf8 0.1.5
-  - simplecss 0.2.2
-  - siphasher 1.0.5
-  - skrifa 0.49.0
-  - slab 0.4.12
-  - smallvec 1.16.6
-  - smithay-client-toolkit 0.19.2
-  - smithay-client-toolkit 0.20.0
-  - smithay-clipboard 0.7.3
-  - smol_str 0.2.2
-  - sqlite-wasm-rs 0.5.5
-  - stable_deref_trait 1.2.1
-  - strict-num 0.1.1
-  - strsim 0.11.1
-  - svgtypes 0.16.2
-  - syn 2.0.119
-  - syn 3.0.10
-  - synstructure 0.14.0
-  - tar 0.4.47
-  - thiserror 1.0.69
-  - thiserror 2.0.21
-  - thiserror-impl 1.0.69
-  - thiserror-impl 2.0.21
-  - tiff 0.11.3
-  - time 0.3.55
-  - time-core 0.1.9
-  - tokio 1.54.2
-  - toml_datetime 1.1.3+spec-1.1.0
-  - toml_edit 0.25.22+spec-1.1.0
-  - toml_parser 1.1.7+spec-1.1.0
-  - tracing 0.1.45
-  - tracing-core 0.1.37
-  - ttf-parser 0.25.1
-  - typenum 1.20.1
-  - unicode-ident 1.0.27
-  - unicode-properties 0.1.5
-  - unicode-segmentation 1.14.0
-  - unicode-width 0.2.3
-  - unit-prefix 0.5.2
-  - ureq 3.6.0
-  - ureq-proto 0.7.2
-  - url 2.5.9
-  - usvg 0.50.0
-  - utf8-zero 0.8.1
-  - utf8_iter 1.1.0
-  - utf8parse 0.2.2
-  - utf_types 1.0.0
-  - uuid 1.29.3
-  - vcpkg 0.2.15
-  - vello_common 0.4.0
-  - vello_cpu 0.4.0
-  - version_check 0.9.5
-  - wasm-bindgen 0.2.130
-  - wasm-bindgen-futures 0.4.80
-  - wasm-bindgen-macro 0.2.130
-  - wasm-bindgen-macro-support 0.2.130
-  - wasm-bindgen-shared 0.2.130
-  - wayland-backend 0.3.17
-  - wayland-client 0.31.15
-  - wayland-csd-frame 0.3.0
-  - wayland-cursor 0.31.14
-  - wayland-protocols 0.32.13
-  - wayland-protocols-experimental 20250721.0.1
-  - wayland-protocols-misc 0.3.12
-  - wayland-protocols-plasma 0.3.12
-  - wayland-protocols-wlr 0.3.12
-  - wayland-scanner 0.31.11
-  - wayland-sys 0.31.11
-  - web-sys 0.3.107
-  - web-time 1.1.0
-  - weezl 0.1.12
-  - windows 0.61.3
-  - windows-collections 0.2.0
-  - windows-core 0.61.2
-  - windows-future 0.2.1
-  - windows-implement 0.60.2
-  - windows-interface 0.59.3
-  - windows-link 0.1.3
-  - windows-link 0.100.0
-  - windows-link 0.101.0
-  - windows-link 0.2.1
-  - windows-numerics 0.2.0
-  - windows-result 0.3.4
-  - windows-strings 0.4.2
-  - windows-sys 0.101.0
-  - windows-sys 0.52.0
-  - windows-sys 0.59.0
-  - windows-sys 0.61.2
-  - windows-targets 0.52.6
-  - windows-threading 0.1.0
-  - windows_aarch64_gnullvm 0.52.6
-  - windows_aarch64_msvc 0.52.6
-  - windows_i686_gnu 0.52.6
-  - windows_i686_gnullvm 0.52.6
-  - windows_i686_msvc 0.52.6
-  - windows_x86_64_gnu 0.52.6
-  - windows_x86_64_gnullvm 0.52.6
-  - windows_x86_64_msvc 0.52.6
-  - winnow 1.0.5
-  - x11-dl 2.21.0
-  - x11rb 0.13.2
-  - x11rb-protocol 0.13.2
-  - xattr 1.7.0
-  - xcursor 0.3.12
-  - xkbcommon-dl 0.4.2
-  - xkeysym 0.2.1
-  - xml-rs 0.8.29
-  - zerocopy 0.8.66
-  - zerocopy-derive 0.8.66
-  - zeroize 1.9.2
-  - zmij 1.0.23
-  - zune-core 0.5.5
-  - zune-jpeg 0.5.17
+MIT (151):
+  - ashpd 0.13.13 [gpui]
+  - ashpd 0.14.3 [gpui]
+  - base62 2.2.6 [gpui]
+  - block2 0.6.2 [gpui]
+  - bytes 1.12.2 [browser, gpui]
+  - calloop 0.14.5 [gpui]
+  - calloop-wayland-source 0.4.2 [gpui]
+  - cfg_aliases 0.2.2 [gpui]
+  - color_quant 1.1.0 [gpui]
+  - console 0.16.8 [browser, gpui]
+  - convert_case 0.10.0 [gpui]
+  - core_maths 0.1.1 [gpui]
+  - crunchy 0.2.4 [gpui]
+  - derive_more 2.1.1 [gpui]
+  - derive_more-impl 2.1.1 [gpui]
+  - dlib 0.5.3 [gpui]
+  - embed-resource 3.0.12 [gpui]
+  - endi 1.1.1 [gpui]
+  - fax 0.2.7 [gpui]
+  - filedescriptor 0.8.3 [gpui]
+  - float-cmp 0.9.0 [gpui]
+  - fluent-uri 0.1.4 [gpui]
+  - fontconfig-parser 0.5.9 [gpui]
+  - fontdb 0.23.0 [gpui]
+  - fontdb 0.24.0 [gpui]
+  - freetype-sys 0.20.1 [gpui]
+  - generic-array 0.14.7 [browser, gpui]
+  - globwalk 0.8.1 [gpui]
+  - h2 0.4.21 [gpui]
+  - harfrust 0.12.0 [gpui]
+  - harfrust 0.5.2 [gpui]
+  - http-body 1.1.0 [gpui]
+  - http-body-util 0.1.5 [gpui]
+  - hyper 1.13.1 [gpui]
+  - hyper-util 0.1.22 [gpui]
+  - imagesize 0.15.0 [gpui]
+  - indicatif 0.18.6 [browser, gpui]
+  - is-docker 0.2.0 [gpui]
+  - is-wsl 0.4.0 [gpui]
+  - kqueue 1.2.1 [gpui]
+  - kqueue-sys 1.1.2 [gpui]
+  - libm 0.2.16 [gpui]
+  - libredox 0.1.25 [browser, gpui]
+  - libsqlite3-sys 0.36.0 [browser, gpui]
+  - lsp-types 0.97.0 [gpui]
+  - markdown 1.0.0 [gpui]
+  - memoffset 0.9.1 [gpui]
+  - mime_guess 2.0.5 [gpui]
+  - mio 1.2.6 [gpui]
+  - new_debug_unreachable 1.0.6 [gpui]
+  - objc-sys 0.3.5 [gpui]
+  - objc2 0.5.3 [gpui]
+  - objc2 0.6.5 [browser, gpui]
+  - objc2-app-kit 0.2.2 [gpui]
+  - objc2-encode 4.1.0 [browser, gpui]
+  - objc2-foundation 0.2.2 [gpui]
+  - objc2-foundation 0.3.2 [gpui]
+  - oo7 0.7.3 [gpui]
+  - open 5.4.5 [gpui]
+  - ordered-float 5.5.1 [gpui]
+  - phf 0.11.3 [gpui]
+  - phf 0.13.1 [gpui]
+  - phf_codegen 0.11.3 [gpui]
+  - phf_generator 0.11.3 [gpui]
+  - phf_generator 0.13.1 [gpui]
+  - phf_macros 0.13.1 [gpui]
+  - phf_shared 0.11.3 [gpui]
+  - phf_shared 0.13.1 [gpui]
+  - pico-args 0.5.0 [gpui]
+  - precomputed-hash 0.1.1 [gpui]
+  - quick-xml 0.41.0 [gpui]
+  - redox_syscall 0.5.18 [gpui]
+  - redox_users 0.5.3 [browser, gpui]
+  - rgb 0.8.53 [gpui]
+  - rsqlite-vfs 0.1.1 [browser, gpui]
+  - rusqlite 0.38.0 [browser, gpui]
+  - rust-embed 8.14.0 [gpui]
+  - rust-embed-impl 8.14.0 [gpui]
+  - rust-embed-utils 8.14.0 [gpui]
+  - rust-i18n 4.2.4 [gpui]
+  - rust-i18n-macro 4.2.4 [gpui]
+  - rust-i18n-support 4.2.4 [gpui]
+  - schannel 0.1.31 [gpui]
+  - schemars 1.2.3 [gpui]
+  - schemars_derive 1.2.3 [gpui]
+  - seahash 4.1.0 [browser, gpui]
+  - simd-adler32 0.3.10 [browser, gpui]
+  - slab 0.4.12 [browser, gpui]
+  - spin 0.10.1 [gpui]
+  - spin 0.9.9 [gpui]
+  - sqlite-wasm-rs 0.5.5 [browser, gpui]
+  - strict-num 0.1.1 [gpui]
+  - strsim 0.11.1 [browser, gpui]
+  - strum 0.28.0 [gpui]
+  - strum_macros 0.28.0 [gpui]
+  - synstructure 0.14.0 [browser, gpui]
+  - taffy 0.16.1 [gpui]
+  - tiff 0.11.3 [gpui]
+  - tokio 1.54.2 [gpui]
+  - tokio-util 0.7.20 [gpui]
+  - tower 0.5.3 [gpui]
+  - tower-http 0.6.11 [gpui]
+  - tower-layer 0.3.3 [gpui]
+  - tower-service 0.3.3 [gpui]
+  - tracing 0.1.45 [gpui]
+  - tracing-attributes 0.1.32 [gpui]
+  - tracing-core 0.1.37 [gpui]
+  - try-lock 0.2.5 [gpui]
+  - uds_windows 1.2.1 [gpui]
+  - unit-prefix 0.5.2 [browser, gpui]
+  - vswhom 0.1.0 [gpui]
+  - vswhom-sys 0.1.3 [gpui]
+  - want 0.3.2 [gpui]
+  - wayland-backend 0.3.17 [gpui]
+  - wayland-client 0.31.15 [gpui]
+  - wayland-cursor 0.31.14 [gpui]
+  - wayland-protocols 0.32.13 [gpui]
+  - wayland-protocols-plasma 0.3.12 [gpui]
+  - wayland-protocols-wlr 0.3.12 [gpui]
+  - wayland-scanner 0.31.11 [gpui]
+  - wayland-sys 0.31.11 [gpui]
+  - which 8.0.7 [gpui]
+  - winnow 0.7.15 [gpui]
+  - winnow 1.0.5 [gpui]
+  - winreg 0.56.0 [gpui]
+  - xcursor 0.3.12 [gpui]
+  - xkbcommon 0.8.0 [gpui]
+  - xml-rs 0.8.29 [gpui]
+  - xmlwriter 0.1.0 [gpui]
+  - yeslogic-fontconfig-sys 6.0.2 [gpui]
+  - zbus 5.19.0 [gpui]
+  - zbus 6.8.0 [gpui]
+  - zbus-lockstep 0.5.2 [gpui]
+  - zbus-lockstep-macros 0.5.2 [gpui]
+  - zbus_macros 5.19.0 [gpui]
+  - zbus_macros 6.8.0 [gpui]
+  - zbus_names 4.3.5 [gpui]
+  - zbus_utils 6.2.0 [gpui]
+  - zbus_xml 5.2.1 [gpui]
+  - zcheapstr 1.4.0 [gpui]
+  - zed-xim 0.3.0 [gpui]
+  - zed-xim-ctext 0.3.0 [gpui]
+  - zed-xim-parser 0.3.0 [gpui]
+  - zgvariant 2.0.0 [gpui]
+  - zgvariant_derive 2.0.0 [gpui]
+  - zmij 1.0.23 [browser, gpui]
+  - zocket 0.2.1 [gpui]
+  - zruntime 0.2.5 [gpui]
+  - zvariant 5.15.1 [gpui]
+  - zvariant_derive 5.15.1 [gpui]
+  - zvariant_utils 4.2.0 [gpui]
 
-MIT-0 (2):
-  - aws-lc-sys 0.48.0
-  - dunce 1.0.5
+MIT/Apache-2.0 (38):
+  - addr 0.15.6 [browser, gpui]
+  - arraydeque 0.5.1 [gpui]
+  - bitflags 1.3.2 [gpui]
+  - core_detect 1.0.0 [gpui]
+  - downcast-rs 1.2.1 [gpui]
+  - etagere 0.2.15 [gpui]
+  - fallible-iterator 0.3.0 [browser, gpui]
+  - fallible-streaming-iterator 0.1.9 [browser, gpui]
+  - filetime 0.2.30 [browser, gpui]
+  - float-ord 0.3.2 [gpui]
+  - foreign-types 0.5.0 [gpui]
+  - foreign-types-macros 0.2.4 [gpui]
+  - foreign-types-shared 0.3.1 [gpui]
+  - futf 0.1.5 [gpui]
+  - khronos-egl 6.0.0 [gpui]
+  - mac 0.1.1 [gpui]
+  - mac-notification-sys 0.6.16 [gpui]
+  - num-bigint-dig 0.9.1 [gpui]
+  - pathfinder_geometry 0.5.1 [gpui]
+  - psl 2.1.281 [browser]
+  - psl 2.1.282 [gpui]
+  - psl-types 2.0.11 [browser, gpui]
+  - qoi 0.4.1 [gpui]
+  - quick-error 2.0.1 [gpui]
+  - rangemap 1.10.0 [gpui]
+  - rustc-demangle 0.1.28 [gpui]
+  - scoped-tls 1.0.1 [gpui]
+  - serde_urlencoded 0.7.1 [gpui]
+  - shellexpand 3.1.2 [gpui]
+  - svg_fmt 0.4.5 [gpui]
+  - tendril 0.4.3 [gpui]
+  - unicode-vo 0.1.0 [gpui]
+  - vcpkg 0.2.15 [browser, gpui]
+  - version_check 0.9.5 [browser, gpui]
+  - winapi 0.3.9 [gpui]
+  - winapi-i686-pc-windows-gnu 0.4.0 [gpui]
+  - winapi-x86_64-pc-windows-gnu 0.4.0 [gpui]
+  - wio 0.2.2 [gpui]
 
-MPL-2.0 (2):
-  - adblock 0.13.9
-  - option-ext 0.2.0
+MIT OR Apache-2.0 (347):
+  - accesskit 0.24.1 [gpui]
+  - accesskit_atspi_common 0.19.1 [gpui]
+  - accesskit_consumer 0.38.0 [gpui]
+  - accesskit_macos 0.26.3 [gpui]
+  - accesskit_unix 0.22.1 [gpui]
+  - accesskit_windows 0.34.0 [gpui]
+  - aes 0.9.4 [gpui]
+  - ahash 0.8.17 [gpui]
+  - allocator-api2 0.2.22 [gpui]
+  - android_system_properties 0.1.7 [gpui]
+  - annotate-snippets 0.12.18 [gpui]
+  - anstream 1.0.1 [browser, gpui]
+  - anstyle 1.0.15 [browser, gpui]
+  - anstyle-parse 1.0.1 [browser, gpui]
+  - anstyle-query 1.1.6 [browser, gpui]
+  - anstyle-wincon 3.0.12 [browser, gpui]
+  - anyhow 1.0.105 [browser, gpui]
+  - arc-swap 1.9.5 [gpui]
+  - arrayvec 0.7.9 [browser, gpui]
+  - as-raw-xcb-connection 1.0.1 [gpui]
+  - ash 0.38.0+1.3.281 [gpui]
+  - async-broadcast 0.7.2 [gpui]
+  - async-recursion 1.2.0 [gpui]
+  - async-trait 0.1.92 [gpui]
+  - backtrace 0.3.77 [gpui]
+  - base64 0.22.1 [gpui]
+  - base64 0.23.1 [browser, gpui]
+  - bit_field 0.10.4 [gpui]
+  - bitflags 2.13.2 [browser, gpui]
+  - block-buffer 0.10.4 [browser, gpui]
+  - block-buffer 0.12.3 [gpui]
+  - block-padding 0.4.2 [gpui]
+  - bstr 1.14.0 [gpui]
+  - bumpalo 3.20.4 [browser, gpui]
+  - bzip2 0.6.1 [browser, gpui]
+  - cbc 0.2.1 [gpui]
+  - cc 1.14.0 [browser]
+  - cc 1.15.0 [gpui]
+  - cfg-if 1.0.5 [browser, gpui]
+  - cipher 0.5.2 [gpui]
+  - clap 4.6.10 [browser, gpui]
+  - clap_builder 4.6.10 [browser, gpui]
+  - clap_derive 4.6.9 [browser, gpui]
+  - clap_lex 1.1.2 [browser, gpui]
+  - cmake 0.1.58 [browser, gpui]
+  - colorchoice 1.0.6 [browser, gpui]
+  - const-random 0.1.20 [gpui]
+  - const-random-macro 0.1.18 [gpui]
+  - core-foundation 0.10.1 [gpui]
+  - core-foundation-sys 0.8.7 [gpui]
+  - core-graphics 0.24.0 [gpui]
+  - core-graphics-types 0.2.0 [gpui]
+  - core-text 21.0.0 [gpui]
+  - cosmic-text 0.19.0 [gpui]
+  - cpubits 0.1.1 [gpui]
+  - cpufeatures 0.2.17 [browser, gpui]
+  - cpufeatures 0.3.2 [gpui]
+  - crc32fast 1.5.6 [browser, gpui]
+  - crossbeam-deque 0.8.8 [gpui]
+  - crossbeam-epoch 0.9.21 [gpui]
+  - crossbeam-utils 0.8.23 [gpui]
+  - crypto-common 0.1.7 [browser, gpui]
+  - crypto-common 0.2.2 [gpui]
+  - data-url 0.3.2 [gpui]
+  - deranged 0.5.9 [gpui]
+  - digest 0.10.7 [browser, gpui]
+  - digest 0.11.3 [gpui]
+  - directories 6.0.0 [browser, gpui]
+  - dirs 6.0.0 [gpui]
+  - dirs-sys 0.5.0 [browser, gpui]
+  - displaydoc 0.2.7 [browser, gpui]
+  - document-features 0.2.12 [gpui]
+  - dyn-clone 1.0.20 [gpui]
+  - either 1.19.0 [browser, gpui]
+  - encoding_rs_io 0.1.8 [gpui]
+  - enumflags2 0.7.12 [gpui]
+  - enumflags2_derive 0.7.12 [gpui]
+  - enumn 0.1.14 [gpui]
+  - errno 0.3.15 [browser, gpui]
+  - euclid 0.22.14 [gpui]
+  - fdeflate 0.3.7 [gpui]
+  - find-msvc-tools 0.1.18 [browser, gpui]
+  - flate2 1.1.11 [browser, gpui]
+  - font-types 0.11.3 [gpui]
+  - font-types 0.12.7 [gpui]
+  - form_urlencoded 1.2.3 [browser, gpui]
+  - fs-err 3.3.2 [browser, gpui]
+  - futures 0.3.34 [gpui]
+  - futures-channel 0.3.34 [gpui]
+  - futures-core 0.3.34 [browser, gpui]
+  - futures-executor 0.3.34 [gpui]
+  - futures-io 0.3.34 [gpui]
+  - futures-macro 0.3.34 [gpui]
+  - futures-sink 0.3.34 [gpui]
+  - futures-task 0.3.34 [browser, gpui]
+  - futures-util 0.3.34 [browser, gpui]
+  - getrandom 0.2.17 [gpui]
+  - getrandom 0.3.4 [gpui]
+  - getrandom 0.4.4 [browser, gpui]
+  - gif 0.14.2 [gpui]
+  - gimli 0.34.1 [gpui]
+  - glob 0.3.4 [gpui]
+  - gpu-allocator 0.28.0 [gpui]
+  - granit-parser 1.3.0 [gpui]
+  - half 2.7.1 [gpui]
+  - hash32 0.3.1 [gpui]
+  - hashbrown 0.14.5 [gpui]
+  - hashbrown 0.16.1 [browser, gpui]
+  - hashbrown 0.17.2 [gpui]
+  - heapless 0.9.4 [gpui]
+  - heck 0.4.1 [gpui]
+  - heck 0.5.0 [browser, gpui]
+  - hermit-abi 0.5.3 [gpui]
+  - hex 0.4.3 [gpui]
+  - hkdf 0.13.0 [gpui]
+  - hmac 0.12.1 [browser, gpui]
+  - hmac 0.13.0 [gpui]
+  - html5ever 0.27.0 [gpui]
+  - http 1.6.0 [browser, gpui]
+  - httparse 1.10.1 [browser, gpui]
+  - hybrid-array 0.4.16 [gpui]
+  - idna 1.1.0 [browser, gpui]
+  - image 0.25.10 [gpui]
+  - image-webp 0.2.5 [gpui]
+  - inout 0.2.6 [gpui]
+  - inventory 0.3.27 [gpui]
+  - ipnet 2.12.3 [gpui]
+  - is_terminal_polyfill 1.70.2 [browser, gpui]
+  - itertools 0.11.0 [gpui]
+  - itertools 0.14.0 [browser, gpui]
+  - itoa 1.0.19 [browser, gpui]
+  - jni-sys 0.3.1 [gpui]
+  - jni-sys 0.4.1 [gpui]
+  - jni-sys-macros 0.4.1 [gpui]
+  - jobserver 0.1.36 [browser, gpui]
+  - js-sys 0.3.107 [browser, gpui]
+  - lazy_static 1.5.1 [gpui]
+  - libc 0.2.191 [browser]
+  - libc 0.2.192 [gpui]
+  - litrs 1.1.0 [gpui]
+  - lock_api 0.4.14 [gpui]
+  - log 0.4.35 [browser, gpui]
+  - lyon_geom 1.0.20 [gpui]
+  - lyon_path 1.0.19 [gpui]
+  - markup5ever 0.12.1 [gpui]
+  - markup5ever_rcdom 0.3.0 [gpui]
+  - md-5 0.11.0 [gpui]
+  - memmap2 0.9.12 [gpui]
+  - mime 0.3.18 [gpui]
+  - multiversion 0.8.1 [gpui]
+  - multiversion-macros 0.8.1 [gpui]
+  - naga 31.0.1 [gpui]
+  - naga-types 31.0.1 [gpui]
+  - ndk-sys 0.6.0+11769913 [gpui]
+  - normpath 1.5.2 [gpui]
+  - notify-rust 4.19.0 [gpui]
+  - notify-types 2.3.1 [gpui]
+  - num 0.4.3 [gpui]
+  - num-bigint 0.4.8 [gpui]
+  - num-complex 0.4.6 [gpui]
+  - num-conv 0.2.2 [gpui]
+  - num-integer 0.1.47 [gpui]
+  - num-iter 0.1.46 [gpui]
+  - num-rational 0.4.2 [gpui]
+  - num-traits 0.2.19 [gpui]
+  - num_cpus 1.17.0 [gpui]
+  - once_cell 1.21.4 [browser, gpui]
+  - once_cell_polyfill 1.70.2 [browser, gpui]
+  - openssl-probe 0.2.2 [gpui]
+  - ordered-stream 0.2.1 [gpui]
+  - parking_lot 0.12.5 [gpui]
+  - parking_lot_core 0.9.12 [gpui]
+  - paste 1.0.15 [gpui]
+  - pastey 0.2.3 [gpui]
+  - pathfinder_simd 0.5.7 [gpui]
+  - pbkdf2 0.13.0 [gpui]
+  - percent-encoding 2.3.2 [browser, gpui]
+  - piper 0.2.5 [gpui]
+  - pkg-config 0.3.34 [browser, gpui]
+  - png 0.18.1 [gpui]
+  - polycool 0.4.0 [gpui]
+  - powerfmt 0.2.1 [gpui]
+  - ppv-lite86 0.2.21 [gpui]
+  - presser 0.3.1 [gpui]
+  - proc-macro-crate 3.5.0 [gpui]
+  - proc-macro2 1.0.107 [browser, gpui]
+  - profiling 1.0.18 [gpui]
+  - profiling-procmacros 1.0.18 [gpui]
+  - quote 1.0.47 [browser, gpui]
+  - rand 0.8.8 [gpui]
+  - rand 0.9.5 [gpui]
+  - rand_chacha 0.9.0 [gpui]
+  - rand_core 0.6.4 [gpui]
+  - rand_core 0.9.5 [gpui]
+  - range-alloc 0.1.5 [gpui]
+  - raw-window-metal 1.1.0 [gpui]
+  - rayon 1.12.0 [gpui]
+  - rayon-core 1.13.0 [gpui]
+  - read-fonts 0.37.0 [gpui]
+  - read-fonts 0.41.0 [gpui]
+  - read-fonts 0.47.0 [gpui]
+  - ref-cast 1.0.27 [gpui]
+  - ref-cast-impl 1.0.27 [gpui]
+  - regex 1.13.2 [browser, gpui]
+  - regex-automata 0.4.19 [browser, gpui]
+  - regex-syntax 0.8.12 [browser, gpui]
+  - renderdoc-sys 1.1.0 [gpui]
+  - reqwest 0.12.28 [gpui]
+  - ropey 2.0.0-beta.1 [gpui]
+  - roxmltree 0.21.3 [gpui]
+  - rustc_version 0.4.1 [browser, gpui]
+  - rustls-pki-types 1.16.0 [browser, gpui]
+  - rustversion 1.0.23 [browser, gpui]
+  - scopeguard 1.2.0 [gpui]
+  - security-framework 3.7.0 [gpui]
+  - security-framework-sys 2.17.0 [gpui]
+  - semver 1.0.28 [browser, gpui]
+  - serde 1.0.230 [browser, gpui]
+  - serde-saphyr 1.3.0 [gpui]
+  - serde_bytes 0.11.19 [gpui]
+  - serde_core 1.0.230 [browser, gpui]
+  - serde_derive 1.0.230 [browser, gpui]
+  - serde_derive_internals 0.30.0 [gpui]
+  - serde_json 1.0.157 [browser, gpui]
+  - serde_repr 0.1.21 [gpui]
+  - serde_spanned 0.6.9 [gpui]
+  - serde_spanned 1.1.3 [gpui]
+  - sha2 0.10.9 [browser, gpui]
+  - sha2 0.11.3 [gpui]
+  - shlex 2.0.1 [browser, gpui]
+  - signal-hook-registry 1.4.9 [gpui]
+  - simdutf8 0.1.5 [gpui]
+  - siphasher 1.0.5 [gpui]
+  - skrifa 0.40.0 [gpui]
+  - skrifa 0.44.0 [gpui]
+  - skrifa 0.50.0 [gpui]
+  - smallvec 1.16.6 [browser]
+  - smallvec 1.16.7 [gpui]
+  - smol_str 0.3.7 [gpui]
+  - socket2 0.6.7 [gpui]
+  - stable_deref_trait 1.2.1 [browser, gpui]
+  - static_assertions 1.1.0 [gpui]
+  - str_indices 0.4.4 [gpui]
+  - string_cache 0.8.9 [gpui]
+  - string_cache_codegen 0.5.4 [gpui]
+  - syn 2.0.119 [browser, gpui]
+  - syn 3.0.10 [browser, gpui]
+  - sys-locale 0.3.2 [gpui]
+  - system-configuration 0.8.0 [gpui]
+  - system-configuration-sys 0.6.0 [gpui]
+  - tar 0.4.47 [browser, gpui]
+  - target-features 0.1.6 [gpui]
+  - tauri-winrt-notification 0.8.1 [gpui]
+  - tempfile 3.27.0 [gpui]
+  - thiserror 1.0.69 [browser, gpui]
+  - thiserror 2.0.21 [browser, gpui]
+  - thiserror-impl 1.0.69 [browser, gpui]
+  - thiserror-impl 2.0.21 [browser, gpui]
+  - time 0.3.55 [gpui]
+  - time-core 0.1.9 [gpui]
+  - tokio-rustls 0.26.6 [gpui]
+  - toml 0.8.23 [gpui]
+  - toml 1.2.3+spec-1.1.0 [gpui]
+  - toml_datetime 0.6.11 [gpui]
+  - toml_datetime 1.1.3+spec-1.1.0 [gpui]
+  - toml_edit 0.22.27 [gpui]
+  - toml_edit 0.25.22+spec-1.1.0 [gpui]
+  - toml_parser 1.1.7+spec-1.1.0 [gpui]
+  - toml_write 0.1.2 [gpui]
+  - toml_writer 1.2.0+spec-1.1.0 [gpui]
+  - triomphe 0.1.17 [gpui]
+  - ttf-parser 0.25.1 [gpui]
+  - typenum 1.20.1 [browser, gpui]
+  - unicase 2.10.0 [gpui]
+  - unicode-bidi 0.3.18 [gpui]
+  - unicode-id 0.3.7 [gpui]
+  - unicode-script 0.5.9 [gpui]
+  - unicode-segmentation 1.14.0 [gpui]
+  - unicode-width 0.2.3 [browser, gpui]
+  - ureq 3.6.0 [browser, gpui]
+  - ureq-proto 0.7.2 [browser, gpui]
+  - url 2.5.9 [browser, gpui]
+  - utf-8 0.7.6 [gpui]
+  - utf8-zero 0.8.1 [browser, gpui]
+  - wasm-bindgen 0.2.130 [browser, gpui]
+  - wasm-bindgen-futures 0.4.80 [gpui]
+  - wasm-bindgen-macro 0.2.130 [browser, gpui]
+  - wasm-bindgen-macro-support 0.2.130 [browser, gpui]
+  - wasm-bindgen-shared 0.2.130 [browser, gpui]
+  - wasm-streams 0.4.2 [gpui]
+  - web-sys 0.3.107 [gpui]
+  - web-time 1.1.0 [browser, gpui]
+  - weezl 0.1.12 [gpui]
+  - wgpu 31.0.1 [gpui]
+  - wgpu-core 31.0.1 [gpui]
+  - wgpu-core-deps-apple 31.0.1 [gpui]
+  - wgpu-core-deps-emscripten 31.0.1 [gpui]
+  - wgpu-core-deps-linux-android-bsd 31.0.1 [gpui]
+  - wgpu-core-deps-wasm 31.0.1 [gpui]
+  - wgpu-core-deps-windows 31.0.1 [gpui]
+  - wgpu-hal 31.0.1 [gpui]
+  - wgpu-naga-bridge 31.0.1 [gpui]
+  - wgpu-sync 31.0.1 [gpui]
+  - wgpu-types 31.0.1 [gpui]
+  - windows 0.61.3 [browser, gpui]
+  - windows 0.62.2 [gpui]
+  - windows-collections 0.2.0 [browser, gpui]
+  - windows-collections 0.3.2 [gpui]
+  - windows-core 0.61.2 [browser, gpui]
+  - windows-core 0.62.2 [gpui]
+  - windows-future 0.2.1 [browser, gpui]
+  - windows-future 0.3.2 [gpui]
+  - windows-implement 0.60.2 [browser, gpui]
+  - windows-interface 0.59.3 [browser, gpui]
+  - windows-link 0.1.3 [browser, gpui]
+  - windows-link 0.101.0 [browser, gpui]
+  - windows-link 0.2.1 [browser, gpui]
+  - windows-numerics 0.2.0 [browser, gpui]
+  - windows-numerics 0.3.1 [gpui]
+  - windows-registry 0.101.0 [gpui]
+  - windows-registry 0.6.1 [gpui]
+  - windows-result 0.101.0 [gpui]
+  - windows-result 0.3.4 [browser, gpui]
+  - windows-result 0.4.1 [gpui]
+  - windows-strings 0.101.0 [gpui]
+  - windows-strings 0.4.2 [browser, gpui]
+  - windows-strings 0.5.1 [gpui]
+  - windows-sys 0.101.0 [browser, gpui]
+  - windows-sys 0.52.0 [gpui]
+  - windows-sys 0.61.2 [browser, gpui]
+  - windows-targets 0.52.6 [gpui]
+  - windows-threading 0.1.0 [browser, gpui]
+  - windows-threading 0.2.1 [gpui]
+  - windows-version 0.1.7 [gpui]
+  - windows_aarch64_gnullvm 0.52.6 [gpui]
+  - windows_aarch64_msvc 0.52.6 [gpui]
+  - windows_i686_gnu 0.52.6 [gpui]
+  - windows_i686_gnullvm 0.52.6 [gpui]
+  - windows_i686_msvc 0.52.6 [gpui]
+  - windows_x86_64_gnu 0.52.6 [gpui]
+  - windows_x86_64_gnullvm 0.52.6 [gpui]
+  - windows_x86_64_msvc 0.52.6 [gpui]
+  - x11rb 0.13.2 [gpui]
+  - x11rb-protocol 0.13.2 [gpui]
+  - xattr 1.7.0 [browser, gpui]
+  - xml5ever 0.18.1 [gpui]
+  - zed-font-kit 0.3.0 [gpui]
 
-OFL-1.1 (1):
-  - epaint_default_fonts 0.38.1
+MIT OR Apache-2.0 OR LGPL-2.1-or-later (2):
+  - r-efi 5.3.0 [gpui]
+  - r-efi 7.2.0 [browser, gpui]
 
-Ubuntu-font-1.0 (1):
-  - epaint_default_fonts 0.38.1
+MIT OR Apache-2.0 OR Zlib (6):
+  - glow 0.18.0 [gpui]
+  - raw-window-handle 0.6.2 [gpui]
+  - xkeysym 0.2.1 [gpui]
+  - zune-core 0.5.5 [gpui]
+  - zune-inflate 0.2.55 [gpui]
+  - zune-jpeg 0.5.17 [gpui]
 
-Unicode-3.0 (20):
-  - icu_collections 2.1.1
-  - icu_locale_core 2.4.0
-  - icu_normalizer 2.1.1
-  - icu_normalizer_data 2.1.1
-  - icu_properties 2.1.2
-  - icu_properties_data 2.1.2
-  - icu_provider 2.4.0
-  - litemap 0.8.3
-  - potential_utf 0.1.6
-  - tinystr 0.8.5
-  - unicode-ident 1.0.27
-  - unicode-properties 0.1.5
-  - writeable 0.6.4
-  - yoke 0.8.4
-  - yoke-derive 0.8.4
-  - zerofrom 0.1.8
-  - zerofrom-derive 0.1.8
-  - zerotrie 0.2.5
-  - zerovec 0.11.9
-  - zerovec-derive 0.11.7
+MIT OR Zlib OR Apache-2.0 (2):
+  - miniz_oxide 0.8.9 [gpui]
+  - miniz_oxide 0.9.1 [browser, gpui]
 
-Unlicense (3):
-  - aho-corasick 1.1.5
-  - byteorder-lite 0.1.0
-  - memchr 2.8.4
+MPL-2.0 (5):
+  - adblock 0.13.10 [gpui]
+  - adblock 0.13.9 [browser]
+  - cbindgen 0.28.0 [gpui]
+  - dwrote 0.11.5 [gpui]
+  - option-ext 0.2.0 [browser, gpui]
 
-Zlib (17):
-  - bytemuck 1.25.2
-  - bytemuck_derive 1.12.1
-  - cursor-icon 1.2.0
-  - dispatch2 0.3.1
-  - foldhash 0.2.0
-  - glow 0.17.0
-  - miniz_oxide 0.8.9
-  - miniz_oxide 0.9.1
-  - objc2-app-kit 0.3.2
-  - objc2-core-foundation 0.3.2
-  - objc2-core-graphics 0.3.2
-  - objc2-ui-kit 0.3.2
-  - raw-window-handle 0.6.2
-  - slotmap 1.1.1
-  - xkeysym 0.2.1
-  - zune-core 0.5.5
-  - zune-jpeg 0.5.17
+Unicode-3.0 (27):
+  - icu_collections 2.1.1 [browser]
+  - icu_collections 2.4.0 [gpui]
+  - icu_locale_core 2.4.0 [browser, gpui]
+  - icu_locale_fallback 2.4.0 [gpui]
+  - icu_locale_fallback_data 2.4.0 [gpui]
+  - icu_normalizer 2.1.1 [browser]
+  - icu_normalizer 2.4.0 [gpui]
+  - icu_normalizer_data 2.1.1 [browser]
+  - icu_normalizer_data 2.4.0 [gpui]
+  - icu_properties 2.1.2 [browser]
+  - icu_properties 2.4.0 [gpui]
+  - icu_properties_data 2.1.2 [browser]
+  - icu_properties_data 2.4.0 [gpui]
+  - icu_provider 2.4.0 [browser, gpui]
+  - icu_segmenter 2.4.0 [gpui]
+  - icu_segmenter_data 2.4.0 [gpui]
+  - litemap 0.8.3 [browser, gpui]
+  - potential_utf 0.1.6 [browser, gpui]
+  - tinystr 0.8.5 [browser, gpui]
+  - writeable 0.6.4 [browser, gpui]
+  - yoke 0.8.4 [browser, gpui]
+  - yoke-derive 0.8.4 [browser, gpui]
+  - zerofrom 0.1.8 [browser, gpui]
+  - zerofrom-derive 0.1.8 [browser, gpui]
+  - zerotrie 0.2.5 [browser, gpui]
+  - zerovec 0.11.9 [browser, gpui]
+  - zerovec-derive 0.11.7 [browser, gpui]
+
+Unlicense/MIT (2):
+  - same-file 1.0.6 [gpui]
+  - walkdir 2.5.1 [gpui]
+
+Unlicense OR MIT (15):
+  - aho-corasick 1.1.5 [browser, gpui]
+  - byteorder 1.5.1 [gpui]
+  - byteorder-lite 0.1.0 [gpui]
+  - globset 0.4.22 [gpui]
+  - ignore 0.4.35 [gpui]
+  - jiff 0.2.46 [gpui]
+  - jiff 1.1.1 [gpui]
+  - jiff-core 0.1.8 [gpui]
+  - jiff-core 1.1.1 [gpui]
+  - jiff-tzdb 0.1.10 [gpui]
+  - jiff-tzdb 1.0.0 [gpui]
+  - jiff-tzdb-platform 0.1.3 [gpui]
+  - jiff-tzdb-platform 1.0.0 [gpui]
+  - memchr 2.8.4 [browser, gpui]
+  - winapi-util 0.1.11 [gpui]
+
+Zlib (2):
+  - foldhash 0.2.0 [browser, gpui]
+  - slotmap 1.1.1 [gpui]
+
+Zlib OR Apache-2.0 OR MIT (19):
+  - bytemuck 1.25.2 [gpui]
+  - bytemuck_derive 1.12.1 [gpui]
+  - dispatch2 0.3.1 [gpui]
+  - objc2-app-kit 0.3.2 [gpui]
+  - objc2-cloud-kit 0.3.2 [gpui]
+  - objc2-core-data 0.3.2 [gpui]
+  - objc2-core-foundation 0.3.2 [gpui]
+  - objc2-core-graphics 0.3.2 [gpui]
+  - objc2-core-image 0.3.2 [gpui]
+  - objc2-core-services 0.3.2 [gpui]
+  - objc2-core-text 0.3.2 [gpui]
+  - objc2-core-video 0.3.2 [gpui]
+  - objc2-metal 0.3.2 [gpui]
+  - objc2-quartz-core 0.3.2 [gpui]
+  - objc2-security 0.3.2 [gpui]
+  - objc2-ui-kit 0.3.2 [gpui]
+  - objc2-uniform-type-identifiers 0.3.2 [gpui]
+  - objc2-user-notifications 0.3.2 [gpui]
+  - tinyvec 1.13.3 [gpui]
 
 bzip2-1.0.6 (1):
-  - libbz2-rs-sys 0.2.8
-Build-only note: cef-dll-sys build dependencies (download-cef,
-bzip2/libbz2-rs-sys under bzip2-1.0.6, webpki-roots under
-CDLA-Permissive-2.0) run at build time to fetch the CEF binaries;
-they are not linked into the shipped runtime but are listed above
-for completeness because they are in the resolved graph.
-
-The name "Tessera" is provisional pending a trademark search before
-public launch (backlog G7). This notice does not grant rights in
-any trademark.
+  - libbz2-rs-sys 0.2.8 [browser, gpui]
