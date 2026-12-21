@@ -2,10 +2,11 @@
 
 **Date:** 2026-12-21 · **Synced with:** `ULTIMATE_TESSERA_f8b52543.md`
 **Shell decision (final):** **GPUI Kit** (`prototype/tessera-gpui/`) is the
-official shell; **egui** is legacy/retiring (parity reference only, removed
-once §9.4 parity lands). **Visual system:** Tarn Solid tokens (dark/light +
-10% Space tint) + Zen/Arc IA. **Engine:** CEF 158.1.1 only. **Platform:**
-Windows first (macOS/Linux later, mobile out of scope).
+only shell — the egui shell was deleted at `f9f9c57` and every §9.4 surface
+was re-implemented on GPUI first. **Visual system:** Tarn Solid tokens
+(dark/light + 10% Space tint) + Zen/Arc IA, Acrylic (`Blurred`) default
+backdrop. **Engine:** CEF 158.1.1 only. **Platform:** Windows first
+(macOS/Linux later, mobile out of scope).
 
 **North star (owner, 2026-12-21):**
 1. **Pleasant UX** — Zen & Arc (sidebar-first Spaces, Essentials, Glance, splits, command bar).
@@ -55,11 +56,11 @@ review bundle, and repo research (`docs/research/*`, `docs/knowledge-base/*`).
 ## P0 — GPUI Final Shell Parity & Retirement
 
 - **G-01 `[partial]` Forward / session-URL sync** — diagnose, per-frame sync parity, regression test, live `submit → Back → Forward → Back`.
-- **G-02 `[todo]` Split `prototype/tessera-gpui/src/shell.rs`** (2,929 lines / 91 fns) by surface (sidebar, toolbar, internal pages, dialogs/prompts, find/toasts) before porting parity slices.
-- **G-03 `[todo]` GPUI sandbox bundling** — `RunWinMain` entry + `bundle-sandbox.ps1` parity so `tessera-gpui` launches in sandbox-ON bundle mode (currently targets `tessera_browser.exe` only).
+- **G-02 `[done]` Split `prototype/tessera-gpui/src/shell.rs`** — done at `9439a54`: `src/shell/mod.rs` (3,971 lines: state/actions/helpers/prompt queue/Render/tests) + `sidebar.rs` (685) + `toolbar.rs` (57, shared chrome button) + `pages.rs` (1,155) + `dialogs.rs` (156) + `find.rs` (90) + `toasts.rs` (63); byte-audited zero-behaviour move, 53/53 tests green.
+- **G-03 `[done]` GPUI sandbox bundling** — `RunWinMain` entry + `bundle-sandbox.ps1` parity: defaults flipped to `tessera_gpui.dll`/`.exe` at `0badbe1` (`-SourceRoot`/`-DllName`/`-ExeName` still select the legacy bundle); sandbox bundle assembles and launches.
 - **G-04 `[partial]` GPUI live closure proofs** — tab create/switch/close bounds & zero orphans, OS-level page-click focus handoff, end-to-end dialogs (`alert` → permission; `prompt()` text entry M5 gap; M6 background-tab prompt must not steal focus & strip becomes modal), graceful shutdown (or WM_CLOSE-only note), 150% DPI re-check.
-- **G-05 `[todo]` GPUI §9.4 parity slices** — port Settings, Downloads, Bookmarks, History, New Tab, Dialogs, Split View, Find, Zoom, and A11y to GPUI (same behaviour as legacy egui).
-- **G-06 `[todo]` Crate-split & egui retirement** — extract shared `core/` + `engine/` + `platform/` (or delete `app.rs`/`gl_context.rs`/`theme.rs`/`ui/` and drop `winit`/`glutin`/`glow`/`egui`) once §9.4 lands; document `reference/tarn-ui/`, `reference/orbit-ui/`, and `vendor/gpui-platform-web` repo hygiene.
+- **G-05 `[done]` GPUI §9.4 parity slices** — Settings, Downloads, Bookmarks, History, New Tab, Dialogs, Split View, Find, Zoom, and A11y re-implemented on GPUI to the legacy egui behaviour before retirement (`f9f9c57`).
+- **G-06 `[done]` Crate-split & egui retirement** — done at `f9f9c57`: `app.rs`/`gl_context.rs`/`theme.rs`/`ui/` deleted, `egui`/`winit`/`glow`/`glutin` deps dropped; `tessera-browser` is now `core/`+`engine/`+`platform/` only. Still open: document `reference/tarn-ui/`, `reference/orbit-ui/`, and `vendor/gpui-platform-web` repo hygiene.
 - **G-07 `[todo]` Move E2E harness into repo** — commit `%TEMP%\opencode\tessera-engine-test.ps1` (21 checks) into `scripts/` or `tests/` so temp cleanup cannot wipe it; add locked regression test per fix.
 - **G-08 `[todo]` Doc & copy drift cleanup** — update `CONTEXT.md`/`README.md` DB version (v7, not v4), `core/vault.rs` stale header, `ui/content.rs` stale Engine limits copy, `GPUI_UI_REPLICATION.md` §9 pre-decision wording; verify Geist vs `gpui-kit` font bundling and `webdriver=undefined` vs `false` + `languages` vs UI language in `FINGERPRINT_TEST_METHOD.md`.
 
@@ -68,7 +69,7 @@ review bundle, and repo research (`docs/research/*`, `docs/knowledge-base/*`).
 - **1 `[done]` Feature classes + lifecycle contract** (ADR-0003, `core/settings.rs` `FEATURES` registry) — core invariants / optional / security-sensitive opt-ins; "off" = no UI, no init, no handlers/timers/observers, data retained unless deleted.
 - **2 `[done]` Settings-change log** (local-only, 200 cap) — single writer service, visible in Settings, clearable; records seal events.
 - **3 `[done]` Settings search + tier presets** (`Simple` / `Standard` / `Everything`) — deterministic tests; security-sensitive stays off in all presets.
-- **4 `[todo]` Immutable Space IDs (data-model prerequisite)** — Spaces are currently keyed by display name; migrate to immutable `id` (slug/UUID) before building Space rename, Space lock, site→Space routing, or browser-origin Space presets.
+- **4 `[done]` Immutable Space IDs (core)** — `Space.id: u64` shipped (F1): id-keyed CEF contexts + permission keys, `rename_space` free. Remaining: GPUI create/rename/delete + icon UI (step 5), Space lock, site→Space routing.
 - **5 `[todo]` Feature Registry v2 (modular packs)** — extend `FEATURES` with category, cost/network badge (`UI only` / `Local only` / `User endpoint`), `from_browser` preset tags, and real enable/disable lifecycle hooks. Keep heavy optional tools behind lean compile/runtime boundaries.
 - **6 `[todo]` First-run Welcome & Browser-Origin Picker (GPUI)** — reads zero profiles and makes zero network requests until confirmed. Local existence check of installed browsers (Windows paths / Registry) offers matching feature packs (*Arc/Zen*, *Chrome/Edge*, *Firefox/Floorp*, *Vivaldi*, *Brave/Privacy*) **or** presets (*Calm*, *Balanced*, *Workspace*, *Privacy-First*, *Everything*). Only exposes built features; abandonment writes nothing; re-runnable anytime.
 - **7 `[todo]` Settings → Feature Catalog** — searchable gallery showing every optional feature's `On/Off` state, cost/privacy badge, one-click toggle, and *Switch Preset / Re-run Welcome*. Zero nags/popups elsewhere.
