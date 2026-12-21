@@ -1,9 +1,9 @@
 //! Web content engine facade: Tessera renders pages with CEF.
 //!
-//! The egui shell and tab model delegate web-page rendering to the Chromium
-//! Embedded Framework (CEF), one windowed native child HWND per web tab (see
-//! `cef`). Internal `tessera://` pages are always drawn by egui and never
-//! reach the engine. Servo and WebView2 backends were removed on 2026-12-18
+//! The GPUI shell (`prototype/tessera-gpui`) and tab model delegate web-page
+//! rendering to the Chromium Embedded Framework (CEF), one windowed native
+//! child HWND per web tab (see `cef`). Internal `tessera://` pages are always
+//! drawn by the shell and never reach the engine. Servo and WebView2 backends were removed on 2026-12-18
 //! when CEF became the only engine; `--engine` now accepts only `cef`
 //! (or omission), for compatibility with older launch scripts.
 //!
@@ -13,21 +13,11 @@
 pub mod cef;
 pub mod cef_state;
 mod focus;
-mod geometry;
-pub mod repaint;
 
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use egui::Ui;
-use egui_glow::EguiGlow;
 use url::Url;
-use winit::event::WindowEvent;
-use winit::event_loop::EventLoopProxy;
-use winit::window::Window;
-
-use crate::UserEvent;
 
 /// Snapshot of the active web view, synced back into the shell tab model.
 pub struct ActiveViewState {
@@ -100,13 +90,35 @@ fn check_engine_name(value: &str) -> Result<(), String> {
     }
 }
 
+/// Events delivered from engine callbacks to the shell host. The GPUI
+/// shell receives these over its channel transport (see [`UiWaker`]).
+#[derive(Debug, Clone)]
+pub enum UserEvent {
+    EngineWake,
+    EngineShortcut(ShellShortcut),
+    OpenPopupTab {
+        tab_id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+        private: bool,
+    },
+    PageClosedTab(u64),
+    JsDialog(JsDialogEvent),
+    JsDialogCancelled(u64),
+    PermissionPrompt(PermissionPromptEvent),
+    PermissionCancelled(u64),
+    ContextMenu(ContextMenuEvent),
+    ContextMenuCancelled(u64),
+    ProtocolConsent(ProtocolConsentEvent),
+}
+
 /// Erased event transport behind [`UiWaker`]: delivers one shell user
 /// event to the host event loop and reports whether delivery succeeded
 /// (`false` = loop gone; callers roll back per the method contracts).
-/// The winit constructor wraps `EventLoopProxy::send_event`; the GPUI
-/// spike wraps a channel whose receiver feeds a main-thread listener
-/// task (GPUI's `AsyncApp` is `!Send`/`!Sync`, so it cannot be captured
-/// by a sender called from CEF threads directly).
+/// The GPUI host wraps a channel whose receiver feeds a main-thread
+/// listener task (GPUI's `AsyncApp` is `!Send`/`!Sync`, so it cannot be
+/// captured by a sender called from CEF threads directly).
 pub type WakeSender = Arc<dyn Fn(UserEvent) -> bool + Send + Sync>;
 
 /// Waker and shortcut dispatcher handed to the engine.
@@ -121,23 +133,8 @@ pub struct UiWaker {
 }
 
 impl UiWaker {
-    pub fn new(proxy: EventLoopProxy<UserEvent>, shutting_down: Arc<AtomicBool>) -> Self {
-        // `EventLoopProxy` is `Send` but not `Sync`; the mutex allows
-        // native engine callbacks to share one waker across threads.
-        let proxy = Arc::new(Mutex::new(proxy));
-        let sender: WakeSender = Arc::new(move |event| {
-            let result = match proxy.lock() {
-                Ok(proxy) => proxy.send_event(event),
-                Err(poisoned) => poisoned.into_inner().send_event(event),
-            };
-            result.is_ok()
-        });
-        Self::with_sender(sender, shutting_down)
-    }
-
-    /// Build a waker over a custom transport (the GPUI spike's channel
-    /// sender). Delivery and failure semantics match [`UiWaker::new`]:
-    /// `send` logs failures unless `shutting_down` is set.
+    /// Build a waker over a custom transport (the GPUI host's channel
+    /// sender): `send` logs failures unless `shutting_down` is set.
     pub fn with_sender(sender: WakeSender, shutting_down: Arc<AtomicBool>) -> Self {
         Self {
             sender,
@@ -462,12 +459,6 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(window: Rc<Window>, waker: &UiWaker) -> Result<Self, String> {
-        cef::CefEngine::new(window, waker.clone())
-            .map(|inner| Self { inner })
-            .map_err(|error| format!("CEF could not start: {error}"))
-    }
-
     pub fn with_parent_hwnd(parent_hwnd: isize, waker: &UiWaker) -> Result<Self, String> {
         cef::CefEngine::with_parent_hwnd(parent_hwnd, waker.clone())
             .map(|inner| Self { inner })
@@ -553,12 +544,6 @@ impl Engine {
 
     pub fn set_zoom_active(&mut self, level: f64) {
         self.inner.set_zoom_active(level);
-    }
-
-    /// Start an OS window drag on the parent window via winit's own
-    /// posted-caption path (see `ui::titlebar::start_window_drag`).
-    pub fn parent_window_drag(&self) -> Result<(), String> {
-        self.inner.drag_parent_window()
     }
 
     pub fn print_active(&mut self) -> bool {
@@ -675,7 +660,7 @@ impl Engine {
         self.inner.reload_tab(tab_id);
     }
 
-    /// Answer a pending custom JS dialog. Called on the winit thread; the
+    /// Answer a pending custom JS dialog. Called on the shell thread; the
     /// CEF callback continuation runs on CEF's UI thread via a posted task.
     pub fn answer_js_dialog(
         &mut self,
@@ -688,20 +673,12 @@ impl Engine {
             .answer_js_dialog(request_id, tab_id, success, user_input);
     }
 
-    pub fn paint_active_content(&mut self, ui: &mut Ui, content_rect: egui::Rect) {
-        self.inner.paint_active_content(ui, content_rect);
-    }
-
     pub fn on_address_submitted(&mut self) {
         self.inner.on_address_submitted();
     }
 
-    pub fn sync_focus_from_egui(&mut self, ctx: &egui::Context) {
-        self.inner.sync_focus_from_egui(ctx);
-    }
-
-    /// Host-focus seam for shells without winit/egui focus events
-    /// (the GPUI spike): `window_focused` is the effective focus
+    /// Host-focus seam for the GPUI host (no winit/egui focus events):
+    /// `window_focused` is the effective focus
     /// (parent window foreground, incl. a CEF child holding OS
     /// focus) and `chrome_focused` says whether shell chrome holds
     /// the keyboard. See `CefEngine::host_focus_changed`.
@@ -717,7 +694,7 @@ impl Engine {
     }
 
     /// Move OS keyboard focus to the shell window (see CEF impl). Called on
-    /// the winit thread when a JS dialog opens.
+    /// the shell thread when a JS dialog opens.
     pub fn focus_shell(&self) {
         self.inner.focus_shell();
     }
@@ -735,7 +712,7 @@ impl Engine {
         self.inner.answer_context_menu(request_id, tab_id, command);
     }
 
-    /// Answer a pending permission prompt. Called on the winit thread;
+    /// Answer a pending permission prompt. Called on the shell thread;
     /// the CEF continuation runs on CEF's UI thread via a posted task.
     pub fn answer_permission_prompt(
         &mut self,
@@ -747,29 +724,12 @@ impl Engine {
         self.inner
             .answer_permission_prompt(request_id, tab_id, allowed, requested_permissions);
     }
-
-    /// Route a winit window event; returns true when the page content area
-    /// took keyboard focus from egui.
-    pub fn handle_window_event(&mut self, event: &WindowEvent, egui: &mut EguiGlow) -> bool {
-        self.inner.handle_window_event(event, egui)
-    }
-
-    pub fn sync_ime(&mut self, egui_allow_ime: bool) {
-        self.inner.sync_ime(egui_allow_ime);
-    }
-
-    pub fn update_cursor(&mut self, egui_cursor: egui::CursorIcon) {
-        self.inner.update_cursor(egui_cursor);
-    }
-
-    pub fn set_window_title(&mut self, title: &str) {
-        self.inner.set_window_title(title);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn permission_names_decodes_known_bits_only() {

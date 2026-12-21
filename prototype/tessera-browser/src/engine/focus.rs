@@ -1,9 +1,9 @@
-//! Explicit keyboard/IME ownership between the egui chrome (`Chrome`) and the
+//! Explicit keyboard/IME ownership between the GPUI chrome (`Chrome`) and the
 //! active CEF page (`Page`).
 //!
 //! A page only receives keyboard and IME input when all three conditions hold:
 //! the window has OS focus, the user's last deliberate owner is `Page`, and no
-//! egui widget currently owns keyboard focus.
+//! chrome widget currently owns keyboard focus.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusOwner {
@@ -15,7 +15,7 @@ pub enum FocusOwner {
 pub struct FocusState {
     owner: FocusOwner,
     window_focused: bool,
-    egui_focus: bool,
+    chrome_focus: bool,
 }
 
 impl FocusState {
@@ -23,7 +23,7 @@ impl FocusState {
         Self {
             owner: FocusOwner::Chrome,
             window_focused: false,
-            egui_focus: false,
+            chrome_focus: false,
         }
     }
 
@@ -33,7 +33,7 @@ impl FocusState {
     }
 
     pub const fn effective_owner(&self) -> FocusOwner {
-        if self.window_focused && !self.egui_focus && matches!(self.owner, FocusOwner::Page) {
+        if self.window_focused && !self.chrome_focus && matches!(self.owner, FocusOwner::Page) {
             FocusOwner::Page
         } else {
             FocusOwner::Chrome
@@ -44,8 +44,9 @@ impl FocusState {
         matches!(self.effective_owner(), FocusOwner::Page)
     }
 
-    pub const fn egui_has_focus(&self) -> bool {
-        self.egui_focus
+    #[cfg(test)]
+    pub const fn chrome_has_focus(&self) -> bool {
+        self.chrome_focus
     }
 
     pub fn on_window_focus(&mut self, focused: bool) {
@@ -53,59 +54,57 @@ impl FocusState {
     }
 
     /// A press inside the page content area explicitly hands keyboard ownership
-    /// to the page and surrenders any egui widget focus.
+    /// to the page and surrenders any chrome widget focus.
     pub fn on_page_click(&mut self) {
         self.owner = FocusOwner::Page;
-        self.egui_focus = false;
+        self.chrome_focus = false;
     }
 
-    /// Any egui widget focus (address bar or any other focusable chrome widget)
-    /// takes ownership away from the page while it lasts. Losing egui focus does
+    /// Any chrome widget focus (address bar or any other focusable chrome widget)
+    /// takes ownership away from the page while it lasts. Losing chrome focus does
     /// not by itself hand ownership back; a page click, tab switch, or submitted
     /// address bar entry does that explicitly.
-    pub fn on_egui_focus(&mut self, focused: bool) {
-        self.egui_focus = focused;
+    pub fn on_chrome_focus(&mut self, focused: bool) {
+        self.chrome_focus = focused;
         if focused {
             self.owner = FocusOwner::Chrome;
         }
     }
 
-    /// Host-focus seam for shells without winit/egui focus events
-    /// (the GPUI spike): feed the effective window focus and
-    /// whether chrome holds keyboard focus in one call. Mirrors
-    /// the egui host's paired `on_window_focus` (winit event,
-    /// foreground-adjusted) and `on_egui_focus` (egui memory)
-    /// updates; the caller decides both values.
+    /// Host-focus seam for the GPUI host (which has no winit/egui focus
+    /// events of its own): feed the effective window focus and whether
+    /// chrome holds keyboard focus in one call; the caller decides
+    /// both values.
     pub fn apply_host_focus(&mut self, window_focused: bool, chrome_focused: bool) {
         self.on_window_focus(window_focused);
-        self.on_egui_focus(chrome_focused);
+        self.on_chrome_focus(chrome_focused);
     }
 
     #[cfg(test)]
     pub fn on_address_bar_focus(&mut self) {
-        self.on_egui_focus(true);
+        self.on_chrome_focus(true);
     }
 
-    /// Pressing Enter in the address bar surrenders egui focus and returns the
+    /// Pressing Enter in the address bar surrenders chrome focus and returns the
     /// keyboard to the page.
     pub fn on_address_submitted(&mut self) {
         self.owner = FocusOwner::Page;
-        self.egui_focus = false;
+        self.chrome_focus = false;
     }
 
-    /// A shell JS dialog (prompt) that took egui focus was dismissed:
+    /// A shell JS dialog (prompt) that took chrome focus was dismissed:
     /// hand keyboard ownership explicitly back to the page, mirroring an
     /// address-bar submit. Without this, typing after a `prompt()` goes
     /// nowhere until the user clicks the page.
     pub fn on_dialog_dismissed(&mut self) {
         self.owner = FocusOwner::Page;
-        self.egui_focus = false;
+        self.chrome_focus = false;
     }
 
     /// Switching tabs hides/unfocuses the old page and focuses the new one.
     pub fn on_tab_switch(&mut self) {
         self.owner = FocusOwner::Page;
-        self.egui_focus = false;
+        self.chrome_focus = false;
     }
 }
 
@@ -145,10 +144,10 @@ mod tests {
 
         focus.on_address_bar_focus();
         assert_eq!(focus.owner(), FocusOwner::Chrome);
-        assert!(focus.egui_has_focus());
+        assert!(focus.chrome_has_focus());
         assert!(!focus.page_has_keyboard());
 
-        focus.on_egui_focus(false);
+        focus.on_chrome_focus(false);
         assert!(
             !focus.page_has_keyboard(),
             "owner must be handed back explicitly"
@@ -164,7 +163,7 @@ mod tests {
 
         focus.on_page_click();
         assert_eq!(focus.owner(), FocusOwner::Page);
-        assert!(!focus.egui_has_focus());
+        assert!(!focus.chrome_has_focus());
         assert!(focus.page_has_keyboard());
     }
 
@@ -175,12 +174,12 @@ mod tests {
         focus.on_address_bar_focus();
         focus.on_address_submitted();
         assert_eq!(focus.owner(), FocusOwner::Page);
-        assert!(!focus.egui_has_focus());
+        assert!(!focus.chrome_has_focus());
         assert!(focus.page_has_keyboard());
     }
 
     #[test]
-    fn tab_switch_clears_egui_focus_and_focuses_new_page() {
+    fn tab_switch_clears_chrome_focus_and_focuses_new_page() {
         let mut focus = FocusState::new();
         focus.on_window_focus(true);
         focus.on_address_bar_focus();
@@ -188,7 +187,7 @@ mod tests {
 
         focus.on_tab_switch();
         assert_eq!(focus.owner(), FocusOwner::Page);
-        assert!(!focus.egui_has_focus());
+        assert!(!focus.chrome_has_focus());
         assert!(focus.page_has_keyboard());
     }
 
@@ -197,8 +196,8 @@ mod tests {
         let mut focus = FocusState::new();
         focus.on_window_focus(true);
         focus.on_page_click();
-        // prompt() takes egui focus...
-        focus.on_egui_focus(true);
+        // prompt() takes chrome focus...
+        focus.on_chrome_focus(true);
         assert!(!focus.page_has_keyboard());
         // ...and dismissing it hands the keyboard back explicitly.
         focus.on_dialog_dismissed();
@@ -238,15 +237,15 @@ mod tests {
     }
 
     #[test]
-    fn any_egui_focus_blocks_page_keyboard_until_explicit_return() {
+    fn any_chrome_focus_blocks_page_keyboard_until_explicit_return() {
         let mut focus = FocusState::new();
         focus.on_window_focus(true);
         focus.on_page_click();
-        focus.on_egui_focus(true);
+        focus.on_chrome_focus(true);
         assert!(!focus.page_has_keyboard());
         assert_eq!(focus.owner(), FocusOwner::Chrome);
 
-        focus.on_egui_focus(false);
+        focus.on_chrome_focus(false);
         assert!(!focus.page_has_keyboard());
         assert_eq!(focus.effective_owner(), FocusOwner::Chrome);
     }

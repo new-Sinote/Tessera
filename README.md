@@ -68,7 +68,7 @@ Screenshots from the Phase 2 verification run are in [`docs/prototype/screenshot
 
 - **Sandbox:** ON in the bundled layout (`bootstrap.exe` + client DLL; child command lines verified free of `--no-sandbox`). Plain `--no-default-features` builds run unsandboxed as an escape hatch — prefer the bundle.
 - **GPU:** hardware compositing by default; `--disable-gpu` only with `TESSERA_DISABLE_GPU=1`. Verified on the dev machine only.
-- **Native child windows:** page content is a real child HWND, so egui overlays/tooltips/menus cannot cover it. JS dialogs hide the child while open (focus handed back explicitly).
+- **Native child windows:** page content is a real child HWND, so shell overlays/tooltips/menus cannot cover it. JS dialogs hide the child while open (focus handed back explicitly).
 - **Accessibility:** no page AccessKit tree (version skew); shell controls lack full Tab traversal/focus rings; no Narrator test was run.
 - **IME / high-DPI:** real IME composition and 150% scaling were not verified for the CEF build.
 - **Media/DRM:** no Widevine (no `widevinecdm` in the CEF distribution; licensing path open — see `docs/research/TESSERA_IMPLEMENTATION_LIST.md`). Open codecs only: VP9/AV1/Opus/WebM as CEF provides (D2 — we do not build Chromium). H.264/AAC decoder strings exist in the pinned `libcef.dll`, but live decode is **unverified** (result channels failed in this build; see `docs/research/G2_CODEC_VERIFICATION.md`) — treat H.264/AAC playback as unsupported until measured.
@@ -79,37 +79,37 @@ Screenshots from the Phase 2 verification run are in [`docs/prototype/screenshot
 
 ## Verification
 
-Gate (run from `prototype/tessera-browser` with the MSVC environment loaded and proxy variables cleared):
+Gate (run from both crates with the MSVC environment loaded and proxy variables cleared):
 
 | Check | Result |
 | --- | --- |
-| `cargo fmt --check` | Passed, exit 0 |
-| `cargo clippy --offline --all-targets -- -D warnings` | Passed, exit 0 |
-| `cargo test --offline` | **102 passed, 0 failed** |
-| `cargo build --offline --release` | Passed |
+| `cargo fmt --check` | Passed, exit 0 (both crates) |
+| `cargo clippy --offline --all-targets -- -D warnings` | Passed, exit 0 (both crates) |
+| `cargo test --offline` | **tessera-browser: 140 passed · tessera-gpui: 53 passed**, 0 failed |
+| `cargo build --offline --release` | Passed (plain bin + `--features sandbox` cdylib) |
 | Live isolated-profile runs | Split renders + survives relaunch; force-kill leaves `clean_exit=0` and relaunch recovers the session; clean exit sets `clean_exit=1` and rotates backups; schema migrates to v4; release bundle launches and exits cleanly |
 
-- **Executable:** `docs/prototype/bin/tessera_browser.exe` (bootstrap) + `tessera_browser.dll` client + CEF runtime beside it (~443 MB total; gitignored — rebuild with `cargo build --release` + `docs/prototype/bundle-sandbox.ps1 -Release`, then copy `target/bundled-release/*` into `bin/`).
+- **Executable:** `tessera_gpui.exe` (CEF bootstrap) + `tessera_gpui.dll` client + CEF runtime beside it (~443 MB total; gitignored — rebuild in `prototype/tessera-gpui` with `cargo build --offline --release --features sandbox --lib` + `docs/prototype/bundle-sandbox.ps1 -Release -SourceRoot .\prototype\tessera-gpui -DllName tessera_gpui.dll -ExeName tessera_gpui.exe`).
 - **History:** Phase 2 evidence in [Development Report](docs/prototype/DEVELOPMENT_REPORT.md); R0–R6 evidence in git commits and `docs/prototype/CEF_HANDLER_PROBES.md`.
 
 ## How it works
 
-The browser is a single Cargo package (`prototype/tessera-browser`): egui shell + CEF engine.
+The browser is two Cargo packages: the GPUI shell (`prototype/tessera-gpui`, production shell since the egui retirement of 2026-12-21) and the shared core/engine library (`prototype/tessera-browser`).
 
 ```mermaid
 flowchart TD
-    MAIN["main.rs - winit 0.30.13 event loop<br/>glutin WindowGl + EguiGlow"] --> UI["ui + theme - egui 0.38.1 / glow<br/>Pure Black chrome, internal pages"]
-    MAIN --> ENGINE["engine - CEF 158.1.1<br/>windowed child HWND per tab"]
-    UI --> CORE["core - Spaces, tabs, history,<br/>omnibox parsing, settings, vault"]
+    MAIN["tessera-gpui - GPUI Kit shell<br/>Zen chrome, internal pages"] --> ENGINE["engine - CEF 158.1.1<br/>windowed child HWND per tab"]
+    MAIN --> CORE["core - Spaces, tabs, history,<br/>omnibox parsing, settings, vault"]
     ENGINE -->|"title / URL / navigations"| CORE
-    UI -->|"navigation commands"| ENGINE
-    ENGINE -->|"native child window<br/>over content rect"| UI
+    MAIN -->|"navigation commands"| ENGINE
+    ENGINE -->|"native child window<br/>over content rect"| MAIN
     CORE --> STORE["%APPDATA%/Tessera/profile.db<br/>SQLite WAL, schema v4"]
     CORE --> SETTINGS["%APPDATA%/Tessera/settings.json<br/>schema v2, atomic write"]
-    UI --> PLATFORM["platform - paths, single-instance"]
+    MAIN --> PLATFORM["platform - paths, single-instance"]
+    ENGINE -.->|"UserEvent channel"| MAIN
 ```
 
-- **One window, two surfaces:** egui_glow paints the chrome and internal pages on a glutin-created GL context; CEF renders each web tab in its own native child HWND over the content rect (CEF runs its own UI thread and helper processes). Split view subdivides the content rect into per-pane child windows.
+- **One window, two surfaces:** the GPUI shell paints the chrome and internal pages; CEF renders each web tab in its own native child HWND over the content rect (CEF runs its own UI thread and helper processes). Split view subdivides the content rect into per-pane child windows.
 - **Engine/session sync:** Omnibox submissions and Back/Forward are reconciled into CEF before painting; CEF URL/title/navigation events sync back without duplicating history or overwriting a freshly submitted URL (navigation ownership — see `MISTAKES.md` entries 30–39 and 53).
 - **Input routing:** pointer/wheel/keyboard input goes to the CEF child window natively; shell shortcuts pressed while the page has focus are forwarded by CEF's keyboard handler to the shell; clicking the omnibox returns focus to chrome, clicking the page returns it to content.
 - **Privacy enforcement points:** resource handler (adblock + third-party-cookie filter), `OnBeforeBrowse` (scheme allowlist + HTTPS-first), load handler (fingerprinting reduction), permission handler (persisted, Space-scoped decisions), request handler (cert errors hard-blocked; vault-backed HTTP auth).
@@ -129,7 +129,7 @@ flowchart TD
 | | |
 | --- | --- |
 | **OS (tested)** | Windows 11 Pro, build 26300, x64. Windows 10 22H2 is planned and untested. |
-| **Runtime (prebuilt exe)** | Windows with a working OpenGL display stack for the egui shell `glow` context, plus the CEF runtime files beside the exe. Network access is needed only for web pages. |
+| **Runtime (prebuilt exe)** | Windows with a working GPU display stack (Direct3D 11 for GPUI), plus the CEF runtime files beside the exe. Network access is needed only for web pages. |
 | **Build from source** | Rust `rust-version = "1.95"` or newer (verified with 1.100.1), Cargo, MSVC toolchain on Windows (load `vcvars64.bat`; CEF's wrapper builds with CMake). Release build takes ~1–3 minutes on this host. Fonts and icons are embedded. |
 | **Tested on** | One Windows 11 machine at 100% scaling. High-DPI, Windows 10, multi-monitor drag and snap layouts untested. |
 
@@ -141,13 +141,13 @@ Bundled (sandboxed) — recommended:
 cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set' |
   ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] } }
 $env:HTTP_PROXY=$null; $env:HTTPS_PROXY=$null; $env:ALL_PROXY=$null   # + lowercase variants
-cd prototype\tessera-browser
-cargo build --offline --release
-powershell -File ..\..\docs\prototype\bundle-sandbox.ps1 -Release
-.\target\bundled-release\tessera_browser.exe
+cd prototype\tessera-gpui
+cargo build --offline --release --features sandbox --lib
+powershell -File ..\..\docs\prototype\bundle-sandbox.ps1 -Release -SourceRoot .\prototype\tessera-gpui -DllName tessera_gpui.dll -ExeName tessera_gpui.exe
+.\target\bundled-release\tessera_gpui.exe
 ```
 
-Plain (unsandboxed escape hatch): `cargo build --offline --no-default-features`, then run `target\debug\tessera_browser.exe`. Or use the delivered bundle: `docs\prototype\bin\tessera_browser.exe`.
+Plain (unsandboxed escape hatch): in `prototype\tessera-gpui`, `cargo build --offline --release`, then run `target\release\tessera-gpui-spike.exe`.
 
 `target/` is git-ignored. `docs/prototype/bin/` holds a local copy of the release bundle (gitignored; `libcef.dll` alone exceeds GitHub's file limit).
 
@@ -168,18 +168,18 @@ continue/
 │       ├── bin/                      # delivered release bundle (gitignored)
 │       └── screenshots/              # Phase 2 captures
 ├── prototype/
-│   └── tessera-browser/
+│   ├── tessera-gpui/                 # production GPUI shell (Zen chrome)
+│   │   ├── Cargo.toml / Cargo.lock
+│   │   └── src/                      # lib.rs run + RunWinMain, main.rs, shell.rs, theme.rs
+│   └── tessera-browser/              # shared core/engine library (rlib)
 │       ├── Cargo.toml / Cargo.lock
 │       ├── assets/fonts/             # Geist TTFs + OFL.txt + LICENSE.txt
 │       ├── tests/fixtures/           # local interaction test page (E2E harness)
 │       └── src/
-│           ├── main.rs / app.rs / lib.rs
-│           ├── gl_context.rs         # glutin GL context/window surface for the shell
-│           ├── theme.rs              # Pure Black tokens, metrics, Geist setup, tests
+│           ├── lib.rs                # core + engine + platform (no shell)
 │           ├── core/                 # tabs, Spaces, history, settings, storage (SQLite), vault (DPAPI/Hello)
-│           ├── engine/               # CEF backend, focus, geometry, repaint
-│           ├── platform/             # app-data paths, single-instance, OS info
-│           └── ui/                   # titlebar, tabs, sidebar, toolbar, content pages, widgets
+│           ├── engine/               # CEF backend + focus state
+│           └── platform/             # app-data paths, single-instance, OS info
 ├── .opencode/                         # project-local agent configuration and skills
 ├── AGENTS.md / RUST_AGENT_RESOURCES.md / ANTI_SLOP_WEBSITES.md
 └── README.md
@@ -223,7 +223,7 @@ Claims carry evidence labels: **Verified** (measured on real hardware by this pr
 It is a working multi-feature prototype: it loads and renders web pages through CEF inside a custom Rust shell, with real storage, privacy enforcement, memory management and credentials. It is not yet a daily-driver replacement — form autofill, WebAuthn, extensions, DRM streaming, installer/updater and screen-reader support are incomplete (see [Known limits](#known-limits)).
 
 **What happens if I type a URL or search?**
-Internal `tessera://` addresses open egui pages. Web addresses, bare domains and search queries load in the active tab's CEF child window (searches open a DuckDuckGo search URL). With HTTPS-first on (default), `http://` page addresses upgrade to `https://` before loading.
+Internal `tessera://` addresses open GPUI shell pages. Web addresses, bare domains and search queries load in the active tab's CEF child window (searches open a DuckDuckGo search URL). With HTTPS-first on (default), `http://` page addresses upgrade to `https://` before loading.
 
 **Does it secretly use WebView2, Gecko or WebKit?**
 No. This build links only CEF as its web engine, chosen explicitly by the user on 2026-12-18 when Servo was removed (see the [Engine decision record](docs/prototype/ENGINE_COMPARISON.md)). Servo and WebView2 backends are gone; passing `--engine=servo` or `--engine=webview2` fails with an explicit removal error.
@@ -247,7 +247,7 @@ Not yet. A bounded, permission-reviewed runtime would need a feasibility spike a
 Third-party password-manager extensions cannot run in Tessera because there is no extension runtime. Use Tessera's built-in vault instead (DPAPI-sealed, Windows Hello-gated; Settings → Privacy → Saved sign-ins) and import your existing vault's CSV export — Chrome, Edge, Firefox, Bitwarden and 1Password CSV formats are detected automatically, and non-login items (notes, cards) are skipped. Clear the plaintext CSV from your clipboard/downloads afterwards.
 
 **Who made the fonts and icons?**
-Geist by The Geist Project Authors / Vercel under SIL OFL 1.1 (`assets/fonts/OFL.txt`, `LICENSE.txt`). Icons are Lucide via `egui-lucide` under ISC (Feather-derived icons MIT).
+Geist by The Geist Project Authors / Vercel under SIL OFL 1.1 (`assets/fonts/OFL.txt`, `LICENSE.txt`). Icons are Lucide (embedded SVGs in the GPUI shell) under ISC (Feather-derived icons MIT).
 
 ## Licensing
 
@@ -256,6 +256,6 @@ Tessera's own code and documentation are licensed under the **Apache License 2.0
 - **CEF (Chromium Embedded Framework)** - BSD-3-Clause terms for CEF itself; Chromium runtime components keep their upstream licences. Linked as the `cef` crate dependency (CEF 158.0.7 binary distribution).
 - **adblock-rust** - Mozilla Public License 2.0, linked unmodified; bundled EasyList snapshot under its own terms.
 - **Geist fonts** - SIL Open Font License 1.1 (`prototype/tessera-browser/assets/fonts/OFL.txt`, `LICENSE.txt`).
-- **Lucide icons** via `egui-lucide` - ISC; Feather-derived icons MIT.
+- **Lucide icons** (embedded SVGs) - ISC; Feather-derived icons MIT.
 - **Other Rust dependencies** - exact versions and licences are pinned in `Cargo.lock`; see [`NOTICE`](NOTICE) for the principal components.
 - **Research and competitor names** - cited for analysis only; trademarks belong to their respective owners.

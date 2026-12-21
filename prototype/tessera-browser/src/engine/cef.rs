@@ -1,7 +1,7 @@
 //! CEF (Chromium Embedded Framework) backend for Tessera.
 //!
 //! Each web tab owns one windowed CEF browser created as a child HWND of the
-//! winit window. CEF runs a separate UI thread (`multi_threaded_message_loop`)
+//! GPUI host window. CEF runs a separate UI thread (`multi_threaded_message_loop`)
 //! and its own renderer/GPU helper processes, so all browser wrapper objects
 //! stay on that UI thread. Shell state shared with CEF callbacks is plain
 //! `Send` data behind a mutex.
@@ -26,25 +26,18 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use cef::*;
-use egui::{Align2, Color32, CornerRadius, FontId, Rect as EguiRect, Ui};
-use egui_glow::EguiGlow;
 use url::Url;
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetForegroundWindow};
-use winit::event::WindowEvent;
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::Window;
+use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 #[cfg(test)]
 use super::cef_state::ModalKind;
 use super::cef_state::ModalOwner;
 use super::focus::FocusState;
-use super::geometry::ViewportGeometry;
 use super::ActiveViewState;
 use super::{same_url, UiWaker};
 
@@ -402,7 +395,6 @@ pub type PaneSpec = (u64, (i32, i32, i32, i32), bool);
 
 /// The CEF windowed backend.
 pub struct CefEngine {
-    window: Option<Rc<Window>>,
     parent_hwnd: isize,
     waker: UiWaker,
     tabs: HashMap<u64, CefTab>,
@@ -417,12 +409,9 @@ pub struct CefEngine {
     pending_expected_urls: Vec<(u64, String)>,
     active_tab: Option<u64>,
     /// Latest pane rects from the shell (R4b), physical pixels.
-    /// The focused pane is painted through `paint_active_content`;
-    /// absent entries mean "use the full content rect" (no split).
+    /// Absent entries mean "use the full content rect" (no split).
     pane_bounds: HashMap<u64, (i32, i32, i32, i32)>,
     focus: FocusState,
-    window_title: String,
-    last_focus_epoch: u64,
     shutting_down: bool,
     /// Engine-owned state (F16): created once in `new` and cloned
     /// into every handler and task; see `cef_state` docs.
@@ -440,27 +429,12 @@ pub(crate) fn validate_parent_hwnd(parent_hwnd: isize) -> Result<(), String> {
 }
 
 impl CefEngine {
-    pub fn new(window: Rc<Window>, waker: UiWaker) -> Result<Self, String> {
-        let handle = window
-            .window_handle()
-            .map_err(|error| format!("window handle unavailable: {error}"))?;
-        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-            return Err("CEF requires a Win32 window".to_owned());
-        };
-        Self::new_inner(win32.hwnd.get(), waker, Some(window))
-    }
-
-    /// Construct against a raw parent HWND (GPUI host); no winit window is
-    /// retained, so redraw/title/drag calls become no-ops.
+    /// Construct against the GPUI host's raw parent HWND.
     pub fn with_parent_hwnd(parent_hwnd: isize, waker: UiWaker) -> Result<Self, String> {
-        Self::new_inner(parent_hwnd, waker, None)
+        Self::new_inner(parent_hwnd, waker)
     }
 
-    fn new_inner(
-        parent_hwnd: isize,
-        waker: UiWaker,
-        window: Option<Rc<Window>>,
-    ) -> Result<Self, String> {
+    fn new_inner(parent_hwnd: isize, waker: UiWaker) -> Result<Self, String> {
         validate_parent_hwnd(parent_hwnd)?;
         let state = Arc::new(super::cef_state::CefState::default());
         ensure_initialized(&state)?;
@@ -473,7 +447,6 @@ impl CefEngine {
             );
         }
         Ok(Self {
-            window,
             parent_hwnd,
             waker,
             tabs: HashMap::new(),
@@ -483,8 +456,6 @@ impl CefEngine {
             active_tab: None,
             pane_bounds: HashMap::new(),
             focus: FocusState::new(),
-            window_title: "Tessera".to_owned(),
-            last_focus_epoch: 0,
             shutting_down: false,
             state,
         })
@@ -544,19 +515,6 @@ impl CefEngine {
         }
     }
 
-    /// OS window drag for the parent window through winit itself
-    /// (posted `WM_NCLBUTTONDOWN/HTCAPTION` with winit's dragging
-    /// guard). Must be called on the creating (winit) thread — the
-    /// titlebar runs there.
-    pub fn drag_parent_window(&self) -> Result<(), String> {
-        let Some(window) = &self.window else {
-            return Err("no winit parent window to drag".to_owned());
-        };
-        window
-            .drag_window()
-            .map_err(|err| format!("window drag failed: {err}"))
-    }
-
     pub fn display_version(&self) -> String {
         CEF_DISPLAY_VERSION.to_owned()
     }
@@ -567,11 +525,9 @@ impl CefEngine {
 
     pub fn spin(&mut self) {}
 
-    fn request_redraw(&self) {
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
-    }
+    /// No-op seam kept for the many engine call sites: the GPUI host
+    /// repaints on its own frame schedule and needs no wake-up here.
+    fn request_redraw(&self) {}
 
     pub fn on_engine_wake(&mut self) {
         self.request_redraw();
@@ -727,11 +683,6 @@ impl CefEngine {
             focus.on_tab_switch();
             self.focus = focus;
             self.active_tab = active_id;
-            let epoch = active_id
-                .and_then(|id| self.tabs.get(&id))
-                .map(|tab| lock_state(&tab.shared).focus_epoch)
-                .unwrap_or(0);
-            self.last_focus_epoch = epoch;
             changed = true;
         }
 
@@ -1336,107 +1287,6 @@ impl CefEngine {
         open
     }
 
-    pub fn paint_active_content(&mut self, ui: &mut Ui, content_rect: EguiRect) {
-        let painter = ui.painter().clone();
-        painter.rect_filled(content_rect, CornerRadius::ZERO, Color32::BLACK);
-        let ppp = ui.ctx().pixels_per_point();
-        let viewport = ViewportGeometry::from_points(
-            content_rect.min.x,
-            content_rect.min.y,
-            content_rect.width(),
-            content_rect.height(),
-            ppp,
-        );
-        let Some(viewport) = viewport else {
-            return;
-        };
-        let Some(tab_id) = self.active_tab else {
-            painter.text(
-                content_rect.center(),
-                Align2::CENTER_CENTER,
-                "No page",
-                FontId::proportional(20.0),
-                Color32::from_rgb(140, 140, 140),
-            );
-            return;
-        };
-        let Some(shared) = self.tabs.get(&tab_id).map(|tab| Arc::clone(&tab.shared)) else {
-            painter.text(
-                content_rect.center(),
-                Align2::CENTER_CENTER,
-                "Could not open this address",
-                FontId::proportional(18.0),
-                Color32::from_rgb(140, 140, 140),
-            );
-            return;
-        };
-
-        // R4b: when splitting, the focused pane occupies only its
-        // sub-rect (recorded by reconcile); paint the error/loading
-        // text inside that sub-rect and size the child to it. The
-        // pixels-per-point conversion above already produced physical
-        // pixels for the full rect; pane bounds are physical too.
-        let pane_rect = self
-            .pane_bounds
-            .get(&tab_id)
-            .and_then(|(x, y, w, h)| {
-                if *w > 0 && *h > 0 {
-                    Some(EguiRect::from_min_size(
-                        egui::Pos2::new(*x as f32 / ppp.max(0.01), *y as f32 / ppp.max(0.01)),
-                        egui::Vec2::new(*w as f32 / ppp.max(0.01), *h as f32 / ppp.max(0.01)),
-                    ))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(content_rect);
-        let bounds = self.pane_bounds.get(&tab_id).copied().unwrap_or((
-            viewport.left_px.round() as i32,
-            viewport.top_px.round() as i32,
-            viewport.width_px as i32,
-            viewport.height_px as i32,
-        ));
-        {
-            let mut state = lock_state(&shared);
-            state.bounds = Some(bounds);
-        }
-        self.request_ready_applies();
-
-        let (created, error, create_error) = {
-            let state = lock_state(&shared);
-            (
-                state.created,
-                state.error.clone(),
-                state.create_error.clone(),
-            )
-        };
-        if let Some(reason) = create_error {
-            painter.text(
-                pane_rect.center(),
-                Align2::CENTER_CENTER,
-                format!("Could not create page: {reason}"),
-                FontId::proportional(18.0),
-                Color32::from_rgb(170, 170, 170),
-            );
-        } else if let Some(reason) = error {
-            painter.text(
-                pane_rect.center(),
-                Align2::CENTER_CENTER,
-                format!("Could not load page: {reason}"),
-                FontId::proportional(18.0),
-                Color32::from_rgb(170, 170, 170),
-            );
-        } else if !created {
-            painter.text(
-                pane_rect.center(),
-                Align2::CENTER_CENTER,
-                "Starting CEF...",
-                FontId::proportional(18.0),
-                Color32::from_rgb(140, 140, 140),
-            );
-        }
-    }
-
     pub fn on_address_submitted(&mut self) {
         let mut focus = self.focus;
         focus.on_address_submitted();
@@ -1447,16 +1297,16 @@ impl CefEngine {
         }
     }
 
-    /// Move OS keyboard focus to the winit parent window. Called on the
-    /// winit thread when a custom JS dialog opens: the CEF child still
-    /// holds focus while it is being hidden for the dialog, and keystrokes
-    /// (prompt typing, Enter/Esc) must reach egui, not the hidden child.
+    /// Move OS keyboard focus to the parent window. Called on the shell
+    /// thread when a custom JS dialog opens: the CEF child still holds
+    /// focus while it is being hidden for the dialog, and keystrokes
+    /// (prompt typing, Enter/Esc) must reach the shell, not the child.
     pub fn focus_shell(&self) {
         focus_parent_window(self.parent_hwnd);
     }
 
     /// Explicitly hand keyboard ownership back to the page after a shell
-    /// dialog (prompt) that took egui focus is dismissed.
+    /// dialog (prompt) that took chrome focus is dismissed.
     pub fn restore_page_focus(&mut self) {
         let mut focus = self.focus;
         focus.on_dialog_dismissed();
@@ -1466,62 +1316,13 @@ impl CefEngine {
         }
     }
 
-    pub fn sync_focus_from_egui(&mut self, ctx: &egui::Context) {
-        if self.handle_focus_epoch(ctx) {
-            self.request_redraw();
-        }
-        let has_egui_focus = ctx.memory(|memory| memory.focused()).is_some();
-        if self.focus.egui_has_focus() != has_egui_focus {
-            let was_page = self.focus.page_has_keyboard();
-            let mut focus = self.focus;
-            focus.on_egui_focus(has_egui_focus);
-            self.focus = focus;
-            if was_page && !self.focus.page_has_keyboard() {
-                focus_parent_window(self.parent_hwnd);
-            }
-            self.apply_page_focus();
-            self.request_redraw();
-        }
-    }
-
-    pub fn handle_window_event(&mut self, event: &WindowEvent, egui: &mut EguiGlow) -> bool {
-        if let WindowEvent::Focused(focused) = event {
-            // Winit reports the parent window as unfocused when OS keyboard
-            // focus moves to the CEF child HWND. The app window is still the
-            // foreground window in that case, so treat it as focused; only a
-            // real foreground change (for example Alt+Tab) clears focus.
-            // SAFETY: `GetForegroundWindow` takes no pointers and returns the
-            // current foreground top-level HWND or null.
-            let parent_is_foreground =
-                unsafe { GetForegroundWindow() == self.parent_hwnd as *mut core::ffi::c_void };
-            let effective = *focused || parent_is_foreground;
-            let mut focus = self.focus;
-            focus.on_window_focus(effective);
-            if focus != self.focus {
-                self.focus = focus;
-                self.apply_page_focus();
-                self.request_redraw();
-            }
-        }
-        if let Some(window) = &self.window {
-            let response = egui.on_window_event(window, event);
-            if response.repaint {
-                window.request_redraw();
-            }
-        }
-        false
-    }
-
-    /// Host-focus seam for shells without winit/egui focus events
-    /// (the GPUI spike): the caller supplies the effective window
-    /// focus (parent-is-foreground, including a CEF child holding
-    /// OS focus — the same computation `handle_window_event`
-    /// makes) and whether chrome holds keyboard focus. Updates
-    /// the shared focus state and reapplies page focus, mirroring
-    /// what `handle_window_event(Focused)` + `sync_focus_from_egui`
-    /// do for the egui host. Without this seam the GPUI host never
-    /// fed `window_focused`, so the page never received keyboard
-    /// focus through `apply_page_focus`.
+    /// Host-focus seam for the GPUI host (no winit/egui focus events of
+    /// its own): the caller supplies the effective window focus
+    /// (parent-is-foreground, including a CEF child holding OS focus)
+    /// and whether chrome holds keyboard focus. Updates the shared
+    /// focus state and reapplies page focus. Without this seam the
+    /// GPUI host never fed `window_focused`, so the page never
+    /// received keyboard focus through `apply_page_focus`.
     pub fn host_focus_changed(&mut self, window_focused: bool, chrome_focused: bool) {
         let mut focus = self.focus;
         focus.apply_host_focus(window_focused, chrome_focused);
@@ -1533,9 +1334,8 @@ impl CefEngine {
     }
 
     /// A press landed in the page content area: hand keyboard
-    /// ownership to the page (mirrors the focus-epoch path in
-    /// `handle_focus_epoch` for hosts that detect page clicks
-    /// outside CEF, e.g. the GPUI spike's foreground check).
+    /// ownership to the page (hosts detect the click outside CEF,
+    /// e.g. the GPUI host's foreground check).
     pub fn on_page_click(&mut self) {
         let mut focus = self.focus;
         focus.on_page_click();
@@ -1544,43 +1344,6 @@ impl CefEngine {
             self.apply_page_focus();
             self.request_redraw();
         }
-    }
-
-    pub fn sync_ime(&mut self, _egui_allow_ime: bool) {}
-
-    pub fn update_cursor(&mut self, _egui_cursor: egui::CursorIcon) {}
-
-    pub fn set_window_title(&mut self, title: &str) {
-        if self.window_title != title {
-            self.window_title.clear();
-            self.window_title.push_str(title);
-            if let Some(window) = &self.window {
-                window.set_title(title);
-            }
-        }
-    }
-
-    fn handle_focus_epoch(&mut self, ctx: &egui::Context) -> bool {
-        let Some(active_id) = self.active_tab else {
-            return false;
-        };
-        let Some(tab) = self.tabs.get(&active_id) else {
-            return false;
-        };
-        let epoch = lock_state(&tab.shared).focus_epoch;
-        if epoch == self.last_focus_epoch {
-            return false;
-        }
-        self.last_focus_epoch = epoch;
-        let mut focus = self.focus;
-        focus.on_page_click();
-        self.focus = focus;
-        ctx.memory_mut(|memory| {
-            memory.stop_text_input();
-            memory.surrender_focus(crate::ui::omnibox_id());
-        });
-        self.apply_page_focus();
-        true
     }
 
     fn apply_page_focus(&mut self) -> bool {

@@ -3,11 +3,9 @@
 //!
 //! All startup/hardening logic lives in the library's `run`
 //! (`src/lib.rs`), shared with the sandbox-bundle `RunWinMain`
-//! entry. The Zen-chrome shell itself is feature-complete against
-//! the egui parity surface (M0–M7); cutover of the shipping bundle
-//! from the egui entry to this shell's entry awaits the owner's
-//! review of the live build (M8, `docs/research/GPUI_UI_REPLICATION.md`
-//! §12) — the egui shell remains the production bundle until then.
+//! entry. This GPUI shell is the production shell since the egui
+//! retirement (owner decision, 2026-12-21; parity record in
+//! `docs/research/GPUI_UI_REPLICATION.md` §12).
 
 fn main() {
     let code = tessera_gpui::run(std::ptr::null_mut());

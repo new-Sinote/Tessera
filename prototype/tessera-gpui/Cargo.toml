@@ -2,7 +2,7 @@
 name = "tessera-gpui-spike"
 version = "0.1.0"
 edition = "2021"
-description = "Tessera GPUI Kit shell spike (isolated from the egui shell)"
+description = "Tessera GPUI shell (production shell; CEF sandbox bundle entry)"
 license = "Apache-2.0"
 publish = false
 
@@ -12,12 +12,13 @@ crate-type = ["cdylib", "rlib"]
 
 # Sandbox bundle build (`cargo build --release --features sandbox
 # --lib`): links the CEF sandbox wrapper and `tessera-browser`'s
-# sandbox feature (`no_sandbox = 0`), and suppresses the egui
-# shell's `RunWinMain` export (`gpui-shell`) so this crate's cdylib
-# exports exactly one entry. The plain binary is built without this
-# feature (`no_sandbox = 1`, direct launch, dev/escape hatch).
+# sandbox feature (`no_sandbox = 0`); this crate's cdylib exports
+# the bundle's single `RunWinMain`. The plain binary is built
+# without this feature (`no_sandbox = 1`, direct launch, dev/escape
+# hatch). This is the shipping bundle layout since the egui
+# retirement (2026-12-21).
 [features]
-sandbox = ["tessera-browser/sandbox", "tessera-browser/gpui-shell"]
+sandbox = ["tessera-browser/sandbox"]
 
 [dependencies]
 gpui-kit = "1.0.0"

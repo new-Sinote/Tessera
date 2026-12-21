@@ -1,11 +1,10 @@
 //! Tessera GPUI shell library: the Zen-chrome `BrowserShell` plus two
 //! entry points — [`run`] for the plain binary (`main.rs`, no sandbox)
 //! and the exported `RunWinMain` for the CEF sandbox bundle
-//! (`bootstrap.exe` + this crate's cdylib, M8). The bundle entry
-//! threads CEF's bootstrap `sandbox_info` into the shared engine
-//! exactly like the egui shell's `RunWinMain` in `tessera-browser`;
-//! the egui entry stays in-tree (and is the default bundle) until
-//! the owner reviews the live GPUI build for cutover.
+//! (`bootstrap.exe` + this crate's cdylib). This is the shipping
+//! shell and bundle entry since the egui retirement (2026-12-21);
+//! the bundle entry threads CEF's bootstrap `sandbox_info` into the
+//! shared engine in `tessera-browser`.
 
 pub mod assets;
 pub mod shell;
@@ -113,14 +112,12 @@ pub fn run(sandbox_info: *mut u8) -> i32 {
     0
 }
 
-/// CEF Windows sandbox bootstrap entry point for the GPUI bundle.
-/// Mirrors the egui shell's `RunWinMain` in
-/// `prototype/tessera-browser/src/lib.rs`: called by `bootstrap.exe`
-/// in every process it launches (browser and helpers);
-/// `sandbox_info` is bootstrap-owned and valid for the process
-/// lifetime. Only compiled under `--features sandbox`, which also
-/// turns the egui export off (`gpui-shell` feature) so the bundle
-/// DLL exports exactly one `RunWinMain`.
+/// CEF Windows sandbox bootstrap entry point for the GPUI bundle:
+/// called by `bootstrap.exe` in every process it launches (browser
+/// and helpers); `sandbox_info` is bootstrap-owned and valid for
+/// the process lifetime. Only compiled under `--features sandbox`;
+/// the bundle DLL exports exactly this one `RunWinMain` (the egui
+/// shell's entry was retired with the shell, 2026-12-21).
 ///
 /// # Safety
 /// Called by CEF's bootstrap with its documented argument/pointer

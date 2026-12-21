@@ -32,12 +32,14 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
 
 ## What exists now
 
-- **Shell:** raw `winit 0.30.13` + `egui 0.38.1`/`egui_glow 0.38.1` over a
-  glutin-created GL context. Tabs/Spaces with per-tab history, back/forward/
-  reload, shortcuts (`Ctrl+T/W/L/B/R`, `Ctrl+Tab`/`Ctrl+Shift+Tab`,
-  `Alt+Left/Right`, `F5`, `Esc`).
+- **Shell:** the GPUI (gpui-kit) shell in `prototype/tessera-gpui` —
+  Zen-chrome `BrowserShell` over the `tessera-browser` core/engine
+  library. The egui shell was **retired 2026-12-21** (owner decision;
+  source remains in git history). Tabs/Spaces with per-tab history,
+  back/forward/reload, shortcuts (`Ctrl+T/W/L/B/R`, `Ctrl+Tab`/
+  `Ctrl+Shift+Tab`, `Alt+Left/Right`, `F5`, `Esc`).
 - **Internal pages** (`tessera://newtab|settings|engine|bookmarks|history|
-  downloads|engine-pending`) are always egui-drawn, never sent to the engine.
+  downloads|engine-pending`) are always shell-drawn, never sent to the engine.
   Settings persist to `%APPDATA%\Tessera\settings.json` (schema v2, atomic
   write). Memory-saver is enforced (R4a discard/auto-archive). Privacy
   toggles are enforced (R3/R6: adblock, third-party cookies, HTTPS-first,
@@ -54,50 +56,47 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
   `multi_threaded_message_loop=1`, helper processes are the same exe
   (`--type=...`), profile/cache at `%LOCALAPPDATA%\Tessera\cef-cache`.
   Sandbox is ON in the bundled layout (bootstrap.exe +
-  `tessera_browser.dll`, `sandbox` default feature; child command
-  lines verified free of `--no-sandbox`); `--no-default-features`
-  builds the plain binary with `no_sandbox=1` as escape hatch.
+  `tessera_gpui.dll` from `prototype/tessera-gpui --features sandbox`;
+  child command lines verified free of `--no-sandbox`); the plain
+  GPUI binary builds with `no_sandbox=1` as escape hatch.
   Hardware GPU is attempted by default (`--disable-gpu` only with
   `TESSERA_DISABLE_GPU=1`). `--engine` accepts only `cef`/`chromium`/
   omitted; `servo` and `webview2` fail with explicit removal errors
   (never silent substitution).
-- **Delivered bundle:** `docs/prototype/bin/tessera_browser.exe` (refreshed
-  2026-12-20 at R6; rebuild with `cargo build --release` +
-  `bundle-sandbox.ps1 -Release`, then copy `target/bundled-release/*` here)
-  (CEF bootstrap) + `tessera_browser.dll` client + CEF runtime files
-  (~443 MB total; `libcef.dll` alone is 302 MB, over GitHub's limit —
-  all of `bin/` runtime artifacts are gitignored; rebuild with
-  `cargo build --release` + `docs/prototype/bundle-sandbox.ps1 -Release`).
+- **Delivered bundle:** the GPUI sandbox bundle (CEF bootstrap +
+  `tessera_gpui.dll` client + CEF runtime files, ~443 MB total;
+  `libcef.dll` alone is 302 MB, over GitHub's limit — all runtime
+  artifacts are gitignored). Rebuild with
+  `cargo build --release --features sandbox --lib` in
+  `prototype/tessera-gpui` +
+  `docs/prototype/bundle-sandbox.ps1 -Release -SourceRoot .\prototype\tessera-gpui -DllName tessera_gpui.dll -ExeName tessera_gpui.exe`.
+  The stale egui bundle still sitting in `docs/prototype/bin/` is
+  replaced on the next refresh.
 
-## Architecture map (`prototype/tessera-browser/src/`)
+## Architecture map
 
-- `lib.rs`/`app.rs`/`main.rs` — `lib.rs` declares the modules and the
-  sandbox `RunWinMain` export; `app.rs` holds the winit event loop +
-  `Runtime` (window, `WindowGl`, `EguiGlow`, `TesseraApp`); paint =
-  make-current → egui run → focus/IME/cursor sync → paint → swap
-  buffers; `Drop` order: egui destroy → engine shutdown. `main.rs` is
-  a thin bin (direct run with `--no-default-features`, placeholder
-  error under the sandbox feature). `#![deny(unsafe_code)]` at lib root.
-- `gl_context.rs` — glutin WGL/EGL context + surface + `glow` handle
-  (`#[allow(unsafe_code)]`, `// SAFETY:` per block). Replaced Servo's
-  `WindowRenderingContext` in the CEF pivot.
+- `prototype/tessera-gpui/src/` — the production GPUI shell: `lib.rs`
+  (`run` + sandbox-bundle `RunWinMain` export), `main.rs` (thin plain
+  bin), `shell.rs` (`BrowserShell`: Zen chrome, prompts, split,
+  settings/library pages), `theme.rs` (Zen glass tokens), `assets.rs`,
+  `tarn_icon.rs`. `#![deny(unsafe_code)]` at the lib root.
+- `prototype/tessera-browser/src/lib.rs` — rlib only: `core`, `engine`,
+  `platform`; re-exports `UserEvent`. No shell code remains here.
 - `engine/mod.rs` — CEF-only facade: `Engine` (wraps `CefEngine`),
-  `validate_engine_selection`, `UiWaker` (wakes + forwarded `ShellShortcut`s
-  via winit proxy), `ActiveViewState`, `same_url`. No `unsafe` here.
+  `validate_engine_selection`, `UserEvent`, `UiWaker` (engine→shell
+  transport over the GPUI host's channel; wakes + forwarded
+  `ShellShortcut`s), `ActiveViewState`, `same_url`. No `unsafe` here.
 - `engine/cef.rs` — all CEF FFI (`#[allow(unsafe_code)]`): per-tab browsers as
   child HWNDs on CEF's UI thread, life-span/load/focus/keyboard handlers,
   create/navigate/reload/close/apply tasks, reconcile+sync, shutdown.
   `preflight()` must run before **any** CEF API in every process (API pin).
+  The GPUI host feeds focus via the `host_focus_changed` seam.
 - `engine/focus.rs` — `FocusState`: page keyboard only when window focused,
-  owner is Page, and no egui widget focused. `engine/geometry.rs` —
-  points→physical-px viewport. `engine/repaint.rs` — egui repaint scheduling.
+  owner is Page, and no chrome widget focused.
 - `core/mod.rs` — `Session`/`Space`/`Tab`, history, omnibox parsing,
   `title_for_url_with_engine`, engine→session sync (canonical URL compare,
   no duplicate history). `core/settings.rs` — persisted settings.
-- `ui/{mod,titlebar,toolbar,sidebar,content,widgets}.rs` — frame orchestration
-  (`ui()`: spin → reconcile → sync → shortcuts/omnibox → panels → reconcile →
-  sync → title), commands, and all internal pages with honest CEF copy.
-- `theme.rs`, `platform/mod.rs` (settings path, OS info).
+- `platform/mod.rs` (settings path, OS info).
 
 Data flow: CEF callbacks (UI thread) → mutexed `SharedState` → `UiWaker` →
 `UserEvent::EngineWake/EngineShortcut` → redraw. Per frame, reconcile runs
@@ -111,11 +110,11 @@ before *and* after sync; navigation ownership is the subtle part (below).
 cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set' |
   ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] } }
 $env:HTTP_PROXY=$null; $env:HTTPS_PROXY=$null; $env:ALL_PROXY=$null   # + lowercase variants
-cd prototype\tessera-browser
-cargo build --offline --release
-powershell -File ..\..\docs\prototype\bundle-sandbox.ps1 -Release
-.\target\bundled-release\tessera_browser.exe   # sandboxed bundle (bootstrap + client DLL)
-# Plain direct binary (unsandboxed escape hatch): cargo build --offline --no-default-features
+cd prototype\tessera-gpui
+cargo build --offline --release --features sandbox --lib
+powershell -File ..\..\docs\prototype\bundle-sandbox.ps1 -Release -SourceRoot .\prototype\tessera-gpui -DllName tessera_gpui.dll -ExeName tessera_gpui.exe
+.\target\bundled-release\tessera_gpui.exe   # sandboxed bundle (bootstrap + client DLL)
+# Plain direct binary (unsandboxed escape hatch): cargo build --offline --release
 ```
 
 - Toolchain: `rust-version = "1.95"`, verified with rustc/cargo 1.100.1.

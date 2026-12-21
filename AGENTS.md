@@ -42,9 +42,9 @@ Routing table (minimum set; add any other clearly matching skill):
 - Bug, failing test, build failure, unexpected behavior: `systematic-debugging` before proposing fixes
 - Before claiming done/committing/pushing: `verification-before-completion`
 - Parallel independent subtasks: `dispatching-parallel-agents`; executing a multi-task plan with per-task agents: `subagent-driven-development`
-- egui/eframe GUI code, layout, screenshots, kittest: `egui`; reviewing egui code: `egui-review`; egui tests/snapshots: `egui-kittest`; egui perf/lag: `egui-profiler`
-- Any Tessera UI screen/dialog/menu/settings/theme/copy change: `tessera-ui-design-system` + `egui-ui-design`
-- Accessibility, keyboard focus, contrast, zoom, screen readers: `accessibility` + `frontend-a11y` (egui mechanics from `egui-ui-design` underneath)
+- GPUI/gpui-kit GUI code, layout, screenshots, tests: `gpui-kit` + `gpui-kit-design-guides` (and `gpui-*` mechanics skills); reviewing GPUI code: `code-reviewer`/`rust-reviewer`
+- Any Tessera UI screen/dialog/menu/settings/theme/copy change: `tessera-ui-design-system` + `egui-ui-design` (Tessera product rules only — the egui shell was retired 2026-12-21; GPUI mechanics from `gpui-kit-design-guides`)
+- Accessibility, keyboard focus, contrast, zoom, screen readers: `accessibility` + `frontend-a11y`
 - CEF handler/lifecycle/popup/download/dialog changes in `prototype/tessera-browser`: `tessera-cef-integration`
 - SQLite/profile persistence/history/sessions/bookmarks/downloads/permissions in Tessera: `tessera-browser-storage` + `rusqlite-guide`
 - `unsafe`, FFI, raw pointers, Win32/CEF bindings: `unsafe-checker` (every `unsafe` block needs `// SAFETY:`)

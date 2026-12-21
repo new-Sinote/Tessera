@@ -683,9 +683,63 @@ DPI/150% and multi-monitor, real-site login fills, two-pane live
 split drive (unit-proven; needs page interaction), CSV
 import/export UI (core `csv` module exists; GPUI panel lists +
 deletes sign-ins but has no file picker yet), and the
-DevTools/spellcheck CEF resource gaps. **Cutover is not done:**
+DevTools/spellcheck CEF resource gaps. **Cutover was pending** at M8 close:
 the egui shell remains the shipping bundle (`tessera_browser.dll`
 via unchanged script defaults) and the parity reference, per the
 plan's M8 exit condition — the owner reviews this live GPUI build
 before egui is retired or the default bundle switches.
 
+
+## 13. egui retired, GPUI is production (2026-12-21)
+
+Owner decision (2026-12-21): "We have officially retired Egui fully
+we are going all in on GPUI." Executed the same session on
+`agent/overnight-2026-12-20`:
+
+- **Deleted** the egui shell from `prototype/tessera-browser`:
+  `src/app.rs`, `src/main.rs`, `src/theme.rs`, `src/gl_context.rs`,
+  `src/overlay_spike.rs`, `src/engine/repaint.rs`,
+  `src/engine/geometry.rs`, and all of `src/ui/` (mod, content,
+  titlebar, toolbar, sidebar, widgets). Source remains in git
+  history (pre-cutover HEAD `a43816b`).
+- **Engine seams simplified to the GPUI host:** `UserEvent` moved
+  from `app.rs` into `engine/mod.rs` (re-exported at the crate
+  root); removed `Engine::new(winit Window)`,
+  `paint_active_content`, `sync_focus_from_egui`,
+  `handle_window_event`, `sync_ime`, `update_cursor`,
+  `parent_window_drag`/`drag_parent_window`, `set_window_title`,
+  `CefEngine::new(Rc<Window>)`, the `window` field, and the
+  winit-proxy `UiWaker::new` (GPUI channel transport only, via
+  `with_sender`). `request_redraw` is a documented no-op (the GPUI
+  host repaints on its own schedule). `focus.rs` fields/methods
+  renamed `egui_*` -> `chrome_*` (behavior identical; the test
+  getter is `#[cfg(test)]`, mirroring the existing `owner()`
+  precedent). `geometry.rs` deleted (only the egui paint pass
+  consumed it).
+- **Manifests:** `tessera-browser` is rlib-only (was cdylib+rlib);
+  removed deps `egui`, `egui_glow`, `egui_extras`, `egui-lucide`,
+  `winit`, `glow`, `glutin`, `glutin-winit`, and `time` (unused
+  after the shell left -- verified by the compiler's
+  unused-dependency warning, no source references). The temporary
+  `gpui-shell` feature is gone; `sandbox` remains for the CEF
+  wrapper. windows-sys gained `Win32_Graphics_Gdi` (WNDCLASSEXW
+  was previously unified in via egui/glutin feature sets).
+  Packager metadata now points at the GPUI bundle output.
+  `tessera-gpui` drops the `gpui-shell` pass-through; its cdylib
+  is the bundle's only DLL.
+- **Docs:** `CONTEXT.md`, `README.md`, and `AGENTS.md` routing
+  updated (GPUI is the shell; egui skills no longer routed).
+- **Gate (2026-12-21):** both crates fmt/clippy `-D warnings`
+  clean; `tessera-browser` 140/140 tests (154 pre-cutover minus 14
+  egui-shell-only tests; no assertions weakened), `tessera-gpui`
+  53/53; plain release + sandbox cdylib builds pass, `dumpbin`
+  shows the single `RunWinMain`; `cargo tree -i egui` finds no
+  egui in either dependency tree. Live proof: bundle-sandbox
+  layout launched in an isolated profile (window up, all helpers
+  without `--no-sandbox`, clean WM_CLOSE, zero orphans).
+- **Not done (unchanged):** the stale egui bundle in
+  `docs/prototype/bin/` is gitignored and left in place until the
+  next bundle refresh replaces it with the GPUI layout; the §9.3
+  human-blocked live proofs (CJK IME, Narrator, Hello, DPI) and
+  the CSV file-picker UI remain open items. A merge to `main` was
+  not performed (separately instructed per branch discipline).

@@ -3,38 +3,22 @@ name = "tessera-browser"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "Tessera browser prototype (Phase 2) - egui shell with CEF web content"
+description = "Tessera core/engine library (CEF) for the GPUI shell in prototype/tessera-gpui"
 license = "Apache-2.0"
 publish = false
 
-[lib]
-name = "tessera_browser"
-crate-type = ["cdylib", "rlib"]
-
 [features]
-# Default (like the cefsimple example): the bundle-cef-app tool
-# rebuilds the lib with plain `cargo build --lib`, so the sandbox
-# feature must be on by default for the client DLL to export
-# RunWinMain. `--no-default-features` builds the plain direct binary.
-default = ["sandbox"]
+# `default` is empty: the shipping GPUI shell enables `sandbox`
+# itself (`--features sandbox` on the GPUI crate) for bundle
+# builds, and plain-binary GPUI builds use default-features =
+# false (no_sandbox = 1, direct launch). The feature exists so the
+# CEF wrapper compiles with USE_SANDBOX and engine init selects
+# no_sandbox = 0; see GPUI_UI_REPLICATION.md §12.
 sandbox = ["cef/sandbox"]
-# GPUI bundle build: the GPUI crate's cdylib provides its own
-# `RunWinMain`, so the egui export in `lib.rs` is suppressed to
-# avoid a duplicate symbol. Has no effect on the egui bundle
-# (feature off) or the plain binary.
-gpui-shell = []
 
 [dependencies]
-egui = { version = "0.38.1", features = ["default_fonts"] }
-egui_glow = { version = "0.38.1", features = ["winit", "clipboard"] }
-egui_extras = { version = "0.38.1", default-features = false, features = ["svg"] }
-egui-lucide = "0.2.10"
-winit = "0.30.13"
 cef = { version = "=158.1.1", default-features = false }
-glow = "0.17"
-glutin = "0.32"
-glutin-winit = "0.5"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_UI_Shell"] }
 windows = { version = "0.61.3", features = ["Security_Credentials_UI"] }
 url = "2.5"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -44,38 +28,37 @@ rusqlite = { version = "0.38.0", default-features = false, features = ["bundled"
 adblock = { version = "0.13.7", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 sha2 = "0.10.9"
 hmac = "0.12.1"
-time = { version = "0.3.55", features = ["local-offset"] }
 
 [[package.metadata.packager.resources]]
-src = "target/bundled-release/locales/*.pak"
+src = "../tessera-gpui/target/bundled-release/locales/*.pak"
 target = "/locales"
 
 [[package.metadata.packager.resources]]
-src = "target/bundled-release/*.dll"
+src = "../tessera-gpui/target/bundled-release/*.dll"
 target = "/"
 
 [[package.metadata.packager.resources]]
-src = "target/bundled-release/*.dat"
+src = "../tessera-gpui/target/bundled-release/*.dat"
 target = "/"
 
 [[package.metadata.packager.resources]]
-src = "target/bundled-release/*.pak"
+src = "../tessera-gpui/target/bundled-release/*.pak"
 target = "/"
 
 [[package.metadata.packager.resources]]
-src = "target/bundled-release/*.bin"
+src = "../tessera-gpui/target/bundled-release/*.bin"
 target = "/"
 
 [[package.metadata.packager.resources]]
-src = "target/bundled-release/*.json"
+src = "../tessera-gpui/target/bundled-release/*.json"
 target = "/"
 
 [[package.metadata.packager.resources]]
-src = "target/bundled-release/*.txt"
+src = "../tessera-gpui/target/bundled-release/*.txt"
 target = "/"
 
 [[package.metadata.packager.binaries]]
-path = "..\\..\\target\\bundled-release\\tessera_browser.exe"
+path = "..\\tessera-gpui\\target\\bundled-release\\tessera_gpui.exe"
 main = true
 
 [package.metadata.packager.nsis]
