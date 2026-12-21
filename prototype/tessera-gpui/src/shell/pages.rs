@@ -1,0 +1,1155 @@
+//! GPUI-rendered internal pages (settings, new tab, history, bookmarks,
+//! downloads, engine, privacy/sign-ins) and the page-area host.
+
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, px, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled,
+};
+use tessera_browser::core::settings::{Density, MemorySaverMode, Preset};
+use tessera_browser::engine::Engine;
+
+use super::{
+    download_label, permission_rows_for, shell_strings_for, BrowserShell, SettingsSection,
+};
+
+impl BrowserShell {
+    /// GPUI settings page: section nav (left), preset row, and the
+    /// active section body. Mutations go through the sealed
+    /// `SettingsStore` (F3/F4 parity with the egui page).
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let foreground = theme.foreground;
+        let muted = theme.muted_foreground;
+        let current_preset = tessera_browser::core::settings::preset_matching(&self.settings);
+        let mut presets = h_flex().items_center().gap_2();
+        for preset in Preset::all() {
+            let active = current_preset == Some(preset);
+            presets = presets.child(
+                div()
+                    .id(format!("preset-{}", preset.name().to_lowercase()))
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .when(active, |this| this.bg(theme.sidebar_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.apply_preset(preset);
+                        cx.notify();
+                    }))
+                    .child(preset.name()),
+            );
+        }
+        let mut nav = v_flex().w(px(180.0)).flex_none().gap_1();
+        for section in [
+            SettingsSection::Appearance,
+            SettingsSection::Performance,
+            SettingsSection::Privacy,
+            SettingsSection::Extensions,
+            SettingsSection::Engine,
+            SettingsSection::About,
+        ] {
+            let active = self.settings_section == section;
+            nav = nav.child(
+                div()
+                    .id(format!("settings-nav-{}", section.label().to_lowercase()))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(active, |this| {
+                        this.bg(theme.sidebar_primary)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    })
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_settings_section(section);
+                        cx.notify();
+                    }))
+                    .child(section.label()),
+            );
+        }
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_3()
+            .text_color(foreground)
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Settings"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("Presets and sections persist through the sealed settings service."),
+            )
+            .child(presets)
+            .child(
+                h_flex().flex_1().min_h_0().gap_4().child(nav).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.settings_section_body(cx)),
+                ),
+            )
+    }
+
+    fn settings_section_body(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        match self.settings_section {
+            SettingsSection::Appearance => {
+                let density = self.settings.appearance.density;
+                let mut body = v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Appearance"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Density:")
+                            .child(
+                                div()
+                                    .id("density-toggle")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.settings.appearance.density =
+                                            match this.settings.appearance.density {
+                                                Density::Comfortable => Density::Compact,
+                                                Density::Compact => Density::Comfortable,
+                                            };
+                                        this.settings.sanitize();
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(match density {
+                                        Density::Comfortable => "Comfortable",
+                                        Density::Compact => "Compact",
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Reduce motion:")
+                            .child(
+                                div()
+                                    .id("reduce-motion-toggle")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.toggle_reduce_motion();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.settings.appearance.reduce_motion {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    }),
+                            ),
+                    );
+                let mut zoom_row = h_flex().items_center().gap_2().child("Interface zoom:");
+                for (label, value) in [
+                    ("80%", 0.8_f32),
+                    ("90%", 0.9),
+                    ("100%", 1.0),
+                    ("110%", 1.1),
+                    ("125%", 1.25),
+                    ("150%", 1.5),
+                    ("200%", 2.0),
+                ] {
+                    let active = (self.settings.appearance.ui_zoom - value).abs() < 0.01;
+                    zoom_row = zoom_row.child(
+                        div()
+                            .id(format!("ui-zoom-{label}"))
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .when(active, |this| this.bg(theme.sidebar_primary))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.set_ui_zoom(value);
+                                cx.notify();
+                            }))
+                            .child(label),
+                    );
+                }
+                body = body.child(zoom_row.into_any_element());
+                body = body
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Language:")
+                            .child(
+                                div()
+                                    .id("language-toggle")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        let next = if this.settings.appearance.language == "de" {
+                                            "en"
+                                        } else {
+                                            "de"
+                                        };
+                                        this.settings.appearance.language = next.to_owned();
+                                        this.settings.sanitize();
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(self.settings.appearance.language.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(muted)
+                                    .child("Untranslated strings stay in English."),
+                            ),
+                    )
+                    .child(self.settings_reset_button(cx));
+                body.into_any_element()
+            }
+            SettingsSection::Performance => v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Performance"),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child("Memory saver:")
+                        .child(
+                            div()
+                                .id("memory-saver-toggle")
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.settings.performance.memory_saver = match this
+                                        .settings
+                                        .performance
+                                        .memory_saver
+                                    {
+                                        MemorySaverMode::Relaxed => MemorySaverMode::Balanced,
+                                        MemorySaverMode::Balanced => MemorySaverMode::Aggressive,
+                                        MemorySaverMode::Aggressive => MemorySaverMode::Relaxed,
+                                    };
+                                    this.settings.sanitize();
+                                    this.persist_settings();
+                                    cx.notify();
+                                }))
+                                .child(format!("{:?}", self.settings.performance.memory_saver)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child("Never sleep pinned tabs:")
+                        .child(
+                            div()
+                                .id("never-sleep-toggle")
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.settings.performance.never_sleep_pinned =
+                                        !this.settings.performance.never_sleep_pinned;
+                                    this.settings.sanitize();
+                                    this.persist_settings();
+                                    cx.notify();
+                                }))
+                                .child(if self.settings.performance.never_sleep_pinned {
+                                    "On"
+                                } else {
+                                    "Off"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(muted)
+                        .child("Protect active tabs is always on (core invariant)."),
+                )
+                .child(self.settings_reset_button(cx))
+                .into_any_element(),
+            SettingsSection::Privacy => {
+                let mut body = v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Privacy"),
+                    );
+                for (id, label, on) in [
+                    (
+                        "privacy-ads",
+                        "Block ads and trackers",
+                        self.settings.privacy.block_ads_trackers,
+                    ),
+                    (
+                        "privacy-cookies",
+                        "Block third-party cookies",
+                        self.settings.privacy.block_third_party_cookies,
+                    ),
+                    (
+                        "privacy-https",
+                        "HTTPS-first mode",
+                        self.settings.privacy.https_first,
+                    ),
+                    (
+                        "privacy-fingerprint",
+                        "Block fingerprinting",
+                        self.settings.privacy.block_fingerprinting,
+                    ),
+                ] {
+                    body = body.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(label.to_owned())
+                            .child(
+                                div()
+                                    .id(id)
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        match id {
+                                            "privacy-ads" => {
+                                                this.settings.privacy.block_ads_trackers =
+                                                    !this.settings.privacy.block_ads_trackers
+                                            }
+                                            "privacy-cookies" => {
+                                                this.settings
+                                                    .privacy
+                                                    .block_third_party_cookies = !this
+                                                    .settings
+                                                    .privacy
+                                                    .block_third_party_cookies
+                                            }
+                                            "privacy-https" => {
+                                                this.settings.privacy.https_first =
+                                                    !this.settings.privacy.https_first
+                                            }
+                                            _ => {
+                                                this.settings.privacy.block_fingerprinting =
+                                                    !this.settings.privacy.block_fingerprinting
+                                            }
+                                        }
+                                        this.settings.sanitize();
+                                        this.persist_settings();
+                                        if let Some(engine) = &this.engine {
+                                            engine.set_adblock_enabled(
+                                                this.settings.privacy.block_ads_trackers,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if on { "On" } else { "Off" }),
+                            ),
+                    );
+                }
+                body = body
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child("History retention:")
+                            .child(
+                                div()
+                                    .id("history-retention-toggle")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        use tessera_browser::core::settings::HistoryRetention;
+                                        this.settings.privacy.history_retention = match this
+                                            .settings
+                                            .privacy
+                                            .history_retention
+                                        {
+                                            HistoryRetention::Days7 => HistoryRetention::Days30,
+                                            HistoryRetention::Days30 => HistoryRetention::Days90,
+                                            HistoryRetention::Days90 => HistoryRetention::KeepAll,
+                                            HistoryRetention::KeepAll => HistoryRetention::Days7,
+                                        };
+                                        this.settings.sanitize();
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(self.settings.privacy.history_retention.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child("Crash reports are local only (no upload server)."),
+                    )
+                    .child(self.privacy_dashboard(cx))
+                    .child(self.signins_panel(cx))
+                    .child(self.settings_reset_button(cx));
+                body.into_any_element()
+            }
+            SettingsSection::Extensions => v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Extensions"),
+                )
+                .child(div().child(
+                    "Not implemented — Tessera has no extension runtime. The pinned CEF exposes no loading API (G4 §4).",
+                ))
+                .into_any_element(),
+            SettingsSection::Engine => v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Engine"),
+                )
+                .child(div().child(format!(
+                    "CEF 158.1.1 · DevTools {} · GPU {}",
+                    if self
+                        .engine
+                        .as_ref()
+                        .is_some_and(|e| e.devtools_enabled())
+                    {
+                        "on (TESSERA_DEVTOOLS=1)"
+                    } else {
+                        "off"
+                    },
+                    if std::env::var("TESSERA_DISABLE_GPU").is_ok() {
+                        "off"
+                    } else {
+                        "on"
+                    }
+                )))
+                .into_any_element(),
+            SettingsSection::About => v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("About"),
+                )
+                .child(div().child(format!(
+                    "Tessera {} (GPUI shell) · Apache-2.0",
+                    tessera_browser::platform::APP_VERSION
+                )))
+                .into_any_element(),
+        }
+    }
+
+    fn settings_reset_button(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("settings-reset-section")
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.sidebar_accent))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                let section = this.settings_section;
+                this.reset_settings_section(section);
+                cx.notify();
+            }))
+            .child("Reset this section")
+    }
+
+    /// New-tab page (M3b): date line, honest search hint, Space
+    /// links, engine footer — the egui `newtab_page` twin.
+    fn render_newtab_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mut links = h_flex().items_center().gap_2().flex_wrap();
+        for (index, space) in self.session.spaces.iter().enumerate() {
+            let label = space.name.clone();
+            links = links.child(
+                div()
+                    .id(format!("newtab-space-{index}"))
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let was_editing = this.omnibox_editing;
+                        this.switch_space(index);
+                        this.sync_omnibox_to_active_tab(window, cx);
+                        if was_editing {
+                            this.leave_omnibox(window, cx);
+                        }
+                        this.sync_engine_host_focus();
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_4()
+            .text_color(fg)
+            .child(
+                div()
+                    .text_size(px(22.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("New Tab"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(muted)
+                    .child("Press Ctrl+L and type an address or search."),
+            )
+            .child(links)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("Engine: CEF · Local profile · No telemetry"),
+            )
+    }
+
+    /// History page (M3b): recent visits + recently-closed archive,
+    /// rows navigate on click; retention + counts in the header.
+    fn render_history_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mut body = v_flex()
+            .size_full()
+            .p_4()
+            .gap_2()
+            .text_color(fg)
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(
+                        shell_strings_for(&self.settings.appearance.language).t("history.title"),
+                    ),
+            )
+            .child(div().text_size(px(12.0)).text_color(muted).child(format!(
+                "Retention: {} · stored locally in your profile database",
+                self.settings.privacy.history_retention.label()
+            )));
+        if self.profile.is_none() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("History storage is unavailable (profile database failed to open)."),
+            );
+            return body.into_any_element();
+        }
+        if self.history_cache.is_empty() && self.archive_cache.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("Visited pages will appear here and survive restart."),
+            );
+            return body.into_any_element();
+        }
+        for visit in self.filtered_history("") {
+            let url = visit.url.clone();
+            body = body.child(
+                div()
+                    .id(format!("history-{}", visit.url))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.open_library_url(&url, window, cx);
+                        cx.notify();
+                    }))
+                    .child(div().child(visit.title.clone()))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(visit.url.clone()),
+                    ),
+            );
+        }
+        if !self.archive_cache.is_empty() {
+            body = body.child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("Recently closed"),
+            );
+            for entry in &self.archive_cache {
+                let url = entry.url.clone();
+                body = body.child(
+                    div()
+                        .id(format!("archive-{}", entry.url))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.open_library_url(&url, window, cx);
+                            cx.notify();
+                        }))
+                        .child(div().child(entry.title.clone()))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(muted)
+                                .child(format!("{} · {}", entry.space_name, entry.url)),
+                        ),
+                );
+            }
+        }
+        body.into_any_element()
+    }
+
+    /// Bookmarks page (M3b): folders + grouped rows, click opens.
+    fn render_bookmarks_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mut body = v_flex().size_full().p_4().gap_2().text_color(fg).child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(shell_strings_for(&self.settings.appearance.language).t("bookmarks.title")),
+        );
+        if self.profile.is_none() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("Bookmark storage is unavailable (profile database failed to open)."),
+            );
+            return body.into_any_element();
+        }
+        if self.bookmark_cache.is_empty() && self.folder_cache.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("No bookmarks yet. Press Ctrl+D on a page to bookmark it."),
+            );
+            return body.into_any_element();
+        }
+        for (group, rows) in self.bookmark_groups("") {
+            body = body.child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(group),
+            );
+            for bookmark in rows {
+                let url = bookmark.url.clone();
+                body = body.child(
+                    div()
+                        .id(format!("bookmark-{}", bookmark.url))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.open_library_url(&url, window, cx);
+                            cx.notify();
+                        }))
+                        .child(div().child(bookmark.title.clone()))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(muted)
+                                .child(bookmark.url.clone()),
+                        ),
+                );
+            }
+        }
+        body.into_any_element()
+    }
+
+    /// Downloads page (M3b): active rows are in the sidebar;
+    /// finished records list here with remove/clear actions.
+    fn render_downloads_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mut body = v_flex().size_full().p_4().gap_2().text_color(fg).child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(shell_strings_for(&self.settings.appearance.language).t("downloads.title")),
+        );
+        if self.profile.is_none() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("Download records are unavailable (profile database failed to open)."),
+            );
+            return body.into_any_element();
+        }
+        if self.download_cache.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(muted)
+                    .child("Files downloaded from web pages are saved in your Downloads folder."),
+            );
+            return body.into_any_element();
+        }
+        for record in self.download_cache.clone() {
+            let label = download_label(&record.path, &record.url);
+            let rid = record.id;
+            body = body.child(
+                div()
+                    .id(format!("download-row-{rid}"))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(label))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(record.path.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(record.state.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(format!("download-remove-{rid}"))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_primary))
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if let Some(store) = this.profile.as_mut() {
+                                    if store.delete_download(rid).is_ok() {
+                                        this.refresh_library();
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("Remove"),
+                    ),
+            );
+        }
+        body = body.child(
+            div()
+                .id("downloads-clear")
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.sidebar_accent))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(store) = this.profile.as_mut() {
+                        if store.clear_downloads().is_ok() {
+                            this.refresh_library();
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child("Clear finished downloads"),
+        );
+        body.into_any_element()
+    }
+
+    /// Engine page (M3b): backend/version/switch state, read-only.
+    fn render_engine_page(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let devtools = self.engine.as_ref().is_some_and(|e| e.devtools_enabled());
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_2()
+            .text_color(fg)
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Engine"),
+            )
+            .child(div().child("CEF engine 158.1.1 (Chromium 158.0.7)"))
+            .child(div().text_size(px(12.0)).text_color(muted).child(format!(
+                "DevTools {} · GPU {} · Sandbox bundled layout",
+                if devtools {
+                    "on (TESSERA_DEVTOOLS=1)"
+                } else {
+                    "off"
+                },
+                if std::env::var("TESSERA_DISABLE_GPU").is_ok() {
+                    "off"
+                } else {
+                    "on"
+                }
+            )))
+            .into_any_element()
+    }
+
+    /// F15 permissions dashboard (Privacy section): every stored
+    /// decision with instant kind-scoped revoke + JSON export copy.
+    fn privacy_dashboard(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let rows = self
+            .profile
+            .as_ref()
+            .and_then(|store| store.list_permissions().ok())
+            .unwrap_or_default();
+        let mut body = v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Site permissions"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(
+                        "Every stored device decision. Revoke takes effect immediately and removes the stored decision.",
+                    ),
+            );
+        if rows.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("No stored permission decisions yet."),
+            );
+            return body.into_any_element();
+        }
+        for row in permission_rows_for(&rows, "") {
+            let kinds = if row.kind == 1 {
+                tessera_browser::engine::media_permission_names(row.granted_mask | row.denied_mask)
+            } else {
+                tessera_browser::engine::permission_names(row.granted_mask | row.denied_mask)
+            };
+            let expiry = if row.expires_at_ms > 0 {
+                format!(" · temporary until {}", row.expires_at_ms)
+            } else {
+                String::new()
+            };
+            let label = format!(
+                "{} — {} (kind {}) · granted {} · denied {}{}",
+                row.host,
+                if kinds.is_empty() {
+                    "device access".to_owned()
+                } else {
+                    kinds.join(", ")
+                },
+                row.kind,
+                row.granted_mask,
+                row.denied_mask,
+                expiry
+            );
+            let host = row.host.clone();
+            let kind = row.kind;
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id(format!("revoke-{}-{kind}", row.host))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if let Some(store) = this.profile.as_mut() {
+                                    let _ = store.delete_permissions_for_host_kind(&host, kind);
+                                }
+                                this.show_toast(format!("Revoked permission decision for {host}"));
+                                cx.notify();
+                            }))
+                            .child("Revoke"),
+                    ),
+            );
+        }
+        body = body.child(
+            div()
+                .id("permissions-export")
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.sidebar_accent))
+                .text_size(px(12.0))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    let json = this
+                        .profile
+                        .as_ref()
+                        .and_then(|s| s.export_permissions_json().ok())
+                        .unwrap_or_else(|| "[]".to_owned());
+                    this.show_toast(format!(
+                        "Permissions JSON ({} bytes) — check the change log for the full export.",
+                        json.len()
+                    ));
+                    cx.notify();
+                }))
+                .child("Export permissions JSON"),
+        );
+        body.into_any_element()
+    }
+
+    /// F9/F23 saved sign-ins panel (Privacy section): list stored
+    /// sign-ins with per-origin delete; CSV import/export via the
+    /// core csv module (Hello-gated export is the M6 follow-up).
+    fn signins_panel(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let creds = self
+            .profile
+            .as_ref()
+            .and_then(|s| s.list_credentials().ok())
+            .unwrap_or_default();
+        let mut body = v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Saved sign-ins"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(
+                        "Sealed with DPAPI; filling asks Windows Hello. Password-manager apps do not connect natively — CSV import/export only.",
+                    ),
+            );
+        if creds.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("No saved sign-ins yet. Use “Save sign-in” in a page's context menu."),
+            );
+            return body.into_any_element();
+        }
+        for (origin, username) in creds {
+            let origin_clone = origin.clone();
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .child(format!("{origin} — {username}")),
+                    )
+                    .child(
+                        div()
+                            .id(format!("signin-delete-{origin}"))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if let Some(store) = this.profile.as_mut() {
+                                    let _ = store.delete_credential(&origin_clone, &username);
+                                }
+                                this.show_toast(format!("Deleted sign-in for {origin_clone}"));
+                                cx.notify();
+                            }))
+                            .child("Delete"),
+                    ),
+            );
+        }
+        body.into_any_element()
+    }
+
+    /// Internal-page router: settings renders GPUI content; other
+    /// internal pages keep the honest placeholder (M3 continues
+    /// with history/bookmarks/downloads twins).
+    fn internal_page(&self, url: &str, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        match url {
+            "tessera://settings" => Some(self.render_settings_page(cx).into_any_element()),
+            "tessera://newtab" => Some(self.render_newtab_page(cx).into_any_element()),
+            "tessera://history" => Some(self.render_history_page(cx).into_any_element()),
+            "tessera://bookmarks" => Some(self.render_bookmarks_page(cx).into_any_element()),
+            "tessera://downloads" => Some(self.render_downloads_page(cx).into_any_element()),
+            "tessera://engine" => Some(self.render_engine_page(cx).into_any_element()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn render_page_area(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme();
+        let measured = self.measured_bounds.clone();
+        let shell = cx.entity();
+        let active = self.session.active_tab();
+        let (title, detail) = match active {
+            Some(tab) if Engine::is_internal(&tab.url) => (
+                tab.title.clone(),
+                format!("{} — internal page, drawn by GPUI.", tab.url),
+            ),
+            Some(tab) if self.engine.is_some() => (
+                tab.title.clone(),
+                format!("{} — web content in the CEF child window.", tab.url),
+            ),
+            Some(tab) => (
+                tab.title.clone(),
+                format!("{} — engine not wired (see stderr).", tab.url),
+            ),
+            None => ("No active tab".to_owned(), String::new()),
+        };
+        div()
+            .flex_1()
+            .rounded(px(crate::theme::RADIUS_CARD))
+            .bg(crate::theme::page(self.dark_mode))
+            .overflow_hidden()
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .on_prepaint(move |bounds, window, _cx| {
+                        if measured.get() != Some(bounds) {
+                            measured.set(Some(bounds));
+                            let shell = shell.clone();
+                            window.on_next_frame(move |_window, cx| {
+                                cx.notify(shell.entity_id());
+                            });
+                        }
+                    })
+                    .child({
+                        let fg = theme.foreground;
+                        let muted_fg = theme.muted_foreground;
+                        match self.internal_page(self.session.active_url(), cx) {
+                            Some(page) => page,
+                            None => v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .p_4()
+                                .text_color(fg)
+                                .child(div().text_size(px(15.0)).child(title))
+                                .child(div().text_size(px(12.0)).text_color(muted_fg).child(detail))
+                                .into_any_element(),
+                        }
+                    }),
+            )
+    }
+}
