@@ -37,7 +37,15 @@ pub fn allocate_tab_id() -> u64 {
 pub static NEXT_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn allocate_space_id() -> u64 {
-    NEXT_SPACE_ID.fetch_add(1, Ordering::Relaxed)
+    // 0 is the "no id" sentinel and u64::MAX can never be advanced
+    // past (a crafted restored id there would pin the counter);
+    // skip both so a fresh id can never alias an existing Space.
+    loop {
+        let id = NEXT_SPACE_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 && id != u64::MAX {
+            return id;
+        }
+    }
 }
 
 /// Raise the Space-id counter above `max` (called on restore so freshly
@@ -2010,7 +2018,7 @@ pub fn restore_session_policy(blob: &str, policy: RestorePolicy) -> Option<Sessi
     } else if spaces.is_empty() {
         0
     } else {
-        (raw_active.unwrap_or(0) + 1).min(spaces.len())
+        (raw_active.unwrap_or(0).saturating_add(1)).min(spaces.len())
     };
     // Split tree (optional field): leaves carry OLD ids; remap through
     // id_map to the fresh ids allocated above. Blobs written before
@@ -3595,6 +3603,36 @@ mod tests {
         );
         assert_eq!(session.move_tab_to_area(tab_id, 0), Ok(true));
         assert_eq!(session.space_key_of_tab(tab_id), "", "back to global");
+    }
+
+    #[test]
+    fn max_persisted_space_id_never_aliases_new_space() {
+        // Security regression: a crafted u64::MAX id must not pin the
+        // allocator counter into handing the same id to a new Space.
+        let blob = r#"{"v":3,"active_space":0,"spaces":[{"id":18446744073709551615,"name":"Crafted","color":"amber","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]}]}"#;
+        let mut restored = restore_session(blob).expect("MAX id blob restores");
+        let crafted_key = restored.space_key_of_tab(restored.spaces[0].tabs[0].id);
+        let area = restored.create_space("Fresh").expect("creates");
+        let fresh = &restored.spaces[area - 1];
+        assert_ne!(fresh.id, 0);
+        assert_ne!(fresh.id, u64::MAX);
+        assert_ne!(
+            space_isolation_key(fresh.id),
+            crafted_key,
+            "new Space must not share the crafted Space's context"
+        );
+    }
+
+    #[test]
+    fn crafted_huge_active_space_never_panics() {
+        // v1..v3 active named index goes through saturating +1.
+        let blob3 = r#"{"v":3,"active_space":18446744073709551615,"spaces":[{"id":7,"name":"Studio","color":"amber","description":"","active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]}]}"#;
+        let restored = restore_session(blob3).expect("huge v3 active restores clamped");
+        assert_eq!(restored.active_area(), 1);
+        // v4 area index huge: clamped to the last area.
+        let blob4 = r#"{"v":4,"active_space":18446744073709551615,"default":{"active_tab":0,"tabs":[{"url":"tessera://newtab","history":["tessera://newtab"],"history_index":0}]},"spaces":[]}"#;
+        let restored4 = restore_session(blob4).expect("huge v4 active restores clamped");
+        assert_eq!(restored4.active_area(), 0);
     }
 
     #[test]
