@@ -3,11 +3,12 @@
 //! An override relaxes one or more privacy layers for one origin
 //! (ads/trackers, third-party cookies, cosmetic filters, referrer,
 //! WebRTC, param stripping) without dropping global blocking; the
-//! UX offers one-click single-layer toggles. Wiring into engine
-//! enforcement lands in slice 6E; this module is data +
-//! persistence keys only. Private-tab rule: callers must never
-//! persist overrides for private tabs (enforced at the shell
-//! write site in 6E; the store itself is host-keyed only).
+//! UX offers one-click single-layer toggles. Param stripping is
+//! enforced engine-side in `on_before_browse` (6E); the remaining
+//! layers land with their enforcement slices. This module is
+//! data + persistence keys only. Private-tab rule: callers must
+//! never persist overrides for private tabs (shell-side rule,
+//! storage doc; the store itself is host-keyed only).
 
 use serde::{Deserialize, Serialize};
 

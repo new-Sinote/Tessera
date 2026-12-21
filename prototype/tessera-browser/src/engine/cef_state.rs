@@ -207,6 +207,11 @@ pub(crate) struct CefState {
     pub(crate) contexts: ContextRegistry,
     pub(crate) certs: CertRegistry,
     pub(crate) adblock: AdblockRegistry,
+    /// Phase 6E: per-host Shields overrides (read-only snapshot
+    /// synced from the shell at engine init; empty = defaults).
+    /// The CEF UI thread only reads `disable_param_stripping`.
+    pub(crate) shields:
+        Mutex<std::collections::HashMap<String, crate::core::shields::SiteShieldsOverride>>,
     pub(crate) lifecycle: LifecycleCounters,
     pub(crate) next_request_id: AtomicU64,
 }
@@ -222,6 +227,7 @@ impl Default for CefState {
             contexts: ContextRegistry::default(),
             certs: CertRegistry::default(),
             adblock: AdblockRegistry::default(),
+            shields: Mutex::new(std::collections::HashMap::new()),
             lifecycle: LifecycleCounters::default(),
             next_request_id: AtomicU64::new(1),
         }

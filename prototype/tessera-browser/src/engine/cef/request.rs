@@ -385,6 +385,47 @@ wrap_request_handler! {
                     return 1;
                 }
             }
+            // Phase 6E: tracking-param stripping for http(s)
+            // main-frame GET navigations. Cancel + load the
+            // cleaned URL so exactly one request leaves (the raw
+            // URL never loads). Exempt: private tabs (never
+            // rewritten), Shields `disable_param_stripping` hosts,
+            // and non-GET requests (a cancel+GET would break POST
+            // flows). Redirects are stripped too: each redirect
+            // target is re-evaluated here as its own navigation.
+            // Composes with HTTPS-first above: HTTP URLs it did
+            // not handle (disabled, redirect target, or
+            // non-upgradable) are stripped here; a cleaned
+            // redirect target re-enters as a fresh navigation
+            // and is upgraded then if HTTPS-first is on.
+            if allowed
+                && (scheme == "http" || scheme == "https")
+                && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+            {
+                let is_private = lock_state(&self.shared).private;
+                let method = request
+                    .as_ref()
+                    .map(|r| userfree_to_string(&r.method()))
+                    .unwrap_or_default();
+                if !is_private && method.eq_ignore_ascii_case("GET") {
+                    let exempt = {
+                        let guard = crate::engine::cef_state::lock(&self.state.shields);
+                        crate::core::shields::shields_host_key(&url)
+                            .and_then(|key| guard.get(&key))
+                            .is_some_and(|ov| ov.disable_param_stripping)
+                    };
+                    if !exempt {
+                        let cleaned =
+                            crate::core::links::strip_tracking_params(&url, false);
+                        if cleaned != url {
+                            if let Some(frame) = frame {
+                                frame.load_url(Some(&CefString::from(cleaned.as_str())));
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
             if request_probe_enabled() {
                 let is_main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
                 let (method, transition, resource_type) = match request.as_ref() {

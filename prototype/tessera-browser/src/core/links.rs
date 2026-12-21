@@ -1,9 +1,9 @@
 //! Phase 6A tracking-parameter stripper (pure URL text transform).
 //!
 //! This module only rewrites query strings. It performs no I/O, no
-//! network access, and no navigation. Wiring (copy-clean-link,
-//! main-frame navigation, per-site Shields overrides) is a later
-//! slice; until then nothing in the shell calls these functions.
+//! network access. Callers: the shell (pre-navigation submit /
+//! library / copy-link seam) and the engine (`on_before_browse`
+//! main-frame GET strip).
 
 /// Curated tracking parameter names (lowercase, exact match).
 const TRACKING_PARAMS: &[&str] = &[

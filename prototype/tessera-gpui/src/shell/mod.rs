@@ -912,6 +912,12 @@ pub struct BrowserShell {
     space_editor_state: SpaceEditor,
     space_input: Option<Entity<InputState>>,
     _space_subscription: Option<Subscription>,
+    /// Phase 6E: per-site Shields overrides loaded at startup
+    /// (host key → override). Startup snapshot; no writer exists
+    /// yet (Shields UI is a later slice), so it cannot go stale.
+    /// `clean_url_for` and engine `on_before_browse` read the
+    /// same snapshot shape.
+    shields_cache: HashMap<String, tessera_browser::core::shields::SiteShieldsOverride>,
     /// Prompt text entry (M4): typed `prompt()` answer, `None`
     /// until the user types (falls back to the dialog default).
     prompt_text: Option<String>,
@@ -971,6 +977,22 @@ impl BrowserShell {
         let find_input = cx.new(|cx| InputState::new(window, cx));
         let catalog_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search features"));
         let space_input = cx.new(|cx| InputState::new(window, cx).placeholder("Space name"));
+        // Phase 6E: load per-site Shields overrides once at startup
+        // (profile store is main-thread owned; the cache serves
+        // every clean_url decision without per-navigation SQL).
+        let shields_cache: HashMap<String, tessera_browser::core::shields::SiteShieldsOverride> =
+            match profile.as_ref() {
+                Some(store) => match store.list_shields_overrides() {
+                    Ok(rows) => rows.into_iter().collect(),
+                    Err(err) => {
+                        // Fail closed toward stripping (privacy-safe),
+                        // but say so once instead of failing silently.
+                        eprintln!("tessera-gpui: Shields overrides unavailable: {err}");
+                        HashMap::new()
+                    }
+                },
+                None => HashMap::new(),
+            };
         let initial_url = session.active_url().to_owned();
 
         cx.bind_keys([
@@ -1136,6 +1158,7 @@ impl BrowserShell {
             space_editor_state: SpaceEditor::None,
             space_input: Some(space_input.clone()),
             _space_subscription: Some(space_subscription),
+            shields_cache,
             prompt_text: None,
             prompt_input: Some(cx.new(|cx| InputState::new(window, cx))),
             _prompt_subscription: None,
@@ -1209,6 +1232,7 @@ impl BrowserShell {
             space_editor_state: SpaceEditor::None,
             space_input: None,
             _space_subscription: None,
+            shields_cache: HashMap::new(),
             prompt_text: None,
             prompt_input: None,
             _prompt_subscription: None,
@@ -1967,7 +1991,8 @@ impl BrowserShell {
     /// Opens a web URL in the active tab (library row click).
     fn open_library_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let was_editing = self.omnibox_editing;
-        self.session.navigate_active(url.to_owned());
+        let url = self.clean_url_for_navigation(url);
+        self.session.navigate_active(url);
         if was_editing {
             self.leave_omnibox(window, cx);
         }
@@ -2036,6 +2061,11 @@ impl BrowserShell {
         .detach();
 
         self.engine = Some(Engine::with_parent_hwnd(hwnd, &waker)?);
+        // Phase 6E: hand the startup Shields snapshot to the CEF
+        // UI thread before the first reconcile/navigation.
+        if let Some(engine) = &mut self.engine {
+            engine.set_shields_overrides(&self.shields_cache);
+        }
         self.parent_hwnd = Some(hwnd);
         self.reconcile_engine();
         // Startup assertion through the host-focus seam: the window
@@ -2100,6 +2130,10 @@ impl BrowserShell {
                 private,
             } => {
                 let was_editing = self.omnibox_editing;
+                // Popup URLs are cleaned engine-side in
+                // `on_before_browse` (CEF creates the browser with
+                // the raw URL); cleaning the session copy here
+                // would desync and force a second load.
                 self.session
                     .open_popup_tab(tab_id, opener_tab_id, url, activate, private);
                 if private {
@@ -2178,6 +2212,11 @@ impl BrowserShell {
             return;
         };
         // Copy out before borrowing the session mutably again.
+        // NOTE: committed URLs are NOT cleaned here — post-commit
+        // cleaning desyncs session vs CEF current_url and forces a
+        // second load (Phase 6E audit HIGH). Main-frame stripping
+        // happens pre-request in the engine (`on_before_browse`);
+        // shell-originated navigations clean at submit time.
         let url = url.to_owned();
         let title = state.title.clone();
         if self
@@ -2637,6 +2676,55 @@ impl BrowserShell {
         submitted
     }
 
+    /// Phase 6E: single cleaning decision for shell-originated
+    /// URLs. Private tabs and Shields-exempt hosts pass verbatim;
+    /// non-http(s) URLs (internal, file, data, view-source) pass
+    /// verbatim (scheme matched case-insensitively, since the
+    /// omnibox parser preserves typed case). Main-frame page
+    /// navigations are cleaned engine-side in `on_before_browse`.
+    pub(crate) fn clean_url_for(&self, url: &str, private: bool) -> String {
+        if private {
+            return url.to_owned();
+        }
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return url.to_owned();
+        }
+        let exempt = tessera_browser::core::shields::shields_host_key(&lower)
+            .and_then(|key| self.shields_cache.get(&key))
+            .is_some_and(|ov| ov.disable_param_stripping);
+        tessera_browser::core::links::strip_tracking_params(url, exempt)
+    }
+
+    /// Active-tab convenience wrapper for `clean_url_for`.
+    pub(crate) fn clean_url_for_navigation(&self, url: &str) -> String {
+        let private = self.session.active_tab().is_some_and(|tab| tab.private);
+        self.clean_url_for(url, private)
+    }
+
+    /// Phase 6E: copy-link cleaning (context-menu CopyLink).
+    /// Same rules as navigation cleaning, evaluated for the tab
+    /// the link belongs to (`tab_id`), falling back to active-tab
+    /// privacy when the tab is unknown.
+    /// NOTE: the live context-menu CopyLink currently cancels in
+    /// CEF (`answer_context_menu(None)`); this helper is the tested
+    /// seam for the future clipboard slice — no live copy path
+    /// exists yet, so nothing user-visible copies through here.
+    #[allow(dead_code)] // tested seam for the future clipboard slice (see above)
+    pub(crate) fn copy_link_url(&self, tab_id: u64, url: &str) -> String {
+        let private = self
+            .session
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter())
+            .find(|tab| tab.id == tab_id)
+            .map_or_else(
+                || self.session.active_tab().is_some_and(|tab| tab.private),
+                |tab| tab.private,
+            );
+        self.clean_url_for(url, private)
+    }
+
     /// Parses `text` with the shared omnibox parser and navigates the
     /// active tab. Returns false for blank input (no navigation).
     pub fn submit_omnibox_text(&mut self, text: &str) -> bool {
@@ -2644,6 +2732,7 @@ impl BrowserShell {
             return false;
         };
         let url = shell_url_for_target(&target);
+        let url = self.clean_url_for_navigation(&url);
         self.session.navigate_active(url);
         let now = now_ms();
         self.mark_session_dirty(now);
@@ -3495,6 +3584,93 @@ mod tests {
         shell.toggle_sidebar();
         assert_eq!(active_id(&shell), before, "showing sidebar keeps tab");
         assert!(shell.sidebar_visible);
+    }
+
+    // ---- Phase 6E: tracking-param stripping wiring ----
+
+    #[test]
+    fn clean_url_strips_on_non_private_and_skips_private() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert_eq!(
+            shell.clean_url_for_navigation("https://e.example/?a=1&utm_source=x"),
+            "https://e.example/?a=1"
+        );
+        shell.new_private_tab();
+        assert_eq!(
+            shell.clean_url_for_navigation("https://e.example/?a=1&utm_source=x"),
+            "https://e.example/?a=1&utm_source=x",
+            "private tabs are never rewritten"
+        );
+    }
+
+    #[test]
+    fn clean_url_respects_shields_cache_exemption() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.shields_cache.insert(
+            "example.com".to_owned(),
+            tessera_browser::core::shields::SiteShieldsOverride {
+                disable_param_stripping: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            shell.clean_url_for_navigation("https://EXAMPLE.com/?gclid=9&a=1"),
+            "https://EXAMPLE.com/?gclid=9&a=1",
+            "per-site exemption keeps params (host key normalized)"
+        );
+        assert_eq!(
+            shell.clean_url_for_navigation("HTTPS://example.com/?gclid=9&a=1"),
+            "HTTPS://example.com/?gclid=9&a=1",
+            "uppercase scheme still finds the exemption (parser preserves typed case)"
+        );
+        assert_eq!(
+            shell.clean_url_for_navigation("https://other.example/?gclid=9&a=1"),
+            "https://other.example/?a=1"
+        );
+        // Non-http(s) URLs always pass through verbatim.
+        assert_eq!(
+            shell.clean_url_for_navigation("file:///C:/x?utm_source=1"),
+            "file:///C:/x?utm_source=1"
+        );
+        assert_eq!(
+            shell.clean_url_for_navigation("view-source:https://e.example/?utm_source=1"),
+            "view-source:https://e.example/?utm_source=1"
+        );
+    }
+
+    #[test]
+    fn submit_omnibox_strips_tracking_params() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.submit_omnibox_text("https://e.example/?a=1&fbclid=x&utm_medium=y"));
+        assert_eq!(shell.session.active_url(), "https://e.example/?a=1");
+    }
+
+    #[test]
+    fn copy_link_url_strips_unless_exempt_and_never_on_private() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let tab_id = active_id(&shell);
+        assert_eq!(
+            shell.copy_link_url(tab_id, "https://e.example/?si=abc&keep=1"),
+            "https://e.example/?keep=1"
+        );
+        shell.shields_cache.insert(
+            "e.example".to_owned(),
+            tessera_browser::core::shields::SiteShieldsOverride {
+                disable_param_stripping: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            shell.copy_link_url(tab_id, "https://e.example/?si=abc&keep=1"),
+            "https://e.example/?si=abc&keep=1",
+            "exempt host copies verbatim"
+        );
+        let private_id = shell.new_private_tab();
+        assert_eq!(
+            shell.copy_link_url(private_id, "https://e.example/?si=abc&keep=1"),
+            "https://e.example/?si=abc&keep=1",
+            "private tab copies verbatim"
+        );
     }
 
     // ---- Step 5 slice 5: feature catalog decisions ----

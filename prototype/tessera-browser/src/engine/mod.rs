@@ -647,6 +647,15 @@ impl Engine {
         self.inner.set_tab_private(tab_id);
     }
 
+    /// Phase 6E: sync the startup Shields snapshot into the CEF
+    /// UI-thread state read by `on_before_browse` stripping.
+    pub fn set_shields_overrides(
+        &mut self,
+        overrides: &std::collections::HashMap<String, crate::core::shields::SiteShieldsOverride>,
+    ) {
+        self.inner.set_shields_overrides(overrides);
+    }
+
     /// Sync tab-id -> owning Space name for per-Space request contexts
     /// (R4d). Called from shell reconcile with every tab's Space.
     pub fn sync_space_keys(&mut self, keys: &[(u64, String)]) {

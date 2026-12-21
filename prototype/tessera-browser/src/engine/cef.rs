@@ -473,6 +473,18 @@ impl CefEngine {
         }
     }
 
+    /// Phase 6E: replace the engine-side Shields snapshot
+    /// (host key → override) read by `on_before_browse` strip
+    /// decisions on the CEF UI thread. Called by the shell at
+    /// engine creation with the startup-loaded overrides.
+    pub fn set_shields_overrides(
+        &mut self,
+        overrides: &std::collections::HashMap<String, crate::core::shields::SiteShieldsOverride>,
+    ) {
+        let mut guard = crate::engine::cef_state::lock(&self.state.shields);
+        *guard = overrides.clone();
+    }
+
     fn take_pending_private(&mut self, tab_id: u64) -> bool {
         if let Some(index) = self.pending_private.iter().position(|id| *id == tab_id) {
             self.pending_private.remove(index);
