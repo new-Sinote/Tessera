@@ -687,7 +687,7 @@ impl Engine {
         self.inner.on_address_submitted();
     }
 
-    /// Host-focus seam for the GPUI host (no winit/egui focus events):
+    /// Host-focus seam for the GPUI host (no legacy focus events):
     /// `window_focused` is the effective focus
     /// (parent window foreground, incl. a CEF child holding OS
     /// focus) and `chrome_focused` says whether shell chrome holds

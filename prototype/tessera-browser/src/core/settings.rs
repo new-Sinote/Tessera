@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-/// Current settings schema version. Version 2 is the Pure Black edition:
+/// Current settings schema version. Current settings schema:
 /// the single pure-black visual language replaces the earlier theme/accent
 /// choices, so those fields are no longer stored.
 pub const SCHEMA_VERSION: u32 = 2;

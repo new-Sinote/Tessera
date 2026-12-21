@@ -8,7 +8,7 @@
 - **Status:** Superseded by the 2026-12-18 CEF decision (see `ENGINE_COMPARISON.md`)
 - **Date:** 2026-12-17
 - **Deciders:** Project founder/direction (user requirement); documented by the research phase.
-- **Related:** [Servo Engine Strategy](../03_SERVO_ENGINE_STRATEGY.md), [Servo research](../research/SERVO_RESEARCH.md), [Architecture overview](../04_ARCHITECTURE_OVERVIEW.md), [Rust stack research](../research/RUST_STACK_AND_WINDOWS_RESEARCH.md), [Market landscape](../02_MARKET_AND_COMPETITOR_LANDSCAPE.md).
+- **Related:** `Servo Engine Strategy` (removed 2026-12-21; see git history), [Servo research](../research/SERVO_RESEARCH.md), `Architecture overview` (removed 2026-12-21; see git history), [Rust stack research](../research/RUST_STACK_AND_WINDOWS_RESEARCH.md), [Market landscape](../02_MARKET_AND_COMPETITOR_LANDSCAPE.md).
 
 ## Context
 

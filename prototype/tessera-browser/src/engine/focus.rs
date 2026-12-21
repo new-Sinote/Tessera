@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn host_focus_seam_enables_page_keyboard_after_tab_switch() {
         // Regression (GPUI spike final review, Important 1): under the
-        // GPUI host neither egui sync nor winit events feed this state,
+        // GPUI host neither shell sync nor platform events feed this state,
         // so `window_focused` stayed false and the page never got the
         // keyboard. The host-focus seam must make the tab-switched
         // page keyboard-eligible when the window is effectively

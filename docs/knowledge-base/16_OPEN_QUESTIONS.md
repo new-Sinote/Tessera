@@ -1,6 +1,6 @@
 # 16 - Open Questions
 
-**Status:** Living list, updated 2026-12-17. Each item states why it matters and how it should be resolved. None of these blocks Phase 2 shell development; several gate later stages as noted in [Roadmap](15_ROADMAP_AND_MILESTONES.md).
+**Status:** Living list, updated 2026-12-17. Each item states why it matters and how it should be resolved. None of these blocks Phase 2 shell development; several gate later stages as noted in `Roadmap` (removed 2026-12-21; see git history).
 
 ## Engine and platform
 
@@ -80,7 +80,7 @@
 ## Resolved during research (for the record)
 
 - **Engine:** Servo (ADR-0001).
-- **UI toolkit for the shell:** eframe/egui 0.38.1, winit + glow for Phase 2, behind a toolkit-encapsulated UI layer; validated as the servoshell-proven stack (see [Rust stack](05_RUST_TECH_STACK.md)).
+- **UI toolkit for the shell:** eframe/egui 0.38.1, winit + glow for Phase 2, behind a toolkit-encapsulated UI layer; validated as the servoshell-proven stack (see `Rust stack` (removed 2026-12-21; see git history)).
 - **WebView2/Chromium foundation:** rejected.
 - **Galileo as proof of Chrome extension compatibility:** rejected; bounded catalog only.
 - **Light Browser benchmarks as independent evidence:** rejected; vendor claims only.

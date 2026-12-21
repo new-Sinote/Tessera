@@ -88,7 +88,7 @@ pub(crate) fn userfree_to_string(value: &CefStringUserfree) -> String {
 }
 
 /// Register a custom context menu: store the callback, suspend the tab's
-/// child HWND (the egui menu would otherwise be covered), hand the
+/// child HWND (the shell menu would otherwise be covered), hand the
 /// snapshot to the shell. Returns false on shutdown, when another modal
 /// is pending for the tab, or when the shell loop is gone (rolled back).
 pub(super) fn begin_context_menu(

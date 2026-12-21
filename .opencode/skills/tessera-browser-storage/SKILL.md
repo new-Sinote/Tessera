@@ -1,80 +1,98 @@
 ---
 name: tessera-browser-storage
-description: Tessera persistent storage conventions — SQLite/rusqlite design for session, history, bookmarks, downloads and permissions (roadmap M2+), plus the existing JSON settings pattern to reuse. Use when implementing or touching persistence, history recording, session restore, bookmarks, downloads records, or storage migrations in prototype/tessera-browser. Note: rusqlite is planned, not yet a dependency.
+description: Tessera persistent storage conventions — shipped SQLite/rusqlite profile DB (schema v8), settings/session persistence, permissions, Shields overrides, downloads, credentials, and migration rules in prototype/tessera-browser. Use when implementing or touching persistence, history recording, session restore, bookmarks/download records, permissions, Shields overrides, vault storage, or storage migrations.
 compatibility: OpenCode
 ---
 
 # Tessera Browser Storage
 
-Status honesty first: **as of 2026-12-18 there is no database in the crate.**
-`Cargo.toml` has `serde`/`serde_json`/`directories` only; the only persisted
-state is `settings.json` (schema v2). Tabs/Spaces/history stacks are
-in-memory (`src/core/mod.rs` `Session`/`Tab`/`Space`, no serde derives).
-This skill encodes the *planned* design (roadmap M2 in
-`C:\Users\Me\.opencode\plan\tessera-next-phases-roadmap.md`) and the patterns
-to follow when implementing it. Update this skill in the same change that
-lands M2, replacing "planned" language with what actually shipped.
+Current reality: the profile DB shipped. `prototype/tessera-browser` uses
+`rusqlite = { version = "0.38.0", features = ["bundled"] }` and persists to
+`%APPDATA%\Tessera\profile.db` (SQLite WAL, `SCHEMA_VERSION = 8`). Settings
+persist separately to `%APPDATA%\Tessera\settings.json` (schema v2, atomic
+write). Do not describe rusqlite, SQLite, or the profile DB as planned or
+missing.
 
-## Existing pattern (settings — reuse its shape)
+## Source of truth
 
-`src/core/settings.rs` is the template: tolerant load (missing fields →
-defaults, corrupt file → defaults + notice, never panic), atomic save via
-temp file + rename (`fs::write` tmp then `fs::rename`, lines ~179-186),
-path from `directories` project dirs (`%APPDATA%\Tessera\`). New stores
-mirror this: load-tolerant, atomic, notice-via-toast on failure, tests with
-temp dirs (existing settings tests remove their dirs — copy that).
+- Schema/migrations/tables: `prototype/tessera-browser/src/core/storage.rs`.
+- Settings and Feature Registry: `src/core/settings.rs`.
+- Session/Tab/Space model and blob format: `src/core/mod.rs`
+  (`serialize_session` / `restore_session_policy`).
+- Shields data/masks: `src/core/shields.rs`.
+- Credentials: `src/core/vault.rs` (DPAPI-sealed; Hello gate in shell).
+- Network inventory (closed endpoints): `src/core/network.rs`.
 
-## Planned SQLite design (M2)
+## Shipped schema (v8, summarized)
 
-- Dependency: `rusqlite` with `bundled` feature (user decision 2026-12-18;
-  no system-SQLite assumption on Windows build machines). API patterns:
-  see the installed `rusqlite-guide` skill (connection, `params!`, CRUD,
-  transactions, migrations). This skill adds Tessera's schema and rules.
-- Location: beside settings — `%APPDATA%\Tessera\tessera.db` via the same
-  `platform::settings_path` parent resolution (don't invent a second root).
-- Mode: WAL, `PRAGMA foreign_keys=ON`, single `Connection` owned by the
-  shell on the **main/winit thread only**. CEF callbacks never touch the DB;
-  they post data through `SharedState`/waker like everything else.
-- Schema versioning: `PRAGMA user_version`; migrations as ordered,
-  append-only SQL steps; unit-test upgrade from v0 and from each prior
-  version with fixture DBs.
-- Tables (v1):
-  - `visits(url, title, visited_at)` — history; recorded at the sync commit
-    point (`sync_active_view` non-pending URL/title landing in
-    `sync_active_tab_from_engine`), canonical-URL dedup already handled by
-    session sync (MISTAKES 38); reloads and redirect hops collapsed by the
-    same rules — do not record in `on_address_change`.
-  - `bookmarks(id, url, title, folder, position, created_at)` — v1 folders
-    are a nullable text column, not a normalized tree.
-  - `session_state(id=1, payload_json, updated_at)` — whole-session blob
-    (spaces, tabs incl. per-tab `history: Vec<String>` + index, active
-    space/tab). Blob-in-SQLite (not normalized tables) keeps restore simple
-    and matches the in-memory structs; revisit only with measured need.
-  - `downloads(id, url, filename, path, state, bytes_total, bytes_done,
-    created_at)` — written by the M1 download handler policy, UI in M4.
-  - `permissions(origin, kind, decision)` — M6; kind ∈ camera/microphone/
-    location/notifications (extend by enum, never free text from pages).
-  - `zoom_sites(origin, level)` — M5; keyed by scheme+host(+port).
-- Session save triggers: debounced ~500ms after any session mutation
-  (tab open/close/switch, navigation commit, reorder), plus flush on clean
-  shutdown. Crash flag: `clean_exit` row/flag set 0 at startup, 1 at clean
-  shutdown; previous-run 0 ⇒ restore + "recovered session" notice.
-- Restore semantics: web tabs restore *discarded* (title/URL/history shown,
-  no CEF browser until activated — reconcile's create-on-active path
-  already keyed by tab_id); internal tabs restore as-is. `engine_name`
-  (`&'static str` on `Tab`) must go before serde derives land — store as
-  skipped/owned string, decide in the M2 implementation and record here.
+Profile DB tables include: `visits` (+FTS5 search), `bookmark_folders`,
+`bookmarks`, `downloads`, `permissions`, `session`, `session_backup(s)`,
+`archive`, `meta`, `credentials`, and `shields_overrides`
+(`host`, `mask`, `updated_at_ms`). Session blobs are versioned JSON stored
+in the DB; the current writer emits v3 blobs with stable Space `id`s and
+the persisted `legacy_global` flag. Restore accepts v1–v3 and rejects blobs
+over the size cap rather than partially restoring.
+
+Key invariants:
+
+- Stable Space IDs (`Space.id: u64`) key CEF contexts and future
+  permission scoping; display names never key storage. Renaming a Space is
+  free and must not orphan cookies, permissions, or session state.
+- Exactly the legacy-global Space keeps the empty isolation key/global CEF
+  context. Fresh-profile zero-workspace/default-area behavior is planned
+  Slice B, not shipped yet—do not change restore semantics for current
+  Studio/Research/Personal profiles.
+- Private tabs write nothing persistent: no visits/bookmarks/downloads/
+  permissions/Shields/session data, and they never sync a persistent Space
+  CEF key.
+- Per-Space permission-host scoping exists in core helpers
+  (`permission_db_host`, `legacy_permission_db_host`,
+  `migrate_permission_hosts_to_ids`) but is **not yet wired** into every
+  GPUI/CEF production path. Do not claim permission separation until the
+  wiring lands (Slice F3).
+
+## Existing patterns to reuse
+
+- **Settings:** tolerant load (missing fields → defaults; corrupt file →
+  defaults + notice, never panic), atomic save via temp file + rename,
+  schema migration, sanitization, and a single writer/logging path. New
+  stores mirror this shape.
+- **Profile DB:** WAL, `PRAGMA foreign_keys=ON` where the store enables it,
+  backup-before-migrate, `user_version` migrations as ordered append-only
+  steps, `quick_check`/quarantine fallback for corrupt DBs, checkpoint on
+  open/close paths, and migration tests per version (including the v7→v8
+  Shields migration).
+- **Session save:** debounced (~500 ms) after mutations, flushed on clean
+  shutdown before CEF shutdown; rotated backups plus a crash marker
+  (`clean_exit`) support recovery. Restore keeps web tab URLs/titles but
+  discards non-active browsers until activation (ActiveOnly policy).
+
+## Threading and error rules
+
+- The DB connection is owned by the shell side on the main/UI thread only.
+  CEF callbacks never touch SQLite; they post data through `SharedState`/
+  waker like every other engine event.
+- Failing DB (locked/corrupt/missing dir) ⇒ fall back to in-memory +
+  toast/notice. Never panic, never block the frame loop on writes
+  (coalesce/debounce), and never swallow save errors silently.
+- Bookmark/history/download URLs and filenames come from pages: store as
+  text, always bind with `params!`, never interpolate into SQL. Sanitize
+  download filenames at the download-handler boundary.
+- Clear-data operations are explicit user actions scoped as documented.
+  `ClearSiteDataTask` still has legacy hardcoded Space names and no GPUI
+  production caller—fix id-keying there before claiming complete
+  per-Space clearing.
 
 ## Rules for any storage change
 
-- Failing DB (locked/corrupt/missing dir) ⇒ fall back to in-memory +
-  toast notice (`SaveState::Error` pattern in settings UI). Never panic,
-  never block the frame loop on writes (coalesce; writes are tiny).
-- Bookmark/history URLs come from pages: store as text, never execute SQL
-  with them interpolated — always `params!`. Filenames from downloads are
-  untrusted input (sanitize at the M1 handler boundary, not here).
-- Clear-data operations are explicit user actions with ranges (M4); no
-  silent retention/expiry policies invented here.
-- Tests: temp-dir DBs only (never the real `%APPDATA%` profile in tests);
-  migration tests per version; corrupt-file fallback test mirroring
-  settings' corrupt-JSON test.
+- Append-only migrations only; bump `SCHEMA_VERSION` and add upgrade tests
+  from every prior version that matters. Never edit an already-shipped
+  migration in place.
+- Tests use temp dirs/temp DBs only—never the real `%APPDATA%` profile.
+  Include corrupt-file fallback and round-trip tests mirroring the
+  settings/storage suites.
+- If a persisted struct changes, keep serde tolerant (`#[serde(default)]`,
+  no `deny_unknown_fields` on session/settings blobs) and prove old blobs
+  still restore.
+- Update `CONTEXT.md` and this skill in the same change whenever shipped
+  schema, paths, or session semantics change.

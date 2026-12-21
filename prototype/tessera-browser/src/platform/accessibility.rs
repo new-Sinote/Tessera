@@ -1,6 +1,6 @@
 //! Windows accessibility probes (F5): OS high-contrast state via
 //! `SystemParametersInfoW(SPI_GETHIGHCONTRAST)`. Read-only; any
-//! failure reports false (normal Pure Black palette).
+//! failure reports false (normal theme palette).
 //!
 //! Mirrors `session_watch.rs`: `#![allow(unsafe_code)]` module with
 //! SAFETY comments per block. Windows-only; other platforms false.

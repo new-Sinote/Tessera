@@ -25,7 +25,7 @@
 
 Tessera is an attempt to build a calm, fast, private desktop browser from scratch in Rust, with [CEF](https://bitbucket.org/chromiumembedded/cef) (Chromium Embedded Framework) as its rendering engine. It is a working name and not yet trademark-cleared.
 
-Most browsers compete by stacking more features onto the same dashboard-shaped chrome. Tessera's bet is the opposite: a quiet, exact interface where hierarchy comes from typography and spacing rather than colour, tabs and Spaces stay out of the way, and resource-heavy behaviour is honest, measurable and visible. The GPUI shell follows the measured Zen Browser chrome (sidebar-first Spaces, Essential pinned sites, Glance peek, splits, Acrylic-window glass) with Arc/Dia sidebar IA; the retired egui "Pure Black" edition remains in git history only. qutebrowser was researched for low-memory behaviour only. No third-party assets, copy or exact layouts are bundled.
+Most browsers compete by stacking more features onto the same dashboard-shaped chrome. Tessera's bet is the opposite: a quiet, exact interface where hierarchy comes from typography and spacing rather than colour, tabs and Spaces stay out of the way, and resource-heavy behaviour is honest, measurable and visible. The GPUI shell follows the measured Zen Browser chrome (sidebar-first Spaces, Essential pinned sites, Glance peek, splits, Acrylic-window glass) with Arc/Dia sidebar IA. qutebrowser was researched for low-memory behaviour only. No third-party assets, copy or exact layouts are bundled.
 
 The repository contains:
 
@@ -36,11 +36,11 @@ The repository contains:
 ## Screenshots
 
 <p align="center">
-  <img src="docs/prototype/screenshots/01-newtab.png" alt="Tessera new tab page (Phase 2 capture, egui era)" width="410">
-  <img src="docs/prototype/screenshots/12-settings.png" alt="Tessera settings page (Phase 2 capture, egui era)" width="410">
+  <img src="docs/prototype/screenshots/01-newtab.png" alt="Tessera new tab page (Phase 2 capture)" width="410">
+  <img src="docs/prototype/screenshots/12-settings.png" alt="Tessera settings page (Phase 2 capture)" width="410">
 </p>
 
-These are Phase 2 verification captures (egui era, 2026-12); the current GPUI Zen chrome is visually different — fresh captures are a follow-up. The full Phase 2 set in [`docs/prototype/screenshots/`](docs/prototype/screenshots/) covers: new tab, local CEF interaction page (load, click, omnibox isolation, typing, wheel, reload), back/forward, new tab with omnibox, real `example.com` rendered by CEF, `Ctrl+Shift+Tab` switch, engine status page, settings, sidebar collapsed with Example Domain, and maximized window. Visual rationale: [GPUI_UI_REPLICATION.md](docs/research/GPUI_UI_REPLICATION.md) (§9.4 parity) and the historical [DESIGN_DIRECTION.md](docs/prototype/DESIGN_DIRECTION.md).
+These are Phase 2 verification captures (2026-12); the current GPUI Zen chrome is visually different — fresh captures are a follow-up. The full Phase 2 set in [`docs/prototype/screenshots/`](docs/prototype/screenshots/) covers: new tab, local CEF interaction page (load, click, omnibox isolation, typing, wheel, reload), back/forward, new tab with omnibox, real `example.com` rendered by CEF, `Ctrl+Shift+Tab` switch, engine status page, settings, sidebar collapsed with Example Domain, and maximized window. Visual rationale: [GPUI_UI_REPLICATION.md](docs/research/GPUI_UI_REPLICATION.md) (§9.4 parity) and the GPUI design skill (`.opencode/skills/tessera-ui-design-system/SKILL.md`).
 
 ## Current state
 
@@ -95,7 +95,7 @@ Gate (last full run 2026-12-21 at `a1f2eaa`; rerun before citing — counts move
 
 ## How it works
 
-The browser is two Cargo packages: the GPUI shell (`prototype/tessera-gpui`, production shell since the egui retirement of 2026-12-21) and the shared core/engine library (`prototype/tessera-browser`). Live status and architecture detail live in [`CONTEXT.md`](CONTEXT.md) (canonical owners below — this section is a summary, not a duplicate).
+The browser is two Cargo packages: the GPUI shell (`prototype/tessera-gpui`, production shell since 2026-12-21) and the shared core/engine library (`prototype/tessera-browser`). Live status and architecture detail live in [`CONTEXT.md`](CONTEXT.md) (canonical owners below — this section is a summary, not a duplicate).
 
 ```mermaid
 flowchart TD
@@ -114,7 +114,7 @@ flowchart TD
 - **Engine/session sync:** Omnibox submissions and Back/Forward are reconciled into CEF before painting; CEF URL/title/navigation events sync back without duplicating history or overwriting a freshly submitted URL (navigation ownership — see `MISTAKES.md` entries 30–39 and 53). Per-frame reconcile first syncs tab→Space isolation keys (private tabs excluded; the legacy Space yields an empty key and stays global), then reconciles browsers.
 - **Input routing:** pointer/wheel/keyboard input goes to the CEF child window natively; shell shortcuts pressed while the page has focus are forwarded by CEF's keyboard handler to the shell; clicking the omnibox returns focus to chrome, clicking the page returns it to content.
 - **Privacy enforcement points:** resource handler (adblock + third-party-cookie filter), `OnBeforeBrowse` (scheme allowlist, HTTPS-first, and pre-request tracking-parameter stripping with Shields `disable_param_stripping` exemptions), load handler (fingerprinting reduction), permission handler (persisted decisions; per-Space host scoping not yet wired), request handler (cert errors hard-blocked; vault-backed HTTP auth), and shell submission (tracking parameters removed before navigation). Baseline CEF switches keep only verified flags (`--disable-extensions`, `--disable-background-networking`, `--no-pings`, `--disable-sync`); experimental memory flags stay gated behind benchmarks.
-- **Design rules:** Zen glass tokens over the Acrylic window backdrop (Tarn Solid dark/light + 10% Space tint), measured density contract (Comfortable tab row 36.0 / title 13.0; Compact 28.0 / 12.0; toolbar 0.0 in both — no top strip), bundled Geist typography, Lucide-only icons, flat surfaces, restrained motion, and honest copy. The former egui Pure Black palette is history, not product branding.
+- **Design rules:** Zen glass tokens over the Acrylic window backdrop (Tarn Solid dark/light + 10% Space tint), measured density contract (Comfortable tab row 36.0 / title 13.0; Compact 28.0 / 12.0; toolbar 0.0 in both — no top strip), bundled Geist typography, Lucide-only icons, flat surfaces, restrained motion, and honest copy. Design tokens live only in `prototype/tessera-gpui/src/theme.rs`.
 - **Explicit engine (no silent substitution):** CEF is the linked web engine, chosen by the user on 2026-12-18 when Servo was removed (see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md)). `--engine=servo`/`webview2` fail with an explicit removal error instead of silently changing engines.
 
 ## Privacy and honesty
@@ -161,12 +161,12 @@ continue/
 │   ├── knowledge-base/               # Phase 1: numbered docs 01-17 + research/ + ADRs + MISTAKES.md
 │   ├── research/                     # audits, CEF integration, peer reviews, Thorium/Ardia/Cra, implementation list
 │   └── prototype/
-│       ├── DESIGN_DIRECTION.md       # historical Pure Black rationale (egui era)
+│       ├── DESIGN_DIRECTION.md       # historical Phase 2 record
 │       ├── DEVELOPMENT_PLAN.md       # Phase 2 plan + Servo/CEF pivot addenda
 │       ├── DEVELOPMENT_REPORT.md     # Phase 2 verified scope, evidence, hashes, gaps
 │       ├── ENGINE_COMPARISON.md      # CEF decision record, limits, E2E status
 │       ├── CEF_HANDLER_PROBES.md     # handler probe evidence (M1+)
-│       └── screenshots/              # Phase 2 captures (egui era)
+│       └── screenshots/              # Phase 2 captures (historical)
 ├── scripts/                              # bundle-sandbox.ps1, build-installer.ps1, shutdown-harness.ps1
 ├── reference/                            # tarn-ui/ non-compiling snapshot (provenance only)
 ├── assets/                               # logo.png (transparent T), app-icon.png, app.ico
@@ -211,7 +211,6 @@ R0–R6 are complete, followed by 2026-12-21: GPUI cutover + egui retirement, an
 - [Knowledge base index](docs/knowledge-base/README.md) — sourced research and design record.
 - [Phase 2 Development Report](docs/prototype/DEVELOPMENT_REPORT.md) — verified scope, commands, executable hash, gaps.
 - [GPUI UI Replication](docs/research/GPUI_UI_REPLICATION.md) — current Zen-chrome parity record (§9.4).
-- [Design Direction (historical)](docs/prototype/DESIGN_DIRECTION.md) — egui-era Pure Black rationale; retained as history.
 - [Development Plan](docs/prototype/DEVELOPMENT_PLAN.md) — executed plan + Servo/CEF pivot addenda.
 - [Engine Comparison / Decision Record](docs/prototype/ENGINE_COMPARISON.md) — CEF pivot record, configuration, limits, E2E status (benchmarks not measured).
 - [Implementation List](docs/research/TESSERA_IMPLEMENTATION_LIST.md) — merged backlog from Thorium/Ardia/Cra, the feature checklist, the review bundle, and repo research.

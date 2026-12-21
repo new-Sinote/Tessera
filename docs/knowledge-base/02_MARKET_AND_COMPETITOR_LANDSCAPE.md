@@ -58,7 +58,7 @@ Galileo shows others see the same opening, but its public evidence is early-stag
 - **Vivaldi** shows the ceiling of customization: tab stacks/tiling/workspaces, command chains, hibernation, panels - at the cost of a closed, heavy HTML UI. **[Verified]** ([Vivaldi research](research/VIVALDI_RESEARCH.md))
 - **qutebrowser** was researched for its **very low RAM usage / memory behaviour** as a QtWebEngine-based browser, not for its keyboard-first UI. Its memory-relevant architecture is a comparison point for shell-vs-engine overhead; no independent RAM measurement was made in this pass. **[Project direction; interpretation]** ([qutebrowser research](research/QUTEBROWSER_RESEARCH.md))
 
-**Our stance:** take the best interaction ideas - Arc/Dia's spatial sidebar and command bar, Zen's calm design and compact mode, Vivaldi's customization depth with safer implementation - and render them with our own Rust `egui` shell and original identity. Do not clone a competitor's look. **[Recommendation; see [UI/UX Design System](10_UI_UX_DESIGN_SYSTEM.md)]**
+**Our stance:** take the best interaction ideas - Arc/Dia's spatial sidebar and command bar, Zen's calm design and compact mode, Vivaldi's customization depth with safer implementation - and render them with our own Rust `egui` shell and original identity. Do not clone a competitor's look. **`Recommendation; see [UI/UX Design System` (removed 2026-12-21; see git history)]**
 
 ### 5. Extension compatibility is the hardest promise
 
@@ -67,7 +67,7 @@ Galileo shows others see the same opening, but its public evidence is early-stag
 - Galileo's public extension catalog is a bounded runtime: static declarativeNetRequest rules, CSS content scripts, toolbar metadata, plus reviewed executable packages disabled until explicit enablement. It is not general Chrome compatibility. **[Verified]** ([GalileoExtensions README](https://github.com/GalileoBrowser/GalileoExtensions))
 - Firefox, Safari/WebKit, and Lilo all document differences even with mature native extension APIs; polyfills only smooth API shape. **[Verified]** ([Extension research](research/EXTENSION_COMPATIBILITY_RESEARCH.md))
 
-**Our stance:** build a real extension runtime around Servo and publish a capability matrix; phase from declarative/CSS and content scripts to background service workers/event pages, tabs/windows/storage APIs, UI surfaces, network hooks, and native messaging. Treat uBlock Origin-class blockers as a stress test, not the starting point. **[Recommendation; see [Extension Compatibility](08_EXTENSION_COMPATIBILITY.md)]**
+**Our stance:** build a real extension runtime around Servo and publish a capability matrix; phase from declarative/CSS and content scripts to background service workers/event pages, tabs/windows/storage APIs, UI surfaces, network hooks, and native messaging. Treat uBlock Origin-class blockers as a stress test, not the starting point. **`Recommendation; see [Extension Compatibility` (removed 2026-12-21; see git history)]**
 
 ### 6. Closed platforms fail users; open ones face sustainability risk
 

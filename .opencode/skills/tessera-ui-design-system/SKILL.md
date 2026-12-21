@@ -1,84 +1,135 @@
 ---
 name: tessera-ui-design-system
-description: Tessera's Pure Black egui design system — palette tokens, Geist/Lucide rules, density metrics, motion, copy voice, and honesty constraints for any UI change in prototype/tessera-browser. Use when adding/changing screens, dialogs, menus, empty states, settings copy, or theme tokens. Tessera design rules override generic egui-ui-design guidance on conflicts.
+description: Tessera's current GPUI/Zen-glass design system — Tarn Solid tokens, Acrylic backdrop, measured density, sidebar-first Zen chrome, Lucide icons, copy voice, and honesty constraints for UI work in prototype/tessera-gpui. Use when adding/changing screens, dialogs, menus, empty states, settings copy, shell layout, or theme tokens.
 compatibility: OpenCode
 ---
 
-# Tessera UI Design System (Pure Black)
+# Tessera UI Design System (GPUI / Zen glass)
 
-Source of truth in-repo: `docs/prototype/DESIGN_DIRECTION.md` (rationale) and
-`src/theme.rs` (tokens). This skill distills them for implementation work.
-When the generic `egui-ui-design` skill and this skill disagree, **this one
-wins** — generic egui ergonomics (layout, IDs, accessibility mechanics)
-still apply underneath.
+Current source of truth: `prototype/tessera-gpui/src/theme.rs` (tokens and
+metrics), `prototype/tessera-gpui/src/shell/` (rendering), `CONTEXT.md`
+(current state), and `docs/research/GPUI_UI_REPLICATION.md` §§12–13
+(parity/cutover record). The retired Pure Black egui design is historical
+only (`docs/prototype/DESIGN_DIRECTION.md`, knowledge-base 10/11): do not
+apply its palette, metrics, merged title/tab bar, or egui component rules
+to new work.
 
-## Palette (neutral only, R=G=B, unit-tested)
+## Design intent
 
-| Token | Value | Use |
-|---|---|---|
-| `bg` | `#000000` | Window background |
-| `surface` | `#090909` | Sidebar / sunken areas |
-| `elevated` | `#101010` | Cards, active tab |
-| `hover` | `#171717` | Hover fills |
-| `border` | `#1C1C1C` | Hairlines, resting borders |
-| `border_strong` | `#2A2A2A` | Hover/focus borders |
-| `text_primary` | `#EEEEEE` | Primary text |
-| `text_secondary` | `#858585` | Secondary text |
-| `text_disabled` | `#484848` | Disabled/hint text |
+- **Calm, sidebar-first Zen chrome.** Navigation, search, Spaces, pinned
+  Essentials, downloads, and settings live in the left sidebar; web content
+  sits in a borderless floating page card on the right.
+- **Hierarchy by type, spacing, surface, and weight** — not decoration,
+  badges, fake counts, or hype.
+- **Honest UI.** Unimplemented or blocked behavior must say so in copy and
+  appearance. Never present a stub/no-op as a working feature.
 
-No accent hues, gradients, glows, coloured shadows, blobs, or badges.
-Status must read through weight/position/wording, not colour (accent use
-for links/focus states was removed deliberately — see DESIGN_DIRECTION).
+## Backdrop and palette
 
-## Type, icons, motion, density
+- Default window backdrop is **Acrylic (`Blurred`)**. `TESSERA_BACKDROP`
+  selects `opaque`, `mica`, or `mica-alt` only for comparison.
+- Blur is window-level. GPUI has no per-element backdrop blur, so panels
+  use translucent tints over the OS backdrop; opaque mode uses the themed
+  solid grounds. Raw color values belong only in `theme.rs`.
+- Dark glass composites include sidebar `0x24271D5C`, card
+  `0xFFFFFF1A`, URL bar `0xFFFFFF1D`, tiles `0xFFFFFF1A`, active tab
+  `0xFFFFFF21`, and purple-tinted text/icons (`TEXT_PRIMARY 0xCBD0D4FF`,
+  `TEXT_SECONDARY 0xC8CDD1FF`, `TEXT_MUTED 0x929598FF`,
+  `TEXT_MICRO 0x6E7072FF`). Opaque dark sidebar/card fallbacks are
+  `0x131313FF` / `0x1F1F1FFF`.
+- Light mode uses near-white glass (`0xF4F4F6` sidebar, white panels) with
+  dark neutral text. Keep both modes readable.
+- Space identity is intentionally restrained: colored dots plus a 6% tint
+  mixed into the dark glass sidebar ground. Do not let Space tint wash out
+  the neutral chrome.
+- Popovers/panels are near-opaque (`0x1C1B19F2` dark, white light) so text
+  over CEF remains legible. Translucent chrome overlays must not obscure
+  controls or rely on blur alone for contrast.
 
-- **Type:** bundled Geist Regular/Medium/SemiBold + Geist Mono (OFL, in
-  `assets/fonts/`); egui defaults only as glyph fallback. No system fonts,
-  no Inter/SF Pro, no italics, no 700+ weights.
-- **Icons:** Lucide only (`egui-lucide`), 18px at 1.6px stroke for interface
-  icons; 16px tab/window glyphs, 13px tab-close, 11px tab mosaic.
-  Monochrome from palette tokens — never tinted per-feature.
-- **Motion:** 0.16s egui animation; 0.0s when Reduce motion is on. Nothing
-  animates decoratively; repaint only when something changed (see `egui`
-  skill: no per-frame costs, no blocking in `ui`).
-- **Density metrics (existing tokens, don't invent new sizes):**
-  Comfortable — title/tab bar 46, toolbar 42, sidebar 236, tabs 30,
-  sidebar rows 34. Compact — 38 / 36 / 212 / 26 / 28. Extend via
-  `Metrics`, not literals in widgets.
+## Typography and icons
 
-## Layout & component rules
+- Bundled **Geist** Regular/Medium/SemiBold and **Geist Mono** are
+  registered at startup; theme font families are `"Geist"` and
+  `"Geist Mono"`. Do not introduce system fonts or new weights without an
+  explicit design decision.
+- Icons are the local Lucide/Tarn subset in
+  `prototype/tessera-gpui/assets/icons/`, embedded through
+  `tarn_icon.rs`. Reuse existing glyphs and semantic theme colors; do not
+  add icon fonts, emoji, decorative badges, or per-feature tinting outside
+  the established Space-dot exception.
+- Favicon/avatar slots are 16px. Loading/missing/internal/private states
+  must remain legible without inventing a favicon or exposing private-tab
+  data on disk.
 
-- Undecorated window, custom title/tab bar (drag region + min/max/close),
-  collapsible sidebar, toolbar with sidebar toggle/back/forward/reload/
-  omnibox. Content area is **not** a `CentralPanel` over the page rect —
-  page clicks/wheel must reach CEF (root-rect scope pattern in
-  `src/ui/content.rs`); regressions here silently eat input.
-- Native child HWND covers the content rect: egui overlays/tooltips/menus
-  cannot paint over web pages. Put interactive chrome in title/toolbar/
-  sidebar rows, or hide the active tab's child window while a modal is up.
-- Tabs: active elevated + primary Medium title + always-visible close X;
-  inactive secondary, hover X; shrink to 40px min with `+N` overflow.
-- Omnibox: flat `surface`, 10px radius, hairline borders; click/Ctrl+L
-  selects all (first keystroke/paste replaces); Esc restores tab URL.
+## Layout, density, and radii
 
-## Copy voice (enforced in review)
+- Sidebar width is **271 logical px**. Header height is **42px**, header
+  buttons **28px**, URL/search pill **36px**, Essentials tiles **37px**,
+  footer **38px**. There is no separate top toolbar strip; the sidebar owns
+  navigation and the search/URL pill.
+- Density contract is non-negotiable:
+  - Comfortable: tab row **36.0**, sidebar title **13.0**, toolbar **0.0**.
+  - Compact: tab row **28.0**, sidebar title **12.0**, toolbar **0.0**.
+  - Keep `TOOLBAR_HEIGHT = 0.0`.
+- Page card radius is **5px** with an **8px** glass inset on top/right/
+  bottom. Rows/tiles use 6.5px radii; panels 12px. Do not invent ad-hoc
+  sizes in widgets—extend `theme.rs` / `density_metrics` when a new token
+  is justified.
+- The editing omnibox is docked in the sidebar below the search pill. Never
+  hide it behind the native CEF child HWND.
+- CEF child HWNDs cover page content. Shell menus/dialogs must be bounded
+  in sidebar/chrome areas or hide the child while open. If a sidebar-hidden
+  top strip is added, subtract its exact height from the CEF content rect.
 
-- Sentence case; short labels have **no trailing periods**; no exclamations
-  or hype. Specific over vague: name the actual engine/limit
-  ("CEF 158.1.1 attached — early preview; pages use a native child window").
-- **Honesty constraints are design requirements:** not-implemented features
-  get placeholder pages/settings copy that says exactly that (bookmarks/
-  history/downloads/extensions today). Policy-only toggles must say policy
-  only. Never add fake counts, fake blocked requests, or implying storage
-  that doesn't exist.
-- Engine wording follows the engine actually attached (sidebar row, new-tab
-  footer, Settings → Engine/About, engine page) — update all together.
+## Components and states
+
+- Tabs: active tab uses translucent selected surface and primary text;
+  inactive tabs use muted text and hover surface. Pinned tabs appear as
+  Essentials tiles and pinned rows; discarded tabs should be visually quiet
+  without fake memory numbers.
+- Spaces: current shipped model still seeds Studio/Research/Personal and
+  supports create/rename/delete. The planned zero-workspace model is not
+  implemented yet—do not copy its future behavior into shipped UI copy.
+- Omnibox: select-all replacement, paste-and-go, Esc restore, ranked
+  suggestions, and disabled-feature discovery. Private tabs suppress stored
+  suggestions and must not leak into persistent UI state.
+- Settings are grouped as Appearance, Performance, Privacy, Features,
+  Spaces, Extensions, Engine, and About. Unavailable features use honest
+  badges/copy (for example Extensions), never fake toggles.
+- Dialogs/prompts: only the active tab's prompt is visible; background-tab
+  prompts queue without stealing focus. Prompt surfaces must hide or
+  bound around CEF correctly.
+
+## Motion and accessibility
+
+- Motion is restrained and functional; respect Reduce motion and avoid
+  decorative looping/layout-shifting animation.
+- Keep text hierarchy by weight, muted level, spacing, and surface—not by
+  adding accent hues.
+- Known limits remain honest: no page AccessKit tree, pointer-heavy shell
+  controls, and incomplete keyboard focus/roles. Do not claim Narrator/NVDA
+  or full keyboard accessibility until actually verified.
+
+## Copy voice and honesty
+
+- Sentence case; short labels have no trailing periods; no exclamations or
+  hype.
+- Name the actual engine/limit where relevant: CEF renders web pages in a
+  borderless floating page card; internal pages are GPUI-drawn.
+- Never claim bundled Tor/VPN, Safe Browsing, crash upload, Widevine,
+  MV3/WebAuthn, measured RAM savings, or working horizontal tabs when they
+  are absent/blocked.
+- Deferred behavior must be labelled in UI copy and `CONTEXT.md`. Examples:
+  live copy-clean link, letterboxing, Shields layers beyond parameter
+  stripping, horizontal tab bar, and complete engine diagnostics.
 
 ## Verification for UI changes
 
-Follow the `egui` skill's version rules (we are on egui 0.38.1 — check
-`Cargo.lock` first; do not guess API names). Screenshot every changed
-screen at both densities via the scripted harness/release run, inspect at
-100% and check disabled/focused/hover states + long-text overflow.
-Run existing tests; add token tests for any palette change (contrast test
-in `theme::tests` must stay green).
+- Run the affected crate gate: `cargo fmt --check`, clippy with
+  `-D warnings`, tests, and release build.
+- For visual changes, launch an isolated profile (`$env:LOCALAPPDATA=<temp>`
+  and temp `APPDATA` where appropriate), inspect both densities/backdrops,
+  hover/disabled/focus states, long-text overflow, and clean close.
+- Update `CONTEXT.md` in the same change when current behavior changes.
+- If a token/metric changes, update this skill and any test asserting the
+  density/theme contract in the same change.

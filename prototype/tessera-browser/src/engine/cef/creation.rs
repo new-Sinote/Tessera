@@ -223,7 +223,7 @@ pub(super) fn apply_tab_window(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
     let os_hidden = visible && unsafe { IsWindowVisible(hwnd as *mut core::ffi::c_void) } == 0;
     if applied_visible != Some(visible) || os_hidden {
         // SAFETY: `hwnd` is the live CEF child window handle obtained above.
-        // `SW_SHOWNOACTIVATE` displays it without taking focus from egui.
+        // `SW_SHOWNOACTIVATE` displays it without taking focus from the shell.
         unsafe {
             ShowWindow(
                 hwnd as *mut core::ffi::c_void,
@@ -277,7 +277,7 @@ pub(super) fn apply_tab_window(tab_id: u64, shared: &Arc<Mutex<SharedState>>) {
 }
 
 /// Return OS keyboard focus from a CEF/WebView2 child to the parent window
-/// (and therefore the egui chrome). Called on the winit thread.
+/// (and therefore the shell chrome). Called on the shell thread.
 pub(super) fn focus_parent_window(parent_hwnd: isize) {
     if parent_hwnd == 0 {
         return;

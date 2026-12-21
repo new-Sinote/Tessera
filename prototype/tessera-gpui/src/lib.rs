@@ -27,7 +27,7 @@ fn backdrop_from_env() -> WindowBackgroundAppearance {
 }
 
 /// Bundled Geist weights (SIL OFL 1.1), registered with GPUI's text
-/// system at startup. Bytes are borrowed from the egui shell's assets
+/// system at startup. Bytes are borrowed from the shell's assets
 /// so the GPUI shell ships the same faces without duplicating files.
 const GEIST_FONTS: &[&[u8]] = &[
     include_bytes!("../../tessera-browser/assets/fonts/Geist-Regular.ttf"),
@@ -40,7 +40,7 @@ const GEIST_FONTS: &[&[u8]] = &[
 /// (0 = clean quit). `sandbox_info` is the bootstrap-owned CEF
 /// sandbox context in bundle mode, null in plain-binary mode.
 ///
-/// Startup mirrors the egui shell's `run_app` (and the plain-binary
+/// Startup mirrors the shell's `run_app` (and the plain-binary
 /// `main` this replaces): DLL search-path hardening first, then the
 /// CEF helper-process exit, then the single-instance gate,
 /// DLL-beside-exe scan, and the kill-on-close job. Helpers are this
@@ -58,10 +58,10 @@ pub fn run(sandbox_info: *mut u8) -> i32 {
         return 1;
     }
 
-    // Single-instance gate (same named mutex as the egui shell): a
+    // Single-instance gate (same named mutex as the shell): a
     // secondary launch activates the existing window and exits
     // before CEF initialization, so the GPUI shell can never run
-    // beside the egui shell against the shared CEF cache. The guard
+    // beside another shell against the shared CEF cache. The guard
     // binding lives until `run` returns (process lifetime).
     let _instance_guard = match tessera_browser::platform::single_instance::acquire() {
         Ok(tessera_browser::platform::single_instance::AcquireOutcome::Primary(guard)) => guard,

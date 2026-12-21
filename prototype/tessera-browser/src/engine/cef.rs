@@ -124,7 +124,7 @@ thread_local! {
 /// `cef::LoadFailure` are unchanged.
 pub use super::cef_state::{classify_load_error, LoadFailure};
 
-/// State shared between the egui/winit thread, CEF callbacks and CEF UI tasks.
+/// State shared between the shell/UI thread, CEF callbacks and CEF UI tasks.
 pub(crate) struct SharedState {
     expected_url: Option<String>,
     current_url: Option<String>,
@@ -158,7 +158,7 @@ pub(crate) struct SharedState {
     focus_epoch: u64,
     reset_scroll_on_load: bool,
     /// F10 single modal owner: while active the CEF child HWND is
-    /// hidden (egui dialog/menu/prompt on top) and page focus is blocked.
+    /// hidden (shell dialog/menu/prompt on top) and page focus is blocked.
     modal: ModalOwner,
     /// F7: typed load failure pending → child hidden so the shell's
     /// error page is visible (same mechanism as the modal owner,
@@ -828,11 +828,11 @@ impl CefEngine {
         self.pane_bounds = panes.iter().map(|(id, bounds, _)| (*id, *bounds)).collect();
         if let Some(focused) = active_id {
             if let Some((_, bounds, _)) = panes.iter().find(|(id, _, _)| *id == focused) {
-                // GPUI shells have no egui paint pass to supply the
+                // GPUI shells have no shell paint pass to supply the
                 // focused pane's bounds (`paint_active_content` writes
-                // them every egui frame from this same map), so record
+                // them every shell frame from this same map), so record
                 // the active pane's rect into its SharedState here as
-                // well. For the egui shell this writes the identical
+                // well. For the shell this writes the identical
                 // value paint would write; the apply task at the end
                 // of reconcile moves the child exactly as the
                 // paint-driven path does.
@@ -1348,7 +1348,7 @@ impl CefEngine {
         }
     }
 
-    /// Host-focus seam for the GPUI host (no winit/egui focus events of
+    /// Host-focus seam for the GPUI host (no legacy focus events of
     /// its own): the caller supplies the effective window focus
     /// (parent-is-foreground, including a CEF child holding OS focus)
     /// and whether chrome holds keyboard focus. Updates the shared

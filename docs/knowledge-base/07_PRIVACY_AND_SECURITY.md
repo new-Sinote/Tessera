@@ -115,7 +115,7 @@ Brave's approach: block/modify APIs to make instances similar, plus **randomize 
 
 ## Extensions and privacy
 
-Extension permissions are a major attack surface. Security requirements are detailed in [Extension Compatibility](08_EXTENSION_COMPATIBILITY.md): least-privilege manifests, explicit permission review, no silent updates that widen permissions, isolated worlds, broker enforcement, strict CSP (no remote code), reviewed/signed catalog, and easy disable/remove. **[Recommendation]**
+Extension permissions are a major attack surface. Security requirements are detailed in `Extension Compatibility` (removed 2026-12-21; see git history): least-privilege manifests, explicit permission review, no silent updates that widen permissions, isolated worlds, broker enforcement, strict CSP (no remote code), reviewed/signed catalog, and easy disable/remove. **[Recommendation]**
 
 ## Telemetry, diagnostics, and endpoint disclosure
 

@@ -34,7 +34,7 @@ use super::{classify_load_error, lock_state, SharedState, UiWaker};
 
 // File chooser policy (probed): CEF's default implementation shows the
 // native Windows picker, selection and cancel both behaved correctly in
-// live testing, and a custom egui picker would be strictly worse. The
+// live testing, and a custom picker would be strictly worse. The
 // handler therefore explicitly returns 0 (use default) — an accepted
 // default, logged behind `TESSERA_DIALOG_PROBE`, not an unwired gap.
 wrap_dialog_handler! {

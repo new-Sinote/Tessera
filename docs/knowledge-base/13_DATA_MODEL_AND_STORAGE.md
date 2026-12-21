@@ -189,7 +189,7 @@ Final schema will evolve; every change requires a migration and tests. Sensitive
 
 ## Settings
 
-- Prototype (schema version 2, Pure Black edition): `%APPDATA%\Tessera\settings.json` stores `schema_version`, `appearance` (`density`, `reduce_motion`), `performance` (`memory_saver`, `protect_activity`, `never_sleep_pinned`) and `privacy` (four policy toggles). Atomic write via temp file + rename; missing fields/sections default; invalid values or legacy `appearance.theme`/`appearance.accent` keys are ignored; `protect_activity` is forced true and `schema_version` forced to 2 on load. **[Implemented in prototype]**
+- Historical note (schema version 2): `%APPDATA%\Tessera\settings.json` stores `schema_version`, `appearance` (`density`, `reduce_motion`), `performance` (`memory_saver`, `protect_activity`, `never_sleep_pinned`) and `privacy` (four policy toggles). Atomic write via temp file + rename; missing fields/sections default; invalid values or legacy `appearance.theme`/`appearance.accent` keys are ignored; `protect_activity` is forced true and `schema_version` forced to 2 on load. **[Implemented in prototype]**
 - Target: `settings.toml` with typed serde structs, validation/clamping, per-section reset, export/import, migrations keyed by schema version. Settings changes are persisted via storage worker; UI state updates optimistically. **[Recommendation]**
 - Secrets excluded from settings files. Managed/policy overrides later in a separate read-only layer. **[Policy]**
 

@@ -140,4 +140,4 @@ Note on crate-version hygiene: the R6 findings above are a cache snapshot. Versi
 - [Privacy and Security](07_PRIVACY_AND_SECURITY.md) — parent policy; credentials section this doc expands.
 - [Data Model and Storage](13_DATA_MODEL_AND_STORAGE.md) — `profile.db` home of the sealed blobs; binding wording superseded here as noted.
 - [Windows Integration](12_WINDOWS_INTEGRATION.md) — DPAPI/Credential Manager storage direction.
-- [Roadmap and Milestones](15_ROADMAP_AND_MILESTONES.md) and [Implementation Roadmap](../research/IMPLEMENTATION_ROADMAP.md) R6 — where this vault sits in sequencing.
+- `Roadmap and Milestones` (removed 2026-12-21; see git history) and [Implementation Roadmap](../research/IMPLEMENTATION_ROADMAP.md) R6 — where this vault sits in sequencing.

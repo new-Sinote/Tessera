@@ -151,14 +151,14 @@ Tiers: **P0** = Phase 2 shell prototype; **P1** = first runnable engine integrat
 
 | Feature | Tier | Notes |
 |---|---|---|
-| Design system: Pure Black single neutral palette, Geist type, Lucide icons, density | P0 (implemented) / P1 full | [Doc 10-11](10_UI_UX_DESIGN_SYSTEM.md). Theme switching, accent colours and light/dark modes were dropped from Phase 2 by the Pure Black brief and are future customization work, not current features. |
+| Design system: Pure Black single neutral palette, Geist type, Lucide icons, density | P0 (implemented) / P1 full | `Doc 10-11` (removed 2026-12-21; see git history). Theme switching, accent colours and light/dark modes were dropped from Phase 2 by the Pure Black brief and are future customization work, not current features. |
 | Sidebar layout options (left/right/hidden), compact mode, tab style variants | P1-P2 | |
 | Command bar / command palette (`Ctrl+K`) with all actions searchable | P0 basic navigation? P1 full command registry | Arc/Dia-style command bar on our own command registry |
 | Keyboard shortcuts + remapping, vim-like key hints (optional) | P1-P2 | Progressive, off by default |
 | Start/new-tab page customization (backgrounds, shortcuts, layout, search) | P1-P2 | |
 | Custom CSS themes / Zen Mod-like store; validated and sandboxed | P3 | Never privileged JS |
 | Toolbars/status bar toggles, tab bar position | P2 | |
-| Profiles/Spaces tab sets and names | P0 (implemented); profile colour tags/icons are later | Pure Black edition has no Space colours |
+| Profiles/Spaces tab sets and names | P0 (implemented); profile colour tags/icons are later | Current shell uses restrained Space tints/dots |
 | Theme export/import | P2-P3 | |
 
 ### Windows platform and release engineering
@@ -194,4 +194,4 @@ A release may be called a public alpha only when:
 
 ## Phase 2 prototype deliverable (exact subset)
 
-Implemented in the Phase 2 Pure Black shell: custom title bar with compact tabs, collapsible sidebar with Spaces and Library links and honest engine/profile rows, minimal toolbar (sidebar toggle, back/forward/reload, omnibox with internal-page/URL/search parsing and select-all replacement), date-led minimal new-tab page, settings interface (Appearance, Performance, Privacy & security, Extensions, Engine, About) with working density, Reduce motion, memory-saver policy and stored toggles saved locally, engine-status page, engine-pending page, and placeholder library pages. Settings use `%APPDATA%\Tessera\settings.json` schema 2. No network fetching, no web rendering, no real blocking, no passwords, no extensions, no AI features. Full keyboard focus traversal and screen-reader labeling are open gaps. See the [Development Report](../prototype/DEVELOPMENT_REPORT.md) for verified details and limitations.
+Implemented in the Phase 2 shell (historical): custom title bar with compact tabs, collapsible sidebar with Spaces and Library links and honest engine/profile rows, minimal toolbar (sidebar toggle, back/forward/reload, omnibox with internal-page/URL/search parsing and select-all replacement), date-led minimal new-tab page, settings interface (Appearance, Performance, Privacy & security, Extensions, Engine, About) with working density, Reduce motion, memory-saver policy and stored toggles saved locally, engine-status page, engine-pending page, and placeholder library pages. Settings use `%APPDATA%\Tessera\settings.json` schema 2. No network fetching, no web rendering, no real blocking, no passwords, no extensions, no AI features. Full keyboard focus traversal and screen-reader labeling are open gaps. See the [Development Report](../prototype/DEVELOPMENT_REPORT.md) for verified details and limitations.

@@ -10,7 +10,7 @@
 #   tessera_gpui.exe.manifest (from cef build_util)
 #   CEF runtime files + locales copied beside them.
 # Defaults bundle the shipping GPUI shell (`prototype\tessera-gpui`).
-# The legacy egui reference crate still bundles via
+# The legacy reference crate still bundles via
 # `-SourceRoot ..\tessera-browser -DllName tessera_browser.dll
 #  -ExeName tessera_browser.exe`.
 # Prereq: cargo build (debug) or cargo build --release, with the

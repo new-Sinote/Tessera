@@ -11,10 +11,10 @@
 ## How to read this knowledge base
 
 1. Start with [Project Vision](01_PROJECT_VISION.md) and [Market and Competitor Landscape](02_MARKET_AND_COMPETITOR_LANDSCAPE.md).
-2. Read the engine and architecture set: [Servo Engine Strategy](03_SERVO_ENGINE_STRATEGY.md), [Architecture Overview](04_ARCHITECTURE_OVERVIEW.md), [Rust Tech Stack](05_RUST_TECH_STACK.md).
-3. Read the product/engineering pillars: [Memory and Performance](06_MEMORY_AND_PERFORMANCE.md), [Privacy and Security](07_PRIVACY_AND_SECURITY.md), [Extension Compatibility](08_EXTENSION_COMPATIBILITY.md).
-4. Read the build-out set: [Functionality Scope](09_BROWSER_FUNCTIONALITY_SCOPE.md), [UI/UX Design System](10_UI_UX_DESIGN_SYSTEM.md), [Theming and Customization](11_THEMING_AND_CUSTOMIZATION.md), [Windows Integration](12_WINDOWS_INTEGRATION.md), [Data and Storage](13_DATA_MODEL_AND_STORAGE.md), [Testing and Quality](14_TESTING_AND_QUALITY.md).
-5. Finish with [Roadmap](15_ROADMAP_AND_MILESTONES.md) and [Open Questions](16_OPEN_QUESTIONS.md).
+2. Read the engine and architecture set: `Servo Engine Strategy` (removed 2026-12-21; see git history), `Architecture Overview` (removed 2026-12-21; see git history), `Rust Tech Stack` (removed 2026-12-21; see git history).
+3. Read the product/engineering pillars: [Memory and Performance](06_MEMORY_AND_PERFORMANCE.md), [Privacy and Security](07_PRIVACY_AND_SECURITY.md), `Extension Compatibility` (removed 2026-12-21; see git history).
+4. Read the build-out set: [Functionality Scope](09_BROWSER_FUNCTIONALITY_SCOPE.md), `UI/UX Design System` (removed 2026-12-21; see git history), `Theming and Customization` (removed 2026-12-21; see git history), [Windows Integration](12_WINDOWS_INTEGRATION.md), [Data and Storage](13_DATA_MODEL_AND_STORAGE.md), [Testing and Quality](14_TESTING_AND_QUALITY.md).
+5. Finish with `Roadmap` (removed 2026-12-21; see git history) and [Open Questions](16_OPEN_QUESTIONS.md).
 6. Decisions live in [decisions/README.md](decisions/README.md); the engine decision is [ADR-0001](decisions/ADR-0001-SERVO-AS-RENDERING-ENGINE.md).
 7. Raw evidence, methodology notes, and full source tables are in [`research/`](research/).
 
@@ -38,19 +38,19 @@ All access dates are **2026-12-17** unless stated otherwise. Release dates, star
 |---|---|---|
 | 01 | [Project Vision](01_PROJECT_VISION.md) | Why this browser exists, who it is for, what "better" means, non-goals. |
 | 02 | [Market and Competitor Landscape](02_MARKET_AND_COMPETITOR_LANDSCAPE.md) | How 13+ browsers/engines compare and what to learn or avoid. |
-| 03 | [Servo Engine Strategy](03_SERVO_ENGINE_STRATEGY.md) | What Servo does today, its WPT evidence, gaps, embedding route, upgrade/LTS plan. |
-| 04 | [Architecture Overview](04_ARCHITECTURE_OVERVIEW.md) | Crate boundaries, main-thread rule, engine/browser responsibilities, data flows. |
-| 05 | [Rust Tech Stack](05_RUST_TECH_STACK.md) | Chosen UI toolkit, core crates, versions, and why alternatives were rejected. |
+| 03 | `Servo Engine Strategy` (removed 2026-12-21; see git history) | What Servo does today, its WPT evidence, gaps, embedding route, upgrade/LTS plan. |
+| 04 | `Architecture Overview` (removed 2026-12-21; see git history) | Crate boundaries, main-thread rule, engine/browser responsibilities, data flows. |
+| 05 | `Rust Tech Stack` (removed 2026-12-21; see git history) | Chosen UI toolkit, core crates, versions, and why alternatives were rejected. |
 | 06 | [Memory and Performance](06_MEMORY_AND_PERFORMANCE.md) | Memory sources, Windows metrics, tab lifecycle, safeguards, benchmark protocol. |
 | 07 | [Privacy and Security](07_PRIVACY_AND_SECURITY.md) | Threat model, defaults, content blocking, permissions, sandbox reality, updates, credentials. |
-| 08 | [Extension Compatibility](08_EXTENSION_COMPATIBILITY.md) | What makes Chrome extensions work, MV2/MV3 differences, runtime architecture, phased plan. |
+| 08 | `Extension Compatibility` (removed 2026-12-21; see git history) | What makes Chrome extensions work, MV2/MV3 differences, runtime architecture, phased plan. |
 | 09 | [Browser Functionality Scope](09_BROWSER_FUNCTIONALITY_SCOPE.md) | Full browser feature inventory with MVP / later / research tiers. |
-| 10 | [UI/UX Design System](10_UI_UX_DESIGN_SYSTEM.md) | Pure Black visual identity, tokens, typography, layout, components, interaction model, prototype screen specs. |
-| 11 | [Theming and Customization](11_THEMING_AND_CUSTOMIZATION.md) | Implemented Pure Black tokens/density/settings schema; future customization, custom CSS and shortcuts, safety. |
+| 10 | UI/UX Design System | Superseded — current design lives in `../../.opencode/skills/tessera-ui-design-system/SKILL.md` and `theme.rs`. |
+| 11 | Theming and Customization | Superseded — current tokens/theme live in `theme.rs`; see the UI design skill. |
 | 12 | [Windows Integration](12_WINDOWS_INTEGRATION.md) | Custom title bar, default browser, notifications, installer/updater, single instance. |
 | 13 | [Data Model and Storage](13_DATA_MODEL_AND_STORAGE.md) | Profiles, schema, sessions, sync, import/export, secrets, migrations. |
 | 14 | [Testing and Quality](14_TESTING_AND_QUALITY.md) | Test pyramid, engine conformance, performance gates, security, release criteria. |
-| 15 | [Roadmap and Milestones](15_ROADMAP_AND_MILESTONES.md) | 14 stages from architecture validation to packaged release, dependencies and risks. No invented dates. |
+| 15 | `Roadmap and Milestones` (removed 2026-12-21; see git history) | 14 stages from architecture validation to packaged release, dependencies and risks. No invented dates. |
 | 16 | [Open Questions](16_OPEN_QUESTIONS.md) | Unresolved technical, product, legal, and organizational questions. |
 
 ## Research library (`research/`)
@@ -103,7 +103,7 @@ All access dates are **2026-12-17** unless stated otherwise. Release dates, star
 ## Current status and next step
 
 - Phase 1 research and KB: this directory. Research files are evidence notes; core docs are the synthesis.
-- Phase 2: the first Windows shell prototype and its plan/report live under `docs/prototype/`: [Development Plan](../prototype/DEVELOPMENT_PLAN.md), [Design Direction](../prototype/DESIGN_DIRECTION.md), [Development Report](../prototype/DEVELOPMENT_REPORT.md), [executable](https://github.com/new-Sinote/continue) (bundle rebuilt locally; `docs/prototype/bin/` copy removed in cleanup) and [14 screenshots](../prototype/screenshots/). The final build implements the Pure Black edition (AIX × Dia) shell. Project overview, current state and roadmap are summarized in the top-level [`README.md`](../../README.md).
+- Phase 2: the first Windows shell prototype and its plan/report live under `docs/prototype/`: [Development Plan](../prototype/DEVELOPMENT_PLAN.md), [UI design skill](../../.opencode/skills/tessera-ui-design-system/SKILL.md), [Development Report](../prototype/DEVELOPMENT_REPORT.md), [executable](https://github.com/new-Sinote/continue) (bundle rebuilt locally; `docs/prototype/bin/` copy removed in cleanup) and [14 screenshots](../prototype/screenshots/). The final build implements the Pure Black edition (AIX × Dia) shell. Project overview, current state and roadmap are summarized in the top-level [`README.md`](../../README.md).
 - The prototype's content area is clearly labelled and is **not** a rendering engine: Servo is not attached in Phase 2. See the Development Report for verified scope, commands and known gaps (keyboard traversal, screen readers, DPI).
 
 ## Maintenance rules

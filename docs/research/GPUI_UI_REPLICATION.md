@@ -13,7 +13,7 @@ Rebuild Tessera's shell UI in GPUI Kit (`gpui-kit` crate) so that the
 result is **functionally one-for-one** with the current egui shell:
 same screens, same navigation, same keyboard shortcuts, same dialogs
 and their semantics, same settings surfaces, same visual identity
-(Pure Black neutral ramp, Geist type, Lucide icons) — while using
+(neutral token ramp, Geist type, Lucide icons) — while using
 GPUI Kit components and GPUI's entity/element model instead of egui
 immediate-mode widgets.
 

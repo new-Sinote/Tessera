@@ -1,7 +1,7 @@
 # 01 - Project Vision
 
 **Status:** Foundational. Adopted 2026-12-17.
-**Evidence basis:** [Market landscape](02_MARKET_AND_COMPETITOR_LANDSCAPE.md), [Servo strategy](03_SERVO_ENGINE_STRATEGY.md), [Performance research](research/PERFORMANCE_MEMORY_BENCHMARK_RESEARCH.md), [UI/UX design system](10_UI_UX_DESIGN_SYSTEM.md).
+**Evidence basis:** [Market landscape](02_MARKET_AND_COMPETITOR_LANDSCAPE.md), `Servo strategy` (removed 2026-12-21; see git history), [Performance research](research/PERFORMANCE_MEMORY_BENCHMARK_RESEARCH.md), `UI/UX design system` (removed 2026-12-21; see git history).
 
 ## One sentence
 
@@ -67,7 +67,7 @@ We will not promise numbers we have not measured here. The target outcomes to va
 
 ## Success criteria for the first prototype (Phase 2)
 
-A Windows executable that opens a polished, browser-like window with custom title bar, tab bar, navigation controls, address bar, sidebar, new-tab page, settings interface, and a clearly labelled Servo-ready content area; builds from documented source; verified by launch, screenshot, and clean exit; with honest documentation of what is not integrated yet. The prototype does **not** yet render websites, because Servo engine integration is a separate, later stage documented in [Roadmap](15_ROADMAP_AND_MILESTONES.md). **[Requirement: Phase 2 brief]**
+A Windows executable that opens a polished, browser-like window with custom title bar, tab bar, navigation controls, address bar, sidebar, new-tab page, settings interface, and a clearly labelled Servo-ready content area; builds from documented source; verified by launch, screenshot, and clean exit; with honest documentation of what is not integrated yet. The prototype does **not** yet render websites, because Servo engine integration is a separate, later stage documented in `Roadmap` (removed 2026-12-21; see git history). **[Requirement: Phase 2 brief]**
 
 ## Long-term vision
 
@@ -79,4 +79,4 @@ A browser that earns a place as a daily driver on Windows because it is:
 - **Genuinely customizable and beautiful**;
 - **Built on an independent Rust engine**, contributing fixes upstream to Servo and proving the engine can power a real product.
 
-That is the mission. The [roadmap](15_ROADMAP_AND_MILESTONES.md) turns it into stages.
+That is the mission. The `roadmap` (removed 2026-12-21; see git history) turns it into stages.
