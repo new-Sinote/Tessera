@@ -990,6 +990,10 @@ pub struct BrowserShell {
     folder_cache: Vec<tessera_browser::core::storage::BookmarkFolder>,
     archive_cache: Vec<tessera_browser::core::storage::ArchivedTab>,
     download_cache: Vec<tessera_browser::core::storage::DownloadRecord>,
+    /// D1: decoded favicon images by tab id (Arc-shared render
+    /// images; memory-only — private-tab icons are dropped on
+    /// close like every other private datum, F21).
+    tab_icons: HashMap<u64, std::sync::Arc<gpui_kit::RenderImage>>,
 }
 
 impl BrowserShell {
@@ -1227,6 +1231,7 @@ impl BrowserShell {
             folder_cache: Vec::new(),
             archive_cache: Vec::new(),
             download_cache: Vec::new(),
+            tab_icons: HashMap::new(),
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -1301,6 +1306,7 @@ impl BrowserShell {
             folder_cache: Vec::new(),
             archive_cache: Vec::new(),
             download_cache: Vec::new(),
+            tab_icons: HashMap::new(),
             content_bounds: None,
             measured_bounds: Rc::new(Cell::new(None)),
             window_scale_factor: 1.0,
@@ -2259,6 +2265,84 @@ impl BrowserShell {
         cx.notify();
     }
 
+    /// D1: decode a favicon PNG into a render image (16px slot).
+    /// Returns None on any decode failure (letter fallback stands).
+    fn decode_favicon(png: &[u8]) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+        let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+        let (w, h) = (image.width(), image.height());
+        if w == 0 || h == 0 || w > 256 || h > 256 {
+            return None;
+        }
+        let mut rgba = image.into_rgba8();
+        // GPUI frames are BGRA; swap R/B per pixel.
+        let raw: &mut [u8] = rgba.as_mut();
+        for i in (0..raw.len()).step_by(4) {
+            raw.swap(i, i + 2);
+        }
+        let frame = image::Frame::new(rgba);
+        Some(std::sync::Arc::new(gpui_kit::RenderImage::new(
+            smallvec::smallvec![frame],
+        )))
+    }
+
+    /// D1-D3: drain engine feedback into the session tabs + icon
+    /// cache. Called per frame alongside `sync_from_engine`;
+    /// changes report whether anything moved (shell notifies).
+    fn sync_tab_feedback(&mut self) -> bool {
+        let Some(feedback) = self
+            .engine
+            .as_mut()
+            .map(|engine| engine.take_tab_feedback())
+        else {
+            return false;
+        };
+        let mut changed = false;
+        for item in feedback {
+            let tab = self.session.tab_by_id(item.tab_id);
+            let Some(tab) = tab else {
+                // Tab closed: shed its icon (private icons too).
+                if self.tab_icons.remove(&item.tab_id).is_some() {
+                    changed = true;
+                }
+                continue;
+            };
+            if tab.loading != item.loading || tab.audible != item.audible || tab.muted != item.muted
+            {
+                changed = true;
+            }
+            if let Some(png) = &item.icon_png {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.tab_icons.entry(item.tab_id)
+                {
+                    if let Some(decoded) = Self::decode_favicon(png) {
+                        slot.insert(decoded);
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(tab_mut) = self.session.tab_mut_by_id_for_feedback(item.tab_id) {
+                tab_mut.loading = item.loading;
+                tab_mut.audible = item.audible;
+                tab_mut.muted = item.muted;
+            }
+        }
+        changed
+    }
+
+    /// D3: toggle mute for one tab (speaker button). Session
+    /// flag + engine task; forced dirty is NOT used (mute is
+    /// session-only state, never serialized).
+    pub(crate) fn toggle_tab_muted(&mut self, tab_id: u64) {
+        let Some(tab) = self.session.tab_mut_by_id_for_feedback(tab_id) else {
+            return;
+        };
+        let next = !tab.muted;
+        tab.muted = next;
+        if let Some(engine) = &mut self.engine {
+            engine.set_tab_audio_muted(tab_id, next);
+        }
+    }
+
     /// Pulls the active web view's committed URL/title into the session
     /// (the spike's half of `ui/mod.rs` `sync_engine_to_session`; the
     /// egui shell's history/persistence writes stay egui-side).
@@ -2284,6 +2368,10 @@ impl BrowserShell {
         // shell-originated navigations clean at submit time.
         let url = url.to_owned();
         let title = state.title.clone();
+        if let Some(tab) = self.session.active_tab_mut() {
+            tab.loading = state.loading;
+            tab.muted = state.muted;
+        }
         if self
             .session
             .sync_active_tab_from_engine(&url, title.as_deref(), state.pending)
@@ -2768,6 +2856,9 @@ impl BrowserShell {
 
     pub fn close_tab_by_id(&mut self, id: u64) {
         self.session.close_tab_by_id(id);
+        // D1: shed the closed tab's favicon (private icons are
+        // memory-only and die with the tab, F21).
+        self.tab_icons.remove(&id);
         self.omnibox_editing = false;
         let now = now_ms();
         self.mark_session_dirty(now);
@@ -3604,6 +3695,9 @@ impl Render for BrowserShell {
         // (§9.3 item 1) — wake delivery is best-effort, the frame
         // sync is not.
         self.sync_from_engine(window, cx);
+        // D1-D3: pump per-tab feedback (loading/audible/muted/icons)
+        // into session + icon cache before rendering rows.
+        self.sync_tab_feedback();
         self.note_download_changes();
         self.poll_credential_harvest();
         if let Some(engine) = &mut self.engine {
@@ -5488,6 +5582,26 @@ mod tests {
             shell.session.tab_by_id(reopened).expect("tab").url,
             "https://example.com/back"
         );
+    }
+
+    #[test]
+    fn favicon_decode_accepts_png_and_rejects_garbage() {
+        // 1x1 transparent PNG.
+        const PNG_1X1: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
+        assert!(BrowserShell::decode_favicon(PNG_1X1).is_some());
+        assert!(BrowserShell::decode_favicon(b"not a png").is_none());
+        assert!(BrowserShell::decode_favicon(&[]).is_none());
+    }
+
+    #[test]
+    fn feedback_toggle_mute_flips_session_flag() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let id = shell.session.default_tabs[0].id;
+        shell.toggle_tab_muted(id);
+        assert!(shell.session.tab_by_id(id).expect("tab").muted);
+        shell.toggle_tab_muted(id);
+        assert!(!shell.session.tab_by_id(id).expect("tab").muted);
+        shell.toggle_tab_muted(u64::MAX);
     }
 
     #[test]

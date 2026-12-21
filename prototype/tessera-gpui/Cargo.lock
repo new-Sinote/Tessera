@@ -7033,7 +7033,9 @@ dependencies = [
  "embed-resource",
  "gpui",
  "gpui-kit",
+ "image",
  "raw-window-handle",
+ "smallvec",
  "tessera-browser",
  "windows-sys 0.61.2",
 ]

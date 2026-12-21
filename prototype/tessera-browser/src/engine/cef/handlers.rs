@@ -3,21 +3,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 use cef::rc::Rc;
 use cef::{
     wrap_app, wrap_audio_handler, wrap_browser_process_handler, wrap_client,
-    wrap_context_menu_handler, wrap_dialog_handler, wrap_display_handler, wrap_drag_handler,
-    wrap_find_handler, wrap_focus_handler, wrap_keyboard_handler, wrap_load_handler,
-    wrap_print_handler, App, AudioHandler, AudioParameters, Browser, BrowserProcessHandler,
-    CefString, CefStringList, Client, CommandLine, ContextMenuHandler, ContextMenuParams,
-    DialogHandler, DisplayHandler, DownloadHandler, DragData, DragHandler, DragOperationsMask,
-    Errorcode, EventFlags, FileDialogCallback, FileDialogMode, FindHandler, FocusHandler, Frame,
-    ImplApp, ImplAudioHandler, ImplBrowserProcessHandler, ImplClient, ImplCommandLine,
-    ImplContextMenuHandler, ImplContextMenuParams, ImplDialogHandler, ImplDisplayHandler,
-    ImplDragData, ImplDragHandler, ImplFindHandler, ImplFocusHandler, ImplFrame,
-    ImplKeyboardHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPrintHandler,
-    ImplRunContextMenuCallback, JsdialogHandler, KeyEvent, KeyEventType, KeyboardHandler,
-    LifeSpanHandler, LoadHandler, MenuModel, PermissionHandler, PrintHandler, Rect, RequestHandler,
-    RunContextMenuCallback, TransitionType, WrapApp, WrapAudioHandler, WrapBrowserProcessHandler,
-    WrapClient, WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapDragHandler,
-    WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
+    wrap_context_menu_handler, wrap_dialog_handler, wrap_display_handler,
+    wrap_download_image_callback, wrap_drag_handler, wrap_find_handler, wrap_focus_handler,
+    wrap_keyboard_handler, wrap_load_handler, wrap_print_handler, App, AudioHandler,
+    AudioParameters, Browser, BrowserProcessHandler, CefString, CefStringList, Client, CommandLine,
+    ContextMenuHandler, ContextMenuParams, DialogHandler, DisplayHandler, DownloadHandler,
+    DownloadImageCallback, DragData, DragHandler, DragOperationsMask, Errorcode, EventFlags,
+    FileDialogCallback, FileDialogMode, FindHandler, FocusHandler, Frame, Image, ImplApp,
+    ImplAudioHandler, ImplBinaryValue, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler,
+    ImplClient, ImplCommandLine, ImplContextMenuHandler, ImplContextMenuParams, ImplDialogHandler,
+    ImplDisplayHandler, ImplDownloadImageCallback, ImplDragData, ImplDragHandler, ImplFindHandler,
+    ImplFocusHandler, ImplFrame, ImplImage, ImplKeyboardHandler, ImplLoadHandler,
+    ImplMediaAccessCallback, ImplMenuModel, ImplPrintHandler, ImplRunContextMenuCallback,
+    JsdialogHandler, KeyEvent, KeyEventType, KeyboardHandler, LifeSpanHandler, LoadHandler,
+    MenuModel, PermissionHandler, PrintHandler, Rect, RequestHandler, RunContextMenuCallback,
+    TransitionType, WrapApp, WrapAudioHandler, WrapBrowserProcessHandler, WrapClient,
+    WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapDownloadImageCallback,
+    WrapDragHandler, WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler,
+    WrapPrintHandler,
 };
 
 use crate::engine::cef_state::CefState;
@@ -30,7 +33,10 @@ use super::lifespan::CefLifeSpanHandler;
 use super::network::{block_fingerprinting_enabled, FINGERPRINT_REDUCTION_SCRIPT};
 use super::permission::{refresh_tab_suspension, CefPermissionHandler, PermissionCallback};
 use super::request::{tab_url_matches, CefRequestHandler};
-use super::{classify_load_error, lock_state, SharedState, UiWaker};
+use super::{
+    classify_load_error, favicon_url_admissible, icon_png_within_cap, lock_state, SharedState,
+    UiWaker,
+};
 
 // File chooser policy (probed): CEF's default implementation shows the
 // native Windows picker, selection and cancel both behaved correctly in
@@ -142,8 +148,55 @@ wrap_audio_handler! {
     }
 }
 
+wrap_download_image_callback! {
+    pub(super) struct CefFaviconCallback {
+        tab_id: u64,
+        shared: Arc<Mutex<SharedState>>,
+        waker: UiWaker,
+        expected_url: String,
+    }
+
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            http_status_code: ::std::os::raw::c_int,
+            image: Option<&mut Image>,
+        ) {
+            if http_status_code != 200 {
+                return;
+            }
+            let Some(image) = image else {
+                return;
+            };
+            let Some(binary) = image.as_png(1.0, 1, None, None) else {
+                return;
+            };
+            let mut bytes = Vec::new();
+            if binary.data(Some(&mut bytes), 0) == 0 || bytes.is_empty() {
+                return;
+            }
+            if !icon_png_within_cap(&bytes) {
+                return;
+            }
+            let mut state = lock_state(&self.shared);
+            // Drop stale callbacks: only store when the page URL the
+            // download was requested for still matches the tab.
+            if state.icon_url.as_deref() != Some(self.expected_url.as_str()) {
+                return;
+            }
+            if state.icon_png.as_deref() != Some(bytes.as_slice()) {
+                state.icon_png = Some(bytes);
+                drop(state);
+                self.waker.engine_wake();
+            }
+        }
+    }
+}
+
 wrap_display_handler! {
     pub(super) struct CefDisplayHandler {
+        tab_id: u64,
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
     }
@@ -181,6 +234,53 @@ wrap_display_handler! {
                 drop(state);
                 self.waker.engine_wake();
             }
+        }
+
+        fn on_favicon_urlchange(
+            &self,
+            browser: Option<&mut Browser>,
+            icon_urls: Option<&mut CefStringList>,
+        ) {
+            let Some(browser) = browser else {
+                return;
+            };
+            let Some(list) = icon_urls else {
+                return;
+            };
+            // First admissible URL (http/https/data); unchanged URLs
+            // skip the download (SPA churn guard). The safe wrapper
+            // only exposes owned iteration, so clone the (small)
+            // list and consume the clone.
+            let chosen = list
+                .clone()
+                .into_iter()
+                .find(|text| favicon_url_admissible(text));
+            let Some(url) = chosen else {
+                return;
+            };
+            {
+                let mut state = lock_state(&self.shared);
+                if state.icon_url.as_deref() == Some(url.as_str()) {
+                    return;
+                }
+                state.icon_url = Some(url.clone());
+            }
+            let Some(host) = browser.host() else {
+                return;
+            };
+            let mut callback = CefFaviconCallback::new(
+                self.tab_id,
+                Arc::clone(&self.shared),
+                self.waker.clone(),
+                url.clone(),
+            );
+            host.download_image(
+                Some(&CefString::from(url.as_str())),
+                1,
+                64,
+                0,
+                Some(&mut callback),
+            );
         }
 
         fn on_media_access_change(
@@ -309,10 +409,19 @@ wrap_load_handler! {
         ) {
             let mut state = lock_state(&self.shared);
             let loading = is_loading != 0;
+            // D2: mirror the load state for the sidebar cue.
+            let mut changed = false;
+            if state.loading != loading {
+                state.loading = loading;
+                changed = true;
+            }
             if loading && state.error.is_some() {
                 state.error = None;
                 state.failure = None;
                 state.error_suspended = false;
+                changed = true;
+            }
+            if changed {
                 drop(state);
                 self.waker.engine_wake();
             }
@@ -450,6 +559,7 @@ wrap_client! {
     impl Client {
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(CefDisplayHandler::new(
+                self.tab_id,
                 Arc::clone(&self.shared),
                 self.waker.clone(),
             ))

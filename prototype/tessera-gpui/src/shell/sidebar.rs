@@ -6,7 +6,7 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext, Context, InteractiveElement, MouseButton, ParentElement,
+    div, px, AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, WindowControlArea,
 };
 use tessera_browser::engine::Engine;
@@ -485,17 +485,48 @@ impl BrowserShell {
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .size(px(crate::theme::TAB_FAVICON_SIZE))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(avatar_bg)
-                            .text_size(px(10.0))
-                            .text_color(active_dot)
-                            .child(initial),
+                        // D1/D2 avatar slot: loading glyph while the
+                        // page loads, the real favicon when decoded,
+                        // else the letter fallback (unchanged).
+                        if tab.loading && !Engine::is_internal(&tab.url) {
+                            div()
+                                .flex_shrink_0()
+                                .size(px(crate::theme::TAB_FAVICON_SIZE))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(crate::tarn_icon::icon(
+                                    crate::tarn_icon::Icon::Reload,
+                                    crate::theme::TAB_FAVICON_SIZE,
+                                    theme.muted_foreground.into(),
+                                ))
+                                .into_any_element()
+                        } else if let Some(icon) = self.tab_icons.get(&tab_id) {
+                            div()
+                                .flex_shrink_0()
+                                .size(px(crate::theme::TAB_FAVICON_SIZE))
+                                .rounded(px(5.0))
+                                .overflow_hidden()
+                                .child(
+                                    gpui_kit::img(std::sync::Arc::clone(icon))
+                                        .size(px(crate::theme::TAB_FAVICON_SIZE)),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_shrink_0()
+                                .size(px(crate::theme::TAB_FAVICON_SIZE))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(avatar_bg)
+                                .text_size(px(10.0))
+                                .text_color(active_dot)
+                                .child(initial)
+                                .into_any_element()
+                        },
                     )
                     .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
                     .when(tab.pinned, |this| {
@@ -504,6 +535,37 @@ impl BrowserShell {
                             crate::tarn_icon::ICON_SMALL,
                             theme.muted_foreground.into(),
                         ))
+                    })
+                    .when(tab.audible || tab.muted, |this| {
+                        // D3: speaker/mute button (only when audible
+                        // or muted); click toggles mute and stops
+                        // the row-select propagation.
+                        this.child(
+                            div()
+                                .id(format!("tab-audio-{tab_id}"))
+                                .flex_shrink_0()
+                                .size(px(18.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_tab_muted(tab_id);
+                                    cx.notify();
+                                }))
+                                .child(crate::tarn_icon::icon(
+                                    if tab.muted {
+                                        crate::tarn_icon::Icon::VolumeX
+                                    } else {
+                                        crate::tarn_icon::Icon::Volume2
+                                    },
+                                    11.0,
+                                    theme.muted_foreground.into(),
+                                )),
+                        )
                     })
                     .child(
                         div()

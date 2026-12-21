@@ -562,6 +562,13 @@ pub struct Tab {
     pub pinned: bool,
     /// Page is producing sound (engine-reported): never discarded.
     pub audible: bool,
+    /// Engine-reported load in progress (Slice D2): the sidebar
+    /// swaps the favicon slot for a loading glyph while true.
+    pub loading: bool,
+    /// User-muted via the tab-row speaker button (Slice D3).
+    /// Session-only (not serialized); applied to the browser when
+    /// it is (re)created.
+    pub muted: bool,
     /// Browser was closed by the discard policy (R4a): URL/title/
     /// history/zoom only, recreated on activation. Not persisted.
     pub discarded: bool,
@@ -693,6 +700,8 @@ impl Tab {
             private: false,
             pinned: false,
             audible: false,
+            loading: false,
+            muted: false,
             discarded: false,
             last_active_ms: 0,
             engine_name,
@@ -992,6 +1001,12 @@ impl Session {
                 .iter()
                 .map(|space| space.tabs.len())
                 .sum::<usize>()
+    }
+
+    /// Mutable tab lookup by id across all areas (engine feedback
+    /// pump + shell toggles). `None` when absent.
+    pub fn tab_mut_by_id_for_feedback(&mut self, tab_id: u64) -> Option<&mut Tab> {
+        self.tab_mut_by_id(tab_id)
     }
 
     fn tab_mut_by_id(&mut self, tab_id: u64) -> Option<&mut Tab> {
@@ -1993,6 +2008,8 @@ fn parse_blob_tabs(
             private: false,
             pinned,
             audible: false,
+            loading: false,
+            muted: false,
             // F13: discarded on restore; flipped live below for
             // tabs the policy loads at startup.
             discarded: true,

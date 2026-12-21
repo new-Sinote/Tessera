@@ -61,6 +61,24 @@ wrap_task! {
 }
 
 wrap_task! {
+    pub(super) struct SetAudioMutedTask {
+        tab_id: u64,
+        muted: bool,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser = BROWSERS.with(|browsers| browsers.borrow().get(&self.tab_id).cloned());
+            if let Some(browser) = browser {
+                if let Some(host) = browser.host() {
+                    host.set_audio_muted(i32::from(self.muted));
+                }
+            }
+        }
+    }
+}
+
+wrap_task! {
     pub(super) struct ReloadTask {
         tab_id: u64,
     }

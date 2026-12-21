@@ -37,6 +37,24 @@ pub struct ActiveViewState {
     pub media_video: bool,
     /// Typed load failure for this tab (F7 error page), if any.
     pub failure: Option<cef::LoadFailure>,
+    /// D2: active tab currently loading (internal pages never).
+    pub loading: bool,
+    /// D3: active tab muted by the user.
+    pub muted: bool,
+}
+
+/// Per-tab live feedback snapshot (Slice D): loading / audible /
+/// muted / favicon PNG bytes, drained from the engine each frame
+/// into the session tabs and sidebar. Favicons are memory-only
+/// (never written to disk).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabFeedback {
+    pub tab_id: u64,
+    pub loading: bool,
+    pub audible: bool,
+    pub muted: bool,
+    /// Favicon PNG bytes (<= 64px source, capped on store).
+    pub icon_png: Option<Vec<u8>>,
 }
 
 /// Compare two URL strings by parsed value, falling back to exact text.
@@ -539,6 +557,16 @@ impl Engine {
 
     pub fn discard_tab(&mut self, tab_id: u64) {
         self.inner.discard_tab(tab_id);
+    }
+
+    /// D3: mute/unmute one tab's audio (user speaker button).
+    pub fn set_tab_audio_muted(&mut self, tab_id: u64, muted: bool) {
+        self.inner.set_tab_audio_muted(tab_id, muted);
+    }
+
+    /// D1-D3: drain per-tab feedback (loading/audible/muted/icon).
+    pub fn take_tab_feedback(&mut self) -> Vec<TabFeedback> {
+        self.inner.take_tab_feedback()
     }
 
     pub fn tab_has_browser(&self, tab_id: u64) -> bool {

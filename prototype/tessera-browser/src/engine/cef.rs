@@ -91,8 +91,8 @@ use self::request::{
 use self::tasks::{
     ClearSiteDataTask, CloseDevToolsTask, CloseTabTask, ContextMenuAnswerTask, CreateTabTask,
     DownloadActionTask, EvalJsCdpTask, FindTask, JsDialogAnswerTask, NavigateTask,
-    PermissionAnswerTask, PrintTask, QueryDevToolsTask, ReloadTask, ShowDevToolsTask, StopFindTask,
-    ZoomTask,
+    PermissionAnswerTask, PrintTask, QueryDevToolsTask, ReloadTask, SetAudioMutedTask,
+    ShowDevToolsTask, StopFindTask, ZoomTask,
 };
 
 const CEF_DISPLAY_VERSION: &str = "158.1.1";
@@ -197,6 +197,16 @@ pub(crate) struct SharedState {
     /// F15: media capture in use (DisplayHandler::on_media_access_change).
     media_audio: bool,
     media_video: bool,
+    /// D2: load in progress (LoadHandler::on_loading_state_change).
+    loading: bool,
+    /// D3: user-muted (applied via set_audio_muted task; replayed on
+    /// browser (re)creation so recreated browsers stay muted).
+    muted: bool,
+    /// D1: favicon PNG bytes (memory-only, never persisted; dropped
+    /// with the tab). Capped at store time.
+    icon_png: Option<Vec<u8>>,
+    /// D1: last favicon URL seen (unchanged URLs skip re-download).
+    icon_url: Option<String>,
     /// Last-known DevTools state for this tab's browser (R5), refreshed
     /// on CEF's UI thread from `has_dev_tools` by the show/close/query
     /// DevTools tasks; the winit thread only reads this cached value.
@@ -241,10 +251,30 @@ impl Default for SharedState {
             audible: false,
             media_audio: false,
             media_video: false,
+            loading: false,
+            muted: false,
+            icon_png: None,
+            icon_url: None,
             dev_tools_open: false,
             js_eval_results: std::collections::HashMap::new(),
         }
     }
+}
+
+/// Favicon URL admissibility (D1): only http/https/data URLs are
+/// handed to CEF's image downloader (never a third-party favicon
+/// API; the tab's own browser context performs the fetch).
+pub(crate) fn favicon_url_admissible(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://") || url.starts_with("data:"))
+        && url.len() <= 4096
+}
+
+/// Bound favicon memory: PNG payloads over the cap are dropped
+/// (the tab keeps its letter fallback instead of unbounded bytes).
+pub(crate) const MAX_ICON_PNG_BYTES: usize = 256 * 1024;
+
+pub(crate) fn icon_png_within_cap(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.len() <= MAX_ICON_PNG_BYTES
 }
 
 /// Should reconcile post a browser-creation task for this tab?
@@ -1005,6 +1035,8 @@ impl CefEngine {
             media_audio: state.media_audio,
             media_video: state.media_video,
             failure: state.failure.clone(),
+            loading: state.loading,
+            muted: state.muted,
         })
     }
 
@@ -1171,6 +1203,39 @@ impl CefEngine {
     }
 
     /// Whether the engine currently has a live browser for this tab.
+    /// D3: queue mute/unmute for a tab's live browser (CEF UI
+    /// thread task) and remember it for recreation replay.
+    pub fn set_tab_audio_muted(&mut self, tab_id: u64, muted: bool) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        {
+            let mut state = lock_state(&tab.shared);
+            state.muted = muted;
+        }
+        let mut task = SetAudioMutedTask::new(tab_id, muted);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
+    /// D1-D3: snapshot every tab's feedback (loading/audible/muted/
+    /// icon). Icons are cloned out (<= cap each); the shell stores
+    /// them keyed by tab and drops them on close.
+    pub fn take_tab_feedback(&self) -> Vec<crate::engine::TabFeedback> {
+        self.tabs
+            .iter()
+            .map(|(tab_id, tab)| {
+                let state = lock_state(&tab.shared);
+                crate::engine::TabFeedback {
+                    tab_id: *tab_id,
+                    loading: state.loading,
+                    audible: state.audible,
+                    muted: state.muted,
+                    icon_png: state.icon_png.clone(),
+                }
+            })
+            .collect()
+    }
+
     pub fn tab_has_browser(&self, tab_id: u64) -> bool {
         self.tabs
             .get(&tab_id)
@@ -1442,12 +1507,28 @@ mod tests {
     use super::{
         basetime_ymd, before_browse_probe_line, cert_error_message, classify_load_error,
         devtools_gate, download_extension_risky, download_policy, download_scheme_allowed,
-        finalize_download_file, host_of_url, open_urlfrom_tab_action, remove_zero_byte_reserved,
-        reserve_download_temp, sanitize_download_name, should_create_browser,
-        should_navigate_to_session, sync_pending_space_keys, temp_download_name,
-        unique_download_path, url_scheme, DownloadPolicy, LoadFailure, ModalKind, ModalOwner,
-        OpenUrlAction, FINGERPRINT_REDUCTION_SCRIPT,
+        favicon_url_admissible, finalize_download_file, host_of_url, icon_png_within_cap,
+        open_urlfrom_tab_action, remove_zero_byte_reserved, reserve_download_temp,
+        sanitize_download_name, should_create_browser, should_navigate_to_session,
+        sync_pending_space_keys, temp_download_name, unique_download_path, url_scheme,
+        DownloadPolicy, LoadFailure, ModalKind, ModalOwner, OpenUrlAction,
+        FINGERPRINT_REDUCTION_SCRIPT, MAX_ICON_PNG_BYTES,
     };
+
+    #[test]
+    fn favicon_url_admissibility_and_icon_cap() {
+        assert!(favicon_url_admissible("https://example.com/favicon.ico"));
+        assert!(favicon_url_admissible("http://example.com/i.png"));
+        assert!(favicon_url_admissible("data:image/png;base64,AA=="));
+        assert!(!favicon_url_admissible("file:///E:/x.ico"));
+        assert!(!favicon_url_admissible("ftp://example.com/x.ico"));
+        assert!(!favicon_url_admissible("javascript:alert(1)"));
+        let long = format!("https://example.com/{}", "a".repeat(5000));
+        assert!(!favicon_url_admissible(&long), "oversized URLs refused");
+        assert!(icon_png_within_cap(&[0u8; 16]));
+        assert!(!icon_png_within_cap(&[]));
+        assert!(!icon_png_within_cap(&vec![0u8; MAX_ICON_PNG_BYTES + 1]));
+    }
 
     const A: &str = "https://www.youtube.com/";
     const B: &str = "https://accounts.google.com/ServiceLogin?service=youtube";
