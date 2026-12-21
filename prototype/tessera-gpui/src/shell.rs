@@ -3079,8 +3079,6 @@ impl BrowserShell {
                 div()
                     .mt(px(if has_pinned {
                         crate::theme::TILES_TO_SPACE_GAP
-                    } else if self.omnibox_editing {
-                        crate::theme::URLBAR_TO_SPACE_GAP
                     } else {
                         crate::theme::URLBAR_TO_SPACE_GAP
                     }))
@@ -4820,9 +4818,7 @@ impl BrowserShell {
         };
         div()
             .flex_1()
-            .rounded(px(crate::theme::RADIUS_PANEL))
-            .border_1()
-            .border_color(theme.border)
+            .rounded(px(crate::theme::RADIUS_CARD))
             .bg(crate::theme::page(self.dark_mode))
             .overflow_hidden()
             .child(
