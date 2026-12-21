@@ -4,8 +4,9 @@ Companion to `MAGNETITE_SNAPSHOT_ANALYSIS.md` (architecture, engine,
 license ruling). Covers every file in the snapshot's `docs/spec/`
 (30 specs) plus the non-doc subsystems (`crates/engine` modules,
 `crates/app` state, `scripts/`, `packaging/`, `tools/`, importer,
-React UI). Verbatim source of all of it: `docs/research/magnetite/snapshot/`
-(513 files, byte-identical mirror of the local snapshot).
+React UI). The verbatim source mirror (`docs/research/magnetite/snapshot/`,
+513 files) was removed from the repo in the 2026-12-21 Tier-2 cleanup; it
+remains recoverable from git history and the local `magnetite-main` snapshot.
 Tessera relevance is marked per item: **[adopt-pattern]**,
 **[reference]**, or **[conflict — product rule]**.
 

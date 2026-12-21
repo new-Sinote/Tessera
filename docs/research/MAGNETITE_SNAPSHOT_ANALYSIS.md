@@ -17,9 +17,12 @@ evidence; **no Magnetite code or doc text is copied into this repo**
 - **Owner ruling (2026-12-21, permanent, recorded in `AGENTS.md`):**
   for any supplied snapshot, the top-level `LICENSE` file is
   authoritative; conflicting README/Cargo/ADR texts are outdated.
-  Applied here: Magnetite's `docs/` tree is imported verbatim at
-  `docs/research/magnetite/` (57 files) with a provenance README.
-  Rust source remains uncopied (patterns cited by path only).
+  Applied here: Magnetite's `docs/` tree was imported verbatim at
+  `docs/research/magnetite/` (57 files) with a provenance README, and the
+  full snapshot mirror at `docs/research/magnetite/snapshot/` (513 files);
+  both were removed from the repo in the 2026-12-21 Tier-2 cleanup and
+  remain recoverable from git history. Rust source remains uncopied
+  (patterns cited by path only).
 
 ## 1. Census (verified from the snapshot)
 

@@ -215,12 +215,14 @@ metadata is outdated — recorded in both import indexes).
    `DOWNLOADS_INTEGRATION.md` copied verbatim to
    `docs/research/echo/`; Orbit `docs/` (16 files incl.
    benchmarks) to `docs/research/orbit/`, each with a provenance
-   `README.md`. Research reference only.
+   `README.md`. Research reference only. (Both removed from the
+   repo in the 2026-12-21 Tier-2 cleanup; recoverable from history.)
 2. **Orbit UI reference snapshot (commit `9b94e75`).** 11 UI files
    / 12,242 lines from Orbit `app/src` (style, window chrome, text
    input, command bar, browser shell, downloads/page UI) copied
    verbatim to `prototype/tessera-gpui/reference/orbit-ui/`,
-   outside `src/` so nothing compiles from it. Orbit's engine seam
+   outside `src/` so nothing compiles from it; removed in the same
+   Tier-2 cleanup. Orbit's engine seam
    (macOS OSR / Windows WebView2) differs from Tessera's CEF 158
    child-HWND seam; agent/extensions/meeting/sync subsystems were
    not imported (no AI/agent/MCP product features by rule).
