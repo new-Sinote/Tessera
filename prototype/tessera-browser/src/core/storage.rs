@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags};
 
 /// Current schema version written by this build.
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 8;
 
 /// Maximum archived-tab rows kept (`archive` prunes oldest beyond this;
 /// Magnetite's model, adopted).
@@ -344,37 +344,46 @@ impl ProfileStore {
         }
         match version {
             SCHEMA_VERSION => Ok(()),
-            6 => self.migrate_6_to_7(),
+            7 => self.migrate_7_to_8(),
+            6 => {
+                self.migrate_6_to_7()?;
+                self.migrate_7_to_8()
+            }
             5 => {
                 self.migrate_5_to_6()?;
-                self.migrate_6_to_7()
+                self.migrate_6_to_7()?;
+                self.migrate_7_to_8()
             }
             4 => {
                 self.migrate_4_to_5()?;
                 self.migrate_5_to_6()?;
-                self.migrate_6_to_7()
+                self.migrate_6_to_7()?;
+                self.migrate_7_to_8()
             }
             3 => {
                 self.migrate_3_to_4()?;
                 self.migrate_4_to_5()?;
                 self.migrate_5_to_6()?;
-                self.migrate_6_to_7()
+                self.migrate_6_to_7()?;
+                self.migrate_7_to_8()
             }
             2 => {
                 self.migrate_2_to_3()?;
                 self.migrate_3_to_4()?;
                 self.migrate_4_to_5()?;
                 self.migrate_5_to_6()?;
-                self.migrate_6_to_7()
+                self.migrate_6_to_7()?;
+                self.migrate_7_to_8()
             }
             1 => {
-                // v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7, one transaction per step.
+                // v1 -> ... -> v8, one transaction per step.
                 self.migrate_1_to_2()?;
                 self.migrate_2_to_3()?;
                 self.migrate_3_to_4()?;
                 self.migrate_4_to_5()?;
                 self.migrate_5_to_6()?;
-                self.migrate_6_to_7()
+                self.migrate_6_to_7()?;
+                self.migrate_7_to_8()
             }
             0 => {
                 let tx = self.conn.transaction()?;
@@ -450,6 +459,11 @@ impl ProfileStore {
                         created_at_ms INTEGER NOT NULL,
                         updated_at_ms INTEGER NOT NULL,
                         UNIQUE (origin, username)
+                    );
+                    CREATE TABLE IF NOT EXISTS shields_overrides (
+                        host TEXT PRIMARY KEY,
+                        mask INTEGER NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
                     );
                     ",
                 )?;
@@ -608,6 +622,23 @@ impl ProfileStore {
                 )?;
             }
         }
+        tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// v7 -> v8 (Phase 6B): per-site Shields overrides. Additive
+    /// table only; existing rows untouched. Defensive IF NOT EXISTS
+    /// for hand-built fixtures that already carry the table.
+    fn migrate_7_to_8(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS shields_overrides (
+                host TEXT PRIMARY KEY,
+                mask INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -1320,6 +1351,71 @@ impl ProfileStore {
         Ok(value)
     }
 
+    /// Phase 6B: per-site Shields override for a host key
+    /// (`shields::shields_host_key` form), if one is stored.
+    pub fn shields_override_for(
+        &self,
+        host_key: &str,
+    ) -> Result<Option<crate::core::shields::SiteShieldsOverride>> {
+        let mask: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT mask FROM shields_overrides WHERE host = ?1",
+                params![host_key],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(mask.map(crate::core::shields::override_from_mask))
+    }
+
+    /// Phase 6B: upserts (or, for a default override, deletes) the
+    /// Shields row for a host key. Returns true when a row exists
+    /// after the call. Callers must never call this for private
+    /// tabs (shell-side rule, 6E wiring).
+    pub fn set_shields_override(
+        &mut self,
+        host_key: &str,
+        override_value: &crate::core::shields::SiteShieldsOverride,
+        now_ms: i64,
+    ) -> Result<bool> {
+        if override_value.is_default() {
+            let removed = self.conn.execute(
+                "DELETE FROM shields_overrides WHERE host = ?1",
+                params![host_key],
+            )?;
+            return Ok(removed > 0);
+        }
+        self.conn.execute(
+            "INSERT INTO shields_overrides (host, mask, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(host) DO UPDATE SET
+                 mask = excluded.mask,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                host_key,
+                crate::core::shields::override_to_mask(override_value),
+                now_ms
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Phase 6B: all stored Shields overrides, host-sorted.
+    pub fn list_shields_overrides(
+        &self,
+    ) -> Result<Vec<(String, crate::core::shields::SiteShieldsOverride)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host, mask FROM shields_overrides ORDER BY host")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                crate::core::shields::override_from_mask(row.get::<_, i64>(1)?),
+            ))
+        })?;
+        collect(rows)
+    }
+
     pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -1681,11 +1777,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_7() -> Result<()> {
-        assert_eq!(SCHEMA_VERSION, 7);
+    fn schema_version_is_8() -> Result<()> {
+        assert_eq!(SCHEMA_VERSION, 8);
         assert_eq!(SESSION_BACKUP_LIMIT, 5);
         let store = ProfileStore::open_in_memory()?;
-        assert_eq!(store.schema_version()?, 7);
+        assert_eq!(store.schema_version()?, 8);
         assert!(store.load_session_backups()?.is_empty());
         Ok(())
     }
@@ -1713,7 +1809,7 @@ mod tests {
             conn.pragma_update(None, "user_version", 6)?;
         }
         let mut store = ProfileStore::open(&path)?;
-        assert_eq!(store.schema_version()?, 7);
+        assert_eq!(store.schema_version()?, 8);
         let list = store.list_bookmarks()?;
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].folder_id, None, "pre-folder bookmarks land in root");
@@ -1762,7 +1858,7 @@ mod tests {
         }
         let mut store = ProfileStore::open(&path)?;
         assert_eq!(store.schema_version()?, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(SCHEMA_VERSION, 8);
         let recent = store.recent_visits(10)?;
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].url, "https://example.org/");
@@ -2150,5 +2246,112 @@ mod tests {
     fn fts_query_quoting_escapes_embedded_quotes() {
         assert_eq!(fts_match_query("a \"b c"), "\"a\" \"\"\"b\" \"c\"");
         assert_eq!(escape_like("10%_\\"), "10\\%\\_\\\\");
+    }
+
+    #[test]
+    fn shields_overrides_round_trip_and_default_deletes() -> Result<()> {
+        use crate::core::shields::SiteShieldsOverride;
+        let mut store = ProfileStore::open_in_memory()?;
+        assert_eq!(store.shields_override_for("example.com")?, None);
+        let ov = SiteShieldsOverride {
+            allow_ads_trackers: true,
+            disable_param_stripping: true,
+            ..SiteShieldsOverride::default()
+        };
+        assert!(store.set_shields_override("example.com", &ov, 100)?);
+        assert_eq!(store.shields_override_for("example.com")?, Some(ov));
+        // Upsert replaces.
+        let ov2 = SiteShieldsOverride {
+            allow_webrtc: true,
+            ..SiteShieldsOverride::default()
+        };
+        assert!(store.set_shields_override("example.com", &ov2, 200)?);
+        assert_eq!(store.shields_override_for("example.com")?, Some(ov2));
+        // Default override deletes the row (no tombstones).
+        assert!(store.set_shields_override("example.com", &SiteShieldsOverride::default(), 300)?);
+        assert_eq!(store.shields_override_for("example.com")?, None);
+        assert!(!store.set_shields_override(
+            "example.com",
+            &SiteShieldsOverride::default(),
+            400
+        )?);
+        // List is host-sorted and independent per host.
+        store.set_shields_override("b.example", &ov, 500)?;
+        store.set_shields_override("a.example", &ov2, 600)?;
+        let listed = store.list_shields_overrides()?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].0, "a.example");
+        assert_eq!(listed[1].0, "b.example");
+        Ok(())
+    }
+
+    #[test]
+    fn v7_database_migrates_to_8_with_shields_table() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tessera-v8-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE visits (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', visited_at_ms INTEGER NOT NULL);
+                 CREATE TABLE bookmarks (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, folder_id INTEGER);
+                 INSERT INTO visits (url, title, visited_at_ms) VALUES ('https://example.com/', 'Example', 7);",
+            )?;
+            conn.pragma_update(None, "user_version", 7)?;
+        }
+        let mut store = ProfileStore::open(&path)?;
+        assert_eq!(store.schema_version()?, 8);
+        assert_eq!(store.recent_visits(10)?.len(), 1, "v7 data survives");
+        assert_eq!(store.shields_override_for("example.com")?, None);
+        use crate::core::shields::SiteShieldsOverride;
+        let ov = SiteShieldsOverride {
+            allow_full_referrer: true,
+            ..SiteShieldsOverride::default()
+        };
+        assert!(store.set_shields_override("example.com", &ov, 42)?);
+        assert_eq!(store.shields_override_for("example.com")?, Some(ov));
+        // Pre-migration snapshot was taken (F12 contract).
+        let snaps: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("profile.pre-migrate-v7-"))
+            .collect();
+        assert_eq!(snaps.len(), 1, "exactly one v7 snapshot: {snaps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v7_fixture_with_existing_shields_table_migrates_cleanly() -> Result<()> {
+        // Defensive IF NOT EXISTS: a fixture that already carries
+        // the table (and a row) must survive migrate_7_to_8.
+        let dir = std::env::temp_dir().join(format!("tessera-v8-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("profile.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE visits (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', visited_at_ms INTEGER NOT NULL);
+                 CREATE TABLE shields_overrides (host TEXT PRIMARY KEY, mask INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 INSERT INTO shields_overrides (host, mask, updated_at_ms) VALUES ('pre.example', 32, 9);",
+            )?;
+            conn.pragma_update(None, "user_version", 7)?;
+        }
+        let store = ProfileStore::open(&path)?;
+        assert_eq!(store.schema_version()?, 8);
+        use crate::core::shields::SiteShieldsOverride;
+        assert_eq!(
+            store.shields_override_for("pre.example")?,
+            Some(SiteShieldsOverride {
+                disable_param_stripping: true,
+                ..SiteShieldsOverride::default()
+            }),
+            "pre-existing row survives migration"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

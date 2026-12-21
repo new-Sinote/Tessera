@@ -11,6 +11,7 @@ pub mod links;
 pub mod network;
 pub mod protocol;
 pub mod settings;
+pub mod shields;
 pub mod storage;
 pub mod vault;
 

@@ -45,7 +45,7 @@ Non-negotiable design rules (see `docs/prototype/DESIGN_DIRECTION.md`):
   write). Memory-saver is enforced (R4a discard/auto-archive). Privacy
   toggles are enforced (R3/R6: adblock, third-party cookies, HTTPS-first,
   fingerprinting reduction).
-- **Profile DB** (`%APPDATA%\Tessera\profile.db`, schema v7): visits/FTS5,
+- **Profile DB** (`%APPDATA%\Tessera\profile.db`, schema v8): visits/FTS5,
   bookmarks, downloads, permissions, session blob (+rotated backups,
   archive, meta/crash marker), sealed DPAPI credentials. Spaces carry
   stable ids (F1); per-Space CEF contexts/permissions are **core-ready**

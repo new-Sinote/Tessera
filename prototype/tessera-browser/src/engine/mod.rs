@@ -13,6 +13,7 @@
 pub mod cef;
 pub mod cef_state;
 mod focus;
+pub mod geometry;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

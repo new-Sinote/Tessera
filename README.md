@@ -54,7 +54,7 @@ Screenshots from the Phase 2 verification run are in [`docs/prototype/screenshot
 | Page input | Click, typing, wheel routed to the CEF window; shell shortcuts forwarded from page focus; URL/title/scroll sync back to the shell with navigation ownership (no link-click bounce) | Verified live |
 | Privacy engine | Ad/tracker blocking (bundled EasyList, observable counter), third-party cookie blocking (save + send), HTTPS-first, fingerprinting reduction (JS surface narrowing), per-site permission prompts with persisted, Space-scoped decisions | Verified live + unit tests |
 | Memory saver | Enforced lifecycle: discard idle tabs (browser closed, tab kept), auto-archive stale tabs (searchable Recently-closed), audible/pinned/split/private exemptions, activity protection | Verified live + unit tests |
-| Profile DB | `%APPDATA%\Tessera\profile.db` (SQLite, WAL, schema v4): visits + FTS5 search, bookmarks, downloads, permissions, session blob with rotated backups + crash marker, archive, sealed credentials. Private tabs write nothing. | Verified live (migration + kill/relaunch checks) |
+| Profile DB | `%APPDATA%\Tessera\profile.db` (SQLite, WAL, schema v8): visits + FTS5 search, bookmarks, downloads, permissions, session blob with rotated backups + crash marker, archive, sealed credentials. Private tabs write nothing. | Verified live (migration + kill/relaunch checks) |
 | Downloads | Progress, pause/resume/cancel, open-folder, library page, risky-type gating with explicit confirmation; Mark-of-the-Web preserved | Verified live |
 | Credentials | DPAPI-sealed vault (per-user), Windows Hello consent gate, exact-origin matching, vault-backed HTTP auth, per-site delete / clear-all in Settings | Unit tests (incl. live DPAPI round-trip); UI fill pending (see limits) |
 | Find / Zoom / Print | Ctrl+F find bar with counts, per-tab zoom, CEF print flow | Verified live |
@@ -103,7 +103,7 @@ flowchart TD
     ENGINE -->|"title / URL / navigations"| CORE
     MAIN -->|"navigation commands"| ENGINE
     ENGINE -->|"native child window<br/>over content rect"| MAIN
-    CORE --> STORE["%APPDATA%/Tessera/profile.db<br/>SQLite WAL, schema v4"]
+    CORE --> STORE["%APPDATA%/Tessera/profile.db<br/>SQLite WAL, schema v8"]
     CORE --> SETTINGS["%APPDATA%/Tessera/settings.json<br/>schema v2, atomic write"]
     MAIN --> PLATFORM["platform - paths, single-instance"]
     ENGINE -.->|"UserEvent channel"| MAIN
