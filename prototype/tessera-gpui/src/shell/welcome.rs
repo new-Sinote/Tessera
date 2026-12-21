@@ -68,7 +68,8 @@ impl WelcomeState {
 impl BrowserShell {
     /// Opens the welcome overlay as a manual re-run (Settings →
     /// Features). Pure state change: no settings/session writes.
-    #[allow(dead_code)] // wired to the Settings → Features button in slice 5
+    /// Caller reconciles the engine so CEF panes hide (see the
+    /// Re-run Welcome click handler).
     pub(super) fn open_welcome_rerun(&mut self) {
         self.welcome = Some(WelcomeState::new());
     }
@@ -310,8 +311,8 @@ impl BrowserShell {
             )
             .child(div().text_size(px(12.0)).text_color(muted).child(
                 "Import Preview — not implemented. Nothing is imported \
-                         automatically; the Feature Catalog is planned for \
-                         Settings and will be discoverable there.",
+                          automatically. The Feature Catalog lives in \
+                          Settings → Features.",
             ));
         body.into_any_element()
     }

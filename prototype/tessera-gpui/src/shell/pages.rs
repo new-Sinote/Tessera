@@ -2,6 +2,8 @@
 //! downloads, engine, privacy/sign-ins) and the page-area host.
 
 use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -9,7 +11,9 @@ use gpui_kit::{
     div, px, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled,
 };
-use tessera_browser::core::settings::{Density, MemorySaverMode, Preset};
+use tessera_browser::core::settings::{
+    feature_enabled, Density, FeatureClass, FeaturePreset, MemorySaverMode, Preset,
+};
 use tessera_browser::engine::Engine;
 
 use super::{
@@ -51,6 +55,7 @@ impl BrowserShell {
             SettingsSection::Appearance,
             SettingsSection::Performance,
             SettingsSection::Privacy,
+            SettingsSection::Features,
             SettingsSection::Extensions,
             SettingsSection::Engine,
             SettingsSection::About,
@@ -448,6 +453,7 @@ impl BrowserShell {
                     .child(self.settings_reset_button(cx));
                 body.into_any_element()
             }
+            SettingsSection::Features => self.render_feature_catalog(cx).into_any_element(),
             SettingsSection::Extensions => v_flex()
                 .gap_2()
                 .child(
@@ -519,6 +525,150 @@ impl BrowserShell {
                 cx.notify();
             }))
             .child("Reset this section")
+    }
+
+    /// Step 5: Settings → Features catalog. Searchable, grouped by
+    /// category; only boolean Optionals get a working On/Off pill.
+    /// Everything else renders an honest non-interactive badge and
+    /// registers no handlers. Presets are starting points.
+    fn render_feature_catalog(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let mut body = v_flex()
+            .id("feature-catalog-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Features"),
+            )
+            .child(div().text_size(px(12.0)).text_color(muted).child(
+                "Every built feature, discoverable in one place. Off means \
+                         off: no button, no handler, no timer. Core safeguards \
+                         cannot be turned off; security-sensitive features need \
+                         explicit confirmation.",
+            ));
+        if let Some(input) = &self.catalog_input {
+            body = body.child(div().w(px(320.0)).child(Input::new(input)));
+        }
+        // V2 preset starting points (flag-blind matching pill).
+        let current_v2 = tessera_browser::core::settings::feature_preset_matching(&self.settings);
+        let mut preset_row = h_flex().items_center().gap_2().flex_wrap();
+        for preset in FeaturePreset::ALL {
+            let active = current_v2 == Some(preset);
+            preset_row = preset_row.child(
+                div()
+                    .id(format!(
+                        "catalog-preset-{}",
+                        preset.name().to_ascii_lowercase()
+                    ))
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .when(active, |this| this.bg(theme.sidebar_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        match this.apply_catalog_preset(preset) {
+                            Ok(summary) => this.show_toast(format!(
+                                "Preset applied: {} ({})",
+                                preset.name(),
+                                summary
+                            )),
+                            Err(err) => this.show_toast(format!("Preset not saved: {err}")),
+                        }
+                        cx.notify();
+                    }))
+                    .child(preset.name()),
+            );
+        }
+        body = body
+            .child(preset_row)
+            .child(div().text_size(px(12.0)).text_color(muted).child(
+                "Starting points only — untagged features are turned off. \
+                         Security-sensitive and endpoint features stay off in \
+                         every preset.",
+            ));
+        // Grouped rows in registry order (first-seen category order).
+        let rows = self.catalog_rows(&self.catalog_query.clone());
+        let mut categories: Vec<&'static str> = Vec::new();
+        for def in &rows {
+            if !categories.contains(&def.category) {
+                categories.push(def.category);
+            }
+        }
+        for category in categories {
+            body = body.child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .mt(px(6.0))
+                    .child(category),
+            );
+            for def in rows.iter().filter(|row| row.category == category) {
+                let badge = self.catalog_badge_text(def);
+                let enabled = feature_enabled(&self.settings, def.id);
+                let mut row = h_flex().items_center().gap_2().px_2().py_1();
+                row = row
+                    .child(div().flex_1().min_w_0().child(div().child(def.title)))
+                    .child(div().text_size(px(12.0)).text_color(muted).child(badge));
+                if def.class == FeatureClass::Optional && def.implemented {
+                    if let Some(on) = enabled {
+                        let feature_id = def.id;
+                        row = row.child(
+                            div()
+                                .id(format!("catalog-toggle-{}", def.id))
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    match this.set_catalog_feature(feature_id, !on) {
+                                        Ok(summary) => this.show_toast(summary),
+                                        Err(err) => this.show_toast(format!("Not saved: {err}")),
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if on { "On" } else { "Off" }),
+                        );
+                    }
+                }
+                body = body.child(row);
+            }
+        }
+        if rows.is_empty() {
+            body = body.child(div().text_size(px(12.0)).text_color(muted).child(format!(
+                "No features match “{}”.",
+                self.catalog_query.trim()
+            )));
+        }
+        body = body.child(
+            div()
+                .id("catalog-rerun-welcome")
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.sidebar_accent))
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    this.open_welcome_rerun();
+                    this.reconcile_engine();
+                    cx.notify();
+                }))
+                .child("Re-run Welcome"),
+        );
+        body
     }
 
     /// New-tab page (M3b): date line, honest search hint, Space

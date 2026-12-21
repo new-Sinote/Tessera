@@ -133,6 +133,7 @@ pub(crate) enum SettingsSection {
     Appearance,
     Performance,
     Privacy,
+    Features,
     Extensions,
     Engine,
     About,
@@ -145,7 +146,7 @@ impl SettingsSection {
             Self::Appearance => "appearance",
             Self::Performance => "performance",
             Self::Privacy => "privacy",
-            Self::Extensions | Self::Engine | Self::About => "",
+            Self::Features | Self::Extensions | Self::Engine | Self::About => "",
         }
     }
     fn label(self) -> &'static str {
@@ -153,6 +154,7 @@ impl SettingsSection {
             Self::Appearance => "Appearance",
             Self::Performance => "Performance",
             Self::Privacy => "Privacy",
+            Self::Features => "Features",
             Self::Extensions => "Extensions",
             Self::Engine => "Engine",
             Self::About => "About",
@@ -885,6 +887,10 @@ pub struct BrowserShell {
     settings_section: SettingsSection,
     /// Step 5: first-run welcome overlay state (`None` = hidden).
     welcome: Option<welcome::WelcomeState>,
+    /// Step 5: Feature Catalog search query + input entity.
+    catalog_query: String,
+    catalog_input: Option<Entity<InputState>>,
+    _catalog_subscription: Option<Subscription>,
     /// Prompt text entry (M4): typed `prompt()` answer, `None`
     /// until the user types (falls back to the dialog default).
     prompt_text: Option<String>,
@@ -942,6 +948,7 @@ impl BrowserShell {
             };
         let omnibox = cx.new(|cx| InputState::new(window, cx));
         let find_input = cx.new(|cx| InputState::new(window, cx));
+        let catalog_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search features"));
         let initial_url = session.active_url().to_owned();
 
         cx.bind_keys([
@@ -992,6 +999,23 @@ impl BrowserShell {
                 }
                 cx.notify();
             });
+
+        // Catalog search: typing only updates the query string;
+        // filtering is a pure core search over FEATURES_V2.
+        let catalog_subscription = cx.subscribe_in(
+            &catalog_input,
+            window,
+            |this, _input, event, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = this
+                        .catalog_input
+                        .as_ref()
+                        .map_or_else(String::new, |input| input.read(cx).value().to_string());
+                    this.set_catalog_query(&text);
+                }
+                cx.notify();
+            },
+        );
 
         let subscription = cx.subscribe_in(&omnibox, window, |this, _input, event, window, cx| {
             match event {
@@ -1060,6 +1084,9 @@ impl BrowserShell {
             settings_store,
             settings_section: SettingsSection::Appearance,
             welcome: None,
+            catalog_query: String::new(),
+            catalog_input: Some(catalog_input.clone()),
+            _catalog_subscription: Some(catalog_subscription),
             prompt_text: None,
             prompt_input: Some(cx.new(|cx| InputState::new(window, cx))),
             _prompt_subscription: None,
@@ -1127,6 +1154,9 @@ impl BrowserShell {
             settings_store: None,
             settings_section: SettingsSection::Appearance,
             welcome: None,
+            catalog_query: String::new(),
+            catalog_input: None,
+            _catalog_subscription: None,
             prompt_text: None,
             prompt_input: None,
             _prompt_subscription: None,
@@ -1249,6 +1279,121 @@ impl BrowserShell {
         let now = now_ms();
         self.mark_session_dirty(now);
         self.show_toast(format!("Preset applied: {}", preset.name()));
+    }
+
+    /// Step 5: updates the Feature Catalog search query (pure).
+    pub(crate) fn set_catalog_query(&mut self, query: &str) {
+        self.catalog_query = query.to_owned();
+    }
+
+    /// Step 5: catalog rows for a query (core search, registry order).
+    pub(crate) fn catalog_rows(
+        &self,
+        query: &str,
+    ) -> Vec<&'static tessera_browser::core::settings::FeatureDef> {
+        tessera_browser::core::settings::search_catalog(query)
+    }
+
+    /// Step 5: honest badge text for one catalog row (pure).
+    pub(crate) fn catalog_badge_text(
+        &self,
+        def: &tessera_browser::core::settings::FeatureDef,
+    ) -> String {
+        use tessera_browser::core::settings::{feature_enabled, CostBadge, FeatureClass};
+        let cost = match def.cost {
+            CostBadge::UiOnly => "UI only",
+            CostBadge::LocalOnly => "Local only",
+            CostBadge::UserEndpoint => "User endpoint — never auto-enabled",
+        };
+        let state = match def.class {
+            FeatureClass::CoreInvariant => "Core invariant — always on".to_owned(),
+            FeatureClass::SecuritySensitiveOptIn => "Security-sensitive opt-in — off".to_owned(),
+            FeatureClass::Optional => match feature_enabled(&self.settings, def.id) {
+                Some(true) => "On".to_owned(),
+                Some(false) => "Off".to_owned(),
+                None => {
+                    let section = match def.id {
+                        "density" | "ui_zoom" | "reduce_motion" => "Appearance",
+                        "memory_saver" | "never_sleep_pinned" => "Performance",
+                        "history_retention" => "Privacy",
+                        _ => "its section",
+                    };
+                    format!("Not a toggle — managed in {section}")
+                }
+            },
+        };
+        let mut text = format!("{state} · {cost}");
+        if !def.implemented {
+            text.push_str(" · Not implemented");
+        }
+        text
+    }
+
+    /// Step 5: toggles one boolean catalog feature through the
+    /// sealed single writer (or locally without a store, for tests).
+    /// Non-boolean/invariant/security rows error without mutation.
+    pub(crate) fn set_catalog_feature(
+        &mut self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<String, String> {
+        use tessera_browser::core::settings::set_feature_enabled;
+        // Validate first so forbidden ids never reach the writer.
+        if tessera_browser::core::settings::feature_def(id).is_none() {
+            return Err(format!("unknown feature: {id}"));
+        }
+        let mut probe = self.settings.clone();
+        set_feature_enabled(&mut probe, id, enabled)?;
+        match &self.settings_store {
+            Some(store) => {
+                let summary = store.apply_and_persist(&mut self.settings, "user", |next| {
+                    let _ = set_feature_enabled(next, id, enabled);
+                    String::new()
+                })?;
+                self.sync_engine_privacy_switches();
+                let now = now_ms();
+                self.mark_session_dirty(now);
+                Ok(summary)
+            }
+            None => {
+                set_feature_enabled(&mut self.settings, id, enabled)?;
+                self.settings.sanitize();
+                self.sync_engine_privacy_switches();
+                let now = now_ms();
+                self.mark_session_dirty(now);
+                Ok(format!("{id} set to {enabled}"))
+            }
+        }
+    }
+
+    /// Step 5: applies a v2 preset from the catalog (starting point;
+    /// untagged bools forced off) preserving user-owned fields.
+    pub(crate) fn apply_catalog_preset(
+        &mut self,
+        preset: tessera_browser::core::settings::FeaturePreset,
+    ) -> Result<String, String> {
+        let candidate =
+            tessera_browser::core::settings::welcome_preset_settings(&self.settings, preset);
+        match &self.settings_store {
+            Some(store) => {
+                let summary = store.apply_and_persist(&mut self.settings, "preset", |next| {
+                    *next = candidate.clone();
+                    String::new()
+                })?;
+                self.sync_engine_privacy_switches();
+                let now = now_ms();
+                self.mark_session_dirty(now);
+                Ok(summary)
+            }
+            None => {
+                self.settings = candidate;
+                self.settings.sanitize();
+                self.sync_engine_privacy_switches();
+                let now = now_ms();
+                self.mark_session_dirty(now);
+                Ok(format!("Preset applied: {}", preset.name()))
+            }
+        }
     }
 
     /// Resets one section to defaults (others untouched).
@@ -3113,10 +3258,110 @@ mod tests {
         assert!(shell.sidebar_visible);
     }
 
+    // ---- Step 5 slice 5: feature catalog decisions ----
+
+    #[test]
+    fn catalog_section_switches_and_search_filters() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.open_settings_section(SettingsSection::Features));
+        assert_eq!(shell.settings_section, SettingsSection::Features);
+        assert_eq!(shell.catalog_rows("").len(), 17, "empty query lists all");
+        assert_eq!(shell.catalog_rows("cookies").len(), 1);
+        assert_eq!(
+            shell.catalog_rows("cookies")[0].id,
+            "block_third_party_cookies"
+        );
+        assert!(shell.catalog_rows("zzz-no-match").is_empty());
+        shell.set_catalog_query("privacy");
+        assert!(!shell.catalog_rows(&shell.catalog_query).is_empty());
+    }
+
+    #[test]
+    fn set_catalog_feature_toggles_only_target_bool() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.settings.privacy.block_ads_trackers);
+        let summary = shell
+            .set_catalog_feature("block_ads_trackers", false)
+            .expect("bool toggle");
+        assert!(
+            summary.contains("block_ads_trackers") && summary.contains("false"),
+            "{summary}"
+        );
+        assert!(!shell.settings.privacy.block_ads_trackers);
+        assert!(shell.settings.privacy.https_first, "siblings untouched");
+        assert!(shell.save_due(now_ms() + 500), "toggle marks dirty");
+        // Non-toggle / invariant / unknown rows error without mutation.
+        for id in ["sandbox", "protect_activity", "density", "devtools", "nope"] {
+            let before = shell.settings.clone();
+            assert!(
+                shell.set_catalog_feature(id, true).is_err(),
+                "{id} must error"
+            );
+            assert_eq!(shell.settings, before, "{id} must not mutate");
+        }
+    }
+
+    #[test]
+    fn catalog_badge_text_is_honest_per_row_kind() {
+        let shell = BrowserShell::new_for_test(Session::starter());
+        assert_eq!(
+            shell.catalog_badge_text(feature_def("sandbox").expect("row")),
+            "Core invariant — always on · Local only"
+        );
+        assert_eq!(
+            shell.catalog_badge_text(feature_def("devtools").expect("row")),
+            "Security-sensitive opt-in — off · Local only · Not implemented"
+        );
+        assert_eq!(
+            shell.catalog_badge_text(feature_def("density").expect("row")),
+            "Not a toggle — managed in Appearance · UI only"
+        );
+        let on = shell.catalog_badge_text(feature_def("https_first").expect("row"));
+        assert!(on.contains("On"), "bool row shows state: {on}");
+        let off_shell = {
+            let mut s = BrowserShell::new_for_test(Session::starter());
+            s.settings.privacy.https_first = false;
+            s
+        };
+        let off = off_shell.catalog_badge_text(feature_def("https_first").expect("row"));
+        assert!(off.contains("Off"), "bool row shows state: {off}");
+    }
+
+    #[test]
+    fn apply_catalog_preset_preserves_user_fields_and_marks_matching() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.settings.appearance.language = "de".to_owned();
+        shell.settings.privacy.history_retention =
+            tessera_browser::core::settings::HistoryRetention::Days7;
+        shell
+            .apply_catalog_preset(FeaturePreset::Calm)
+            .expect("preset applies");
+        assert_eq!(shell.settings.appearance.language, "de");
+        assert_eq!(
+            shell.settings.privacy.history_retention,
+            tessera_browser::core::settings::HistoryRetention::Days7
+        );
+        assert_eq!(
+            shell.settings.appearance.density,
+            Density::Compact,
+            "Calm seed density applies"
+        );
+        assert!(
+            shell.settings.welcome_completed,
+            "preset completes welcome flag"
+        );
+        assert_eq!(
+            feature_preset_matching(&shell.settings),
+            Some(FeaturePreset::Calm)
+        );
+        assert!(shell.save_due(now_ms() + 500));
+    }
+
     // ---- Step 5 slice 4: welcome overlay state ----
 
     use tessera_browser::core::settings::{
-        welcome_origin_settings, welcome_preset_settings, BrowserOrigin, FeaturePreset,
+        feature_def, feature_preset_matching, welcome_origin_settings, welcome_preset_settings,
+        BrowserOrigin, FeaturePreset,
     };
 
     use super::welcome::{welcome_needed, WelcomeChoice};
