@@ -914,8 +914,10 @@ impl ProfileStore {
     /// Importer insert for one bookmark: dedupes by URL without
     /// clobbering an existing title or folder, and files a new row
     /// into a flat folder named by the full source `folder_path`
-    /// (the schema has no nested folders). Returns true when a row
-    /// was inserted.
+    /// (the schema has no nested folders). Insert and filing run in
+    /// one transaction: a failure leaves no bookmark row behind, so
+    /// a retry can complete the filing instead of deduping past it.
+    /// Returns true when a row was inserted.
     pub fn import_bookmark(
         &mut self,
         url: &str,
@@ -934,15 +936,29 @@ impl ProfileStore {
         if existing > 0 {
             return Ok(false);
         }
-        self.conn.execute(
+        let folder_path = folder_path.trim();
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO bookmarks (url, title, created_at_ms) VALUES (?1, ?2, ?3)",
             params![url, title, created_at_ms],
         )?;
-        let folder_path = folder_path.trim();
         if !folder_path.is_empty() {
-            let folder_id = self.create_bookmark_folder(folder_path)?;
-            self.set_bookmark_folder(url, Some(folder_id))?;
+            tx.execute(
+                "INSERT INTO bookmark_folders (name) VALUES (?1)
+                 ON CONFLICT(name) DO NOTHING",
+                params![folder_path],
+            )?;
+            let folder_id: i64 = tx.query_row(
+                "SELECT id FROM bookmark_folders WHERE name = ?1 COLLATE NOCASE",
+                params![folder_path],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "UPDATE bookmarks SET folder_id = ?2 WHERE url = ?1",
+                params![url, folder_id],
+            )?;
         }
+        tx.commit()?;
         Ok(true)
     }
 
@@ -2208,6 +2224,47 @@ mod tests {
         assert!(store.remove_bookmark("https://example.com/")?);
         assert!(!store.remove_bookmark("https://example.com/")?);
         assert!(store.list_bookmarks()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn import_bookmark_folder_failure_rolls_back_and_retry_files() -> Result<()> {
+        let mut store = ProfileStore::open_in_memory()?;
+        // Inject a failure at the folder step (after the bookmark
+        // insert in statement order): the whole import must roll
+        // back, leaving no half-filed bookmark for a retry to dedupe
+        // past — the retry must land the bookmark in its folder.
+        store.conn.execute(
+            "CREATE TRIGGER fail_folder_insert BEFORE INSERT ON bookmark_folders \
+             BEGIN SELECT RAISE(ABORT, 'injected folder failure'); END",
+            [],
+        )?;
+        let failed = store.import_bookmark("https://imported.example/", "Imported", 1, "Imported");
+        assert!(failed.is_err(), "injected folder failure surfaces as Err");
+        assert!(
+            store.list_bookmarks()?.is_empty(),
+            "failed import leaves no bookmark row behind"
+        );
+        assert!(
+            store.list_bookmark_folders()?.is_empty(),
+            "failed import leaves no folder behind"
+        );
+
+        store.conn.execute("DROP TRIGGER fail_folder_insert", [])?;
+        assert!(
+            store.import_bookmark("https://imported.example/", "Imported", 1, "Imported")?,
+            "retry after failure inserts (not deduped past)"
+        );
+        let folders = store.list_bookmark_folders()?;
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "Imported");
+        let list = store.list_bookmarks()?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].folder_id,
+            Some(folders[0].id),
+            "retry files the folder"
+        );
         Ok(())
     }
 

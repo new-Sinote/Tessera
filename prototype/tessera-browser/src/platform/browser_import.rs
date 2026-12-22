@@ -1077,11 +1077,25 @@ fn snapshot_history_entries(
 /// report their reason. Cookies/passwords are never read or
 /// decrypted (spike-blocked; see `CHROMIUM_BLOCKED_REASON`).
 ///
+/// # Partial apply on storage failure
+///
+/// The history re-read fails before any write, but a profile-store
+/// write failure (`ImportError::Storage`) aborts the apply with the
+/// error and **no report**: rows and categories processed before
+/// the failure stay applied. Each bookmark's insert + folder filing
+/// is one transaction and every write dedupes (bookmarks by URL,
+/// history by `(url, visited_at_ms)`), so retrying `apply_import`
+/// with the same preview and choices is idempotent — it completes
+/// the remaining rows without duplicating earlier ones. Callers
+/// (e.g. a toast with Retry) must treat `Err` as "apply failed,
+/// retry is safe", never as "nothing was written".
+///
 /// # Errors
 ///
 /// Returns [`ImportError`] when the history re-snapshot or a
-/// profile-store write fails. Snapshot copies under the system
-/// temp dir are deleted on every path.
+/// profile-store write fails (see the partial-apply contract
+/// above). Snapshot copies under the system temp dir are deleted
+/// on every path.
 pub fn apply_import(
     profile: &mut ProfileStore,
     preview: &ImportPreview,
