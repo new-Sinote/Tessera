@@ -10,18 +10,127 @@
 
 use std::borrow::Cow;
 
-/// Layout constants, in logical points.
-pub const SIDEBAR_WIDTH: f32 = 248.0;
+/// Tessera Zen-glass sidebar geometry, in logical points (measured from
+/// `prototype/tessera-gpui/src/theme.rs`). Only the sidebar adopts these;
+/// the page card and overlays keep Ren's palette and metrics.
+pub const SIDEBAR_WIDTH: f32 = 271.0;
 /// Outer margin around the page card, in logical points.
 pub const MARGIN: f32 = 8.0;
 /// Corner radius of the page card, in logical points.
 pub const CARD_RADIUS: u8 = 10;
-/// Height of a sidebar row, in logical points.
-pub const ROW_HEIGHT: f32 = 34.0;
-/// Edge length of a square icon button, in logical points.
-pub const ICON_BUTTON: f32 = 28.0;
-/// Preferred UI font when the Windows system fonts are registered.
+/// Embedded font family used by the restyled sidebar (SIL OFL 1.1).
+pub const GEIST_FONT: &str = "Geist";
+/// Preferred UI font for the untouched Ren surfaces (Windows Segoe UI).
 pub const FONT_FAMILY: &str = "Segoe UI";
+
+/// Sidebar inner padding left (the column is flush to the window edge).
+pub const SIDEBAR_PAD_LEFT: f32 = 7.0;
+/// Sidebar inner padding right.
+pub const SIDEBAR_PAD_RIGHT: f32 = 4.0;
+
+/// Sidebar header row height.
+pub const HEADER_HEIGHT: f32 = 42.0;
+/// Toolbar button edge length (header, URL actions, footer).
+pub const TOOLBAR_BUTTON: f32 = 28.0;
+/// Header toolbar button edge length.
+pub const HEADER_BUTTON: f32 = TOOLBAR_BUTTON;
+/// Window control edge length inside the width-capped sidebar header.
+pub const WINDOW_CONTROL_BUTTON: f32 = 24.0;
+/// Gap between header toolbar buttons.
+pub const HEADER_GAP: f32 = 8.0;
+
+/// Search / URL pill height.
+pub const URLBAR_HEIGHT: f32 = 36.0;
+/// Search / URL pill corner radius.
+pub const URLBAR_RADIUS: f32 = 6.5;
+/// Search / URL pill inner padding left.
+pub const URLBAR_PAD_LEFT: f32 = 9.0;
+/// Search / URL pill inner padding right.
+pub const URLBAR_PAD_RIGHT: f32 = 8.0;
+/// Gap between the URL pill's icon, host text, Shield and Star.
+pub const URLBAR_ICON_GAP: f32 = 12.0;
+
+/// Essentials tile height.
+pub const ESSENTIAL_TILE_HEIGHT: f32 = 37.0;
+/// Gap between equal-width Essentials tiles.
+pub const ESSENTIAL_TILE_GAP: f32 = 7.0;
+/// Essentials tile corner radius.
+pub const ESSENTIAL_TILE_RADIUS: f32 = 6.5;
+/// Gap from the URL pill (or extension action row) to Essentials.
+pub const URLBAR_TO_TILES_GAP: f32 = 7.0;
+/// Gap from the URL pill to the Space label when there are no tiles.
+pub const URLBAR_TO_SPACE_GAP: f32 = 21.0;
+/// Gap from Essentials tiles to the Space label.
+pub const TILES_TO_SPACE_GAP: f32 = 23.0;
+/// Gap from the Space label (or tiles) to the New Tab row.
+pub const SPACE_TO_FIRST_ROW_GAP: f32 = 15.0;
+
+/// Tab row height.
+pub const TAB_ROW_HEIGHT: f32 = 36.0;
+/// Tab row inner padding left.
+pub const TAB_PAD_LEFT: f32 = 8.0;
+/// Tab avatar slot edge length.
+pub const TAB_FAVICON_SIZE: f32 = 16.0;
+/// Gap between tab row avatar, title and affordances.
+pub const TAB_ICON_GAP: f32 = 10.0;
+/// Gap between consecutive tab rows.
+pub const TAB_ROW_GAP: f32 = 4.0;
+/// Gap from the New Tab row to its hairline divider.
+pub const TAB_TO_DIVIDER_GAP: f32 = 13.0;
+/// Gap below the hairline divider before the tab list.
+pub const DIVIDER_TO_NEWTAB_GAP: f32 = 24.0;
+
+/// Sidebar footer height.
+pub const FOOTER_HEIGHT: f32 = 38.0;
+/// Footer bottom padding.
+pub const FOOTER_PAD_BOTTOM: f32 = 11.0;
+/// Space dot hit-button edge length.
+pub const FOOTER_BUTTON: f32 = 24.0;
+/// Footer inner padding left.
+pub const FOOTER_EDGE_LEFT: f32 = 4.0;
+/// Footer inner padding right.
+pub const FOOTER_EDGE_RIGHT: f32 = 6.0;
+
+/// Row / button corner radius.
+pub const RADIUS_ROW: f32 = 6.5;
+/// Essentials tile corner radius.
+pub const RADIUS_TILE: f32 = 6.5;
+/// Floating panel (compact sidebar) corner radius.
+pub const RADIUS_PANEL: f32 = 12.0;
+
+/// Dark Zen-glass sidebar tokens (`0xRRGGBBAA`), measured from
+/// `prototype/tessera-gpui/src/theme.rs`.
+pub const BG_SIDEBAR_OPAQUE: u32 = 0x131313FF;
+/// Translucent dark glass used by the flush sidebar over the workspace ground.
+pub const BG_SIDEBAR_GLASS: u32 = 0x24271D5C;
+/// Search / URL pill surface.
+pub const SURFACE_URLBAR: u32 = 0xFFFFFF1D;
+/// Inactive Essentials tile surface.
+pub const SURFACE_TILE: u32 = 0xFFFFFF1A;
+/// Active Essentials tile / active tab row surface.
+pub const SURFACE_TAB_ACTIVE: u32 = 0xFFFFFF21;
+/// Hairline dividers and compact panel edge.
+pub const SURFACE_DIVIDER: u32 = 0xFFFFFF1A;
+/// Hover wash for rows, tiles and buttons.
+pub const HOVER_WASH: u32 = 0xFFFFFF10;
+/// Pressed wash token (kept for parity with the design system).
+pub const PRESSED_WASH: u32 = 0xFFFFFF24;
+/// Primary sidebar text.
+pub const TEXT_PRIMARY: u32 = 0xCBD0D4FF;
+/// Secondary sidebar text.
+pub const TEXT_SECONDARY: u32 = 0xC8CDD1FF;
+/// Muted sidebar text and icons (placeholder, labels, affordances).
+pub const TEXT_MUTED: u32 = 0x929598FF;
+/// Micro text token (kept for parity with the design system).
+pub const TEXT_MICRO: u32 = 0x6E7072FF;
+/// Warm accent used by the caret.
+pub const ACCENT: u32 = 0xFF8A5CFF;
+/// Space dot: Amber.
+pub const SPACE_AMBER: u32 = 0xFF9F0AFF;
+/// Space dot: Teal.
+pub const SPACE_TEAL: u32 = 0x30D158FF;
+/// Space dot: Violet.
+pub const SPACE_VIOLET: u32 = 0x5E5CE6FF;
 
 /// Straight-alpha RGBA8 colour matching egui's `Color32` channel layout.
 ///
@@ -138,6 +247,64 @@ impl From<Color32> for gpui::Fill {
     fn from(color: Color32) -> Self {
         gpui::Fill::from(color.to_rgba())
     }
+}
+
+/// Converts a `0xRRGGBBAA` design token into straight-alpha [`Color32`].
+pub const fn rgba_u32(hex: u32) -> Color32 {
+    Color32::from_rgba(
+        (hex >> 24) as u8,
+        (hex >> 16) as u8,
+        (hex >> 8) as u8,
+        hex as u8,
+    )
+}
+
+const fn mix_channel(base: u8, tint: u8, percent: u32) -> u8 {
+    ((base as u32 * (100 - percent) + tint as u32 * percent) / 100) as u8
+}
+
+/// Mixes `tint` into `base` by `percent` (floor rounding, matching
+/// Tessera's Space backdrop maths) while keeping `base.a` unchanged.
+pub const fn mix_rgb(base: Color32, tint: Color32, percent: u8) -> Color32 {
+    let p = if percent > 100 { 100 } else { percent } as u32;
+    Color32::from_rgba(
+        mix_channel(base.r, tint.r, p),
+        mix_channel(base.g, tint.g, p),
+        mix_channel(base.b, tint.b, p),
+        base.a,
+    )
+}
+
+/// Deterministic Space dot colour for a workspace position: Amber, Teal,
+/// Violet cycling in sidebar order.
+pub const fn space_dot_color(index: usize) -> Color32 {
+    match index % 3 {
+        0 => rgba_u32(SPACE_AMBER),
+        1 => rgba_u32(SPACE_TEAL),
+        _ => rgba_u32(SPACE_VIOLET),
+    }
+}
+
+/// Scales a colour's straight alpha channel by `factor` without changing its
+/// RGB channels (used for dimmed rows, inactive Space dots and disabled glyphs).
+pub fn scale_alpha(color: Color32, factor: f32) -> Color32 {
+    let a = (color.a as f32 * factor).round().clamp(0.0, 255.0) as u8;
+    Color32 { a, ..color }
+}
+
+/// Sidebar ground for the workspace at `space_index`.
+///
+/// The flush sidebar uses the translucent dark glass token with 6% Space
+/// tint (as in Tessera's measured glass composite). The floating compact
+/// panel is opaque (the opaque fallback token, still tinted 6%) so the
+/// page card behind it cannot wash out the text.
+pub fn sidebar_ground(space_index: usize, compact: bool) -> Color32 {
+    let base = if compact {
+        rgba_u32(BG_SIDEBAR_OPAQUE)
+    } else {
+        rgba_u32(BG_SIDEBAR_GLASS)
+    };
+    mix_rgb(base, space_dot_color(space_index), 6)
 }
 
 /// Workspace palette derived from a hue.
@@ -324,11 +491,24 @@ pub fn paint_background(
     }
 }
 
-/// Registers Windows' Segoe UI fonts with GPUI when present on disk.
+/// Registers the bundled Geist weights (SIL OFL 1.1, used by the restyled
+/// sidebar) and Windows' Segoe UI fonts (used by the untouched Ren surfaces)
+/// with GPUI.
 ///
-/// Fonts are read from the system, never bundled. Missing files are ignored
-/// and failures are logged to stderr; this function never panics.
+/// Geist bytes are embedded from `assets/fonts/`; Segoe is read from the
+/// system when present. Missing system files are ignored and failures are
+/// logged to stderr; this function never panics.
 pub fn register_fonts(cx: &mut gpui::App) {
+    const GEIST_FONTS: [&[u8]; 3] = [
+        include_bytes!("../../assets/fonts/Geist-Regular.ttf"),
+        include_bytes!("../../assets/fonts/Geist-Medium.ttf"),
+        include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"),
+    ];
+
+    let mut fonts: Vec<Cow<'static, [u8]>> = GEIST_FONTS
+        .iter()
+        .map(|bytes| Cow::Borrowed(*bytes))
+        .collect();
     let candidates: &[&str] = if cfg!(windows) {
         &[
             "C:\\Windows\\Fonts\\segoeui.ttf",
@@ -337,8 +517,6 @@ pub fn register_fonts(cx: &mut gpui::App) {
     } else {
         &[]
     };
-
-    let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
     for &path in candidates {
         match std::fs::read(path) {
             Ok(bytes) => fonts.push(Cow::Owned(bytes)),
@@ -346,11 +524,8 @@ pub fn register_fonts(cx: &mut gpui::App) {
             Err(error) => eprintln!("ren-ui: failed to read system font {path}: {error}"),
         }
     }
-    if fonts.is_empty() {
-        return;
-    }
     if let Err(error) = cx.text_system().add_fonts(fonts) {
-        eprintln!("ren-ui: failed to register system fonts: {error}");
+        eprintln!("ren-ui: failed to register fonts: {error}");
     }
 }
 
@@ -574,5 +749,92 @@ mod tests {
             gpui::Background::from(solid.to_rgba())
         );
         assert_eq!(gpui::Fill::from(solid), gpui::Fill::from(solid.to_rgba()));
+    }
+
+    #[test]
+    fn tessera_sidebar_metrics_match_design_system() {
+        assert_eq!(SIDEBAR_WIDTH, 271.0);
+        assert_eq!(SIDEBAR_PAD_LEFT, 7.0);
+        assert_eq!(SIDEBAR_PAD_RIGHT, 4.0);
+        assert_eq!(HEADER_HEIGHT, 42.0);
+        assert_eq!(HEADER_BUTTON, 28.0);
+        assert_eq!(WINDOW_CONTROL_BUTTON, 24.0);
+        assert_eq!(HEADER_GAP, 8.0);
+        assert_eq!(URLBAR_HEIGHT, 36.0);
+        assert_eq!(URLBAR_RADIUS, 6.5);
+        assert_eq!(URLBAR_ICON_GAP, 12.0);
+        assert_eq!(ESSENTIAL_TILE_HEIGHT, 37.0);
+        assert_eq!(ESSENTIAL_TILE_GAP, 7.0);
+        assert_eq!(ESSENTIAL_TILE_RADIUS, 6.5);
+        assert_eq!(TAB_ROW_HEIGHT, 36.0);
+        assert_eq!(TAB_FAVICON_SIZE, 16.0);
+        assert_eq!(TAB_ICON_GAP, 10.0);
+        assert_eq!(FOOTER_HEIGHT, 38.0);
+        assert_eq!(FOOTER_PAD_BOTTOM, 11.0);
+        assert_eq!(RADIUS_ROW, 6.5);
+        assert_eq!(RADIUS_PANEL, 12.0);
+        assert_eq!(GEIST_FONT, "Geist");
+    }
+
+    #[test]
+    fn tessera_dark_glass_tokens_decode() {
+        assert_eq!(
+            rgba_u32(BG_SIDEBAR_GLASS),
+            Color32::from_rgba(0x24, 0x27, 0x1D, 0x5C)
+        );
+        assert_eq!(
+            rgba_u32(BG_SIDEBAR_OPAQUE),
+            Color32::from_rgb(0x13, 0x13, 0x13)
+        );
+        assert_eq!(rgba_u32(SURFACE_URLBAR), Color32::from_white_alpha(0x1D));
+        assert_eq!(rgba_u32(SURFACE_TILE), Color32::from_white_alpha(0x1A));
+        assert_eq!(
+            rgba_u32(SURFACE_TAB_ACTIVE),
+            Color32::from_white_alpha(0x21)
+        );
+        assert_eq!(rgba_u32(SURFACE_DIVIDER), Color32::from_white_alpha(0x1A));
+        assert_eq!(rgba_u32(HOVER_WASH), Color32::from_white_alpha(0x10));
+        assert_eq!(rgba_u32(PRESSED_WASH), Color32::from_white_alpha(0x24));
+        assert_eq!(rgba_u32(TEXT_PRIMARY), Color32::from_rgb(0xCB, 0xD0, 0xD4));
+        assert_eq!(
+            rgba_u32(TEXT_SECONDARY),
+            Color32::from_rgb(0xC8, 0xCD, 0xD1)
+        );
+        assert_eq!(rgba_u32(TEXT_MUTED), Color32::from_rgb(0x92, 0x95, 0x98));
+        assert_eq!(rgba_u32(TEXT_MICRO), Color32::from_rgb(0x6E, 0x70, 0x72));
+        assert_eq!(rgba_u32(ACCENT), Color32::from_rgb(0xFF, 0x8A, 0x5C));
+    }
+
+    #[test]
+    fn space_dots_cycle_amber_teal_violet() {
+        assert_eq!(space_dot_color(0), Color32::from_rgb(0xFF, 0x9F, 0x0A));
+        assert_eq!(space_dot_color(1), Color32::from_rgb(0x30, 0xD1, 0x58));
+        assert_eq!(space_dot_color(2), Color32::from_rgb(0x5E, 0x5C, 0xE6));
+        assert_eq!(space_dot_color(0), space_dot_color(3));
+        assert_eq!(space_dot_color(1), space_dot_color(4));
+        assert_eq!(space_dot_color(2), space_dot_color(5));
+    }
+
+    #[test]
+    fn space_tint_mixes_six_percent_and_preserves_alpha() {
+        // 0x24271D mixed 6% toward amber 0xFF9F0A (floor rounding):
+        // r = (36*94 + 255*6)/100 = 49, g = (39*94 + 159*6)/100 = 46,
+        // b = (29*94 + 10*6)/100 = 27.
+        let glass = sidebar_ground(0, false);
+        assert_eq!(glass, Color32::from_rgba(49, 46, 27, 0x5C));
+        let opaque = sidebar_ground(0, true);
+        // 0x131313 mixed 6% toward amber: (19*94 + 255*6)/100 = 33,
+        // g = (19*94 + 159*6)/100 = 27, b = (19*94 + 10*6)/100 = 18.
+        assert_eq!(opaque, Color32::from_rgb(33, 27, 18));
+        assert_eq!(opaque.a, 255);
+
+        let clamped = mix_rgb(
+            Color32::from_rgba(100, 100, 100, 128),
+            Color32::from_rgb(255, 255, 255),
+            250,
+        );
+        assert_eq!(clamped, Color32::from_rgba(255, 255, 255, 128));
+        assert_eq!(sidebar_ground(1, false).a, 0x5C);
+        assert_ne!(sidebar_ground(1, false), sidebar_ground(2, false));
     }
 }

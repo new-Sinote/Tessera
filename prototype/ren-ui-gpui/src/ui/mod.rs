@@ -793,7 +793,8 @@ impl Render for RenApp {
     }
 }
 
-/// Formats the memory readout (sample data; kept for footer parity).
+/// Formats the memory readout (sample data; kept for parity/tests, not shown
+/// in the Tessera-style footer).
 pub fn memory_readout(bytes: u64) -> String {
     crate::model::format_bytes(bytes)
 }
@@ -813,7 +814,7 @@ mod tests {
         let compact = card_rect(screen(), true);
         assert_eq!(compact, UiRect::new(8.0, 8.0, 1264.0, 804.0));
         let normal = card_rect(screen(), false);
-        assert_eq!(normal.x, 248.0);
+        assert_eq!(normal.x, 271.0);
         assert_eq!(normal.y, 8.0);
         assert_eq!(normal.right(), 1272.0);
         assert_eq!(normal.bottom(), 812.0);
@@ -822,13 +823,13 @@ mod tests {
     #[test]
     fn sidebar_geometry_slides_in_compact_mode() {
         let hidden = sidebar_rect_for(screen(), true, 0.0);
-        assert_eq!(hidden.x, -248.0);
-        assert_eq!(hidden.w, 240.0);
+        assert_eq!(hidden.x, -271.0);
+        assert_eq!(hidden.w, 263.0);
         let shown = sidebar_rect_for(screen(), true, 1.0);
         assert_eq!(shown.x, 8.0);
-        assert_eq!(shown.w, 240.0);
+        assert_eq!(shown.w, 263.0);
         let normal = sidebar_rect_for(screen(), false, 0.0);
-        assert_eq!(normal, UiRect::new(0.0, 0.0, 248.0, 820.0));
+        assert_eq!(normal, UiRect::new(0.0, 0.0, 271.0, 820.0));
     }
 
     #[test]

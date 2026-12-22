@@ -2,19 +2,59 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! The sidebar: window controls, navigation, the address bar, extension
-//! buttons, Essentials, pinned tabs, tabs, and the workspace switcher.
+//! The sidebar: window controls, navigation, the search / URL pill,
+//! extension action buttons, Essentials tiles, pinned and normal tabs,
+//! and the workspace switcher footer.
 //!
-//! Ported from Ren Browser's `src/ui/sidebar.rs` to GPUI's immediate-mode
-//! canvas painter. Every control registers a [`HitRegion`] instead of an egui
-//! response; the root view dispatches clicks from those regions.
+//! The sidebar layout and dark tokens follow Tessera's Zen-glass / Tarn
+//! Solid design system (measured in `prototype/tessera-gpui`); the page
+//! card, overlays and their palette remain Ren-styled. Every control
+//! registers a [`HitRegion`] instead of an egui response; the root view
+//! dispatches clicks from those regions.
 
-use crate::model::{display_url, format_bytes, Tab, TabKind};
+use gpui::FontWeight;
+
+use crate::model::{display_url, Tab, TabKind};
 
 use super::icons::Icon;
 use super::paint::{CursorKind, HitRegion, Painter, UiRect, WindowControlRects};
-use super::state::{AppState, EditField, UiAction};
-use super::theme::{ICON_BUTTON, MARGIN, ROW_HEIGHT};
+use super::state::{AppState, EditField, Panel, UiAction};
+use super::theme::{
+    rgba_u32, scale_alpha, sidebar_ground, space_dot_color, Color32, ACCENT, DIVIDER_TO_NEWTAB_GAP,
+    ESSENTIAL_TILE_GAP, ESSENTIAL_TILE_HEIGHT, ESSENTIAL_TILE_RADIUS, FOOTER_BUTTON,
+    FOOTER_EDGE_LEFT, FOOTER_EDGE_RIGHT, FOOTER_HEIGHT, FOOTER_PAD_BOTTOM, GEIST_FONT, HEADER_GAP,
+    HEADER_HEIGHT, HOVER_WASH, RADIUS_PANEL, RADIUS_ROW, SIDEBAR_PAD_LEFT, SIDEBAR_PAD_RIGHT,
+    SPACE_TO_FIRST_ROW_GAP, SURFACE_DIVIDER, SURFACE_TAB_ACTIVE, SURFACE_TILE, SURFACE_URLBAR,
+    TAB_FAVICON_SIZE, TAB_ICON_GAP, TAB_PAD_LEFT, TAB_ROW_GAP, TAB_ROW_HEIGHT, TAB_TO_DIVIDER_GAP,
+    TEXT_MUTED, TEXT_PRIMARY, TILES_TO_SPACE_GAP, TOOLBAR_BUTTON, URLBAR_HEIGHT, URLBAR_ICON_GAP,
+    URLBAR_PAD_LEFT, URLBAR_PAD_RIGHT, URLBAR_RADIUS, URLBAR_TO_SPACE_GAP, URLBAR_TO_TILES_GAP,
+    WINDOW_CONTROL_BUTTON,
+};
+
+/// Glyph rect sides passed to [`Painter::paint_icon`] (which draws the
+/// glyph at 60% of the rect) so the painted icons land near Tessera's
+/// 16/14/12/11 px icon boxes.
+const GLYPH_TOOLBAR: f32 = 30.0;
+const GLYPH_WINDOW: f32 = 24.0;
+const GLYPH_SEARCH: f32 = 28.0;
+const GLYPH_URL_ACTION: f32 = 26.0;
+const GLYPH_AVATAR: f32 = 30.0;
+const GLYPH_PIN: f32 = 24.0;
+const GLYPH_CLOSE: f32 = 24.0;
+const GLYPH_ACTION_BUTTON: f32 = 30.0;
+const GLYPH_FOOTER: f32 = 28.0;
+const GLYPH_SMALL_PLUS: f32 = 24.0;
+
+/// Gap in the footer's Space dot / add-button row.
+const FOOTER_GAP: f32 = 4.0;
+/// Gap between extension action buttons.
+const ACTION_BUTTON_GAP: f32 = 4.0;
+/// Opacity applied to unloaded (discarded-equivalent) tab rows.
+const UNLOADED_ROW_FADE: f32 = 0.55;
+/// Alpha multiplier for inactive Space dots.
+const INACTIVE_DOT_ALPHA: f32 = 0.45;
+/// Alpha of the Space-tinted tab avatar tile (25%).
+const AVATAR_TILE_ALPHA: u8 = 64;
 
 /// Geometry recorded by the sidebar paint pass.
 #[derive(Clone, Debug, Default)]
@@ -28,16 +68,271 @@ pub struct SidebarLayout {
     pub animating: bool,
 }
 
+/// Rects of the sidebar header controls, in window points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeaderControls {
+    pub menu: UiRect,
+    pub sidebar_toggle: UiRect,
+    pub back: UiRect,
+    pub forward: UiRect,
+    pub reload: UiRect,
+    pub minimize: UiRect,
+    pub maximize: UiRect,
+    pub close: UiRect,
+    pub drag_between: Option<UiRect>,
+}
+
+/// Computes the header button rects for a sidebar whose inner content spans
+/// `inner_x..inner_right` starting at `header_y`.
+///
+/// Left: Ellipsis 28, gap 8, Sidebar toggle 28. Right: Back 28, gap 8,
+/// Forward 28, gap 8, Reload 28, then Min/Max/Close 24 each with no gaps.
+/// The remaining middle span is the native drag strip.
+pub fn header_controls(inner_x: f32, inner_right: f32, header_y: f32) -> HeaderControls {
+    let button_y = header_y + (HEADER_HEIGHT - TOOLBAR_BUTTON) / 2.0;
+    let control_y = header_y + (HEADER_HEIGHT - WINDOW_CONTROL_BUTTON) / 2.0;
+
+    let menu = UiRect::new(inner_x, button_y, TOOLBAR_BUTTON, TOOLBAR_BUTTON);
+    let sidebar_toggle = UiRect::new(
+        menu.right() + HEADER_GAP,
+        button_y,
+        TOOLBAR_BUTTON,
+        TOOLBAR_BUTTON,
+    );
+
+    let close = UiRect::new(
+        inner_right - WINDOW_CONTROL_BUTTON,
+        control_y,
+        WINDOW_CONTROL_BUTTON,
+        WINDOW_CONTROL_BUTTON,
+    );
+    let maximize = UiRect::new(
+        close.x - WINDOW_CONTROL_BUTTON,
+        control_y,
+        WINDOW_CONTROL_BUTTON,
+        WINDOW_CONTROL_BUTTON,
+    );
+    let minimize = UiRect::new(
+        maximize.x - WINDOW_CONTROL_BUTTON,
+        control_y,
+        WINDOW_CONTROL_BUTTON,
+        WINDOW_CONTROL_BUTTON,
+    );
+
+    let reload = UiRect::new(
+        minimize.x - TOOLBAR_BUTTON,
+        button_y,
+        TOOLBAR_BUTTON,
+        TOOLBAR_BUTTON,
+    );
+    let forward = UiRect::new(
+        reload.x - HEADER_GAP - TOOLBAR_BUTTON,
+        button_y,
+        TOOLBAR_BUTTON,
+        TOOLBAR_BUTTON,
+    );
+    let back = UiRect::new(
+        forward.x - HEADER_GAP - TOOLBAR_BUTTON,
+        button_y,
+        TOOLBAR_BUTTON,
+        TOOLBAR_BUTTON,
+    );
+
+    let drag_left = sidebar_toggle.right();
+    let drag_w = back.x - drag_left;
+    let drag_between =
+        (drag_w > 8.0).then(|| UiRect::new(drag_left, header_y, drag_w, HEADER_HEIGHT));
+
+    HeaderControls {
+        menu,
+        sidebar_toggle,
+        back,
+        forward,
+        reload,
+        minimize,
+        maximize,
+        close,
+        drag_between,
+    }
+}
+
+/// Rects of the sidebar footer controls, in window points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FooterControls {
+    pub center_y: f32,
+    pub gear: UiRect,
+    pub workspaces: Vec<UiRect>,
+    pub add: UiRect,
+    pub downloads: UiRect,
+}
+
+/// Computes the footer control rects: gear on the left, Space dots plus
+/// add button centred in the padded content box, downloads on the right.
+pub fn footer_controls(footer: UiRect, workspace_count: usize) -> FooterControls {
+    let center_y = footer.y + (FOOTER_HEIGHT - FOOTER_PAD_BOTTOM) / 2.0;
+    let gear = UiRect::from_center_size(
+        footer.x + FOOTER_EDGE_LEFT + TOOLBAR_BUTTON / 2.0,
+        center_y,
+        TOOLBAR_BUTTON,
+        TOOLBAR_BUTTON,
+    );
+    let downloads = UiRect::from_center_size(
+        footer.right() - FOOTER_EDGE_RIGHT - TOOLBAR_BUTTON / 2.0,
+        center_y,
+        TOOLBAR_BUTTON,
+        TOOLBAR_BUTTON,
+    );
+
+    let content_left = footer.x + FOOTER_EDGE_LEFT;
+    let content_right = footer.right() - FOOTER_EDGE_RIGHT;
+    let total_w = workspace_count as f32 * (FOOTER_BUTTON + FOOTER_GAP) + TOOLBAR_BUTTON;
+    let mut x = content_left + ((content_right - content_left - total_w) / 2.0).max(0.0);
+
+    let mut workspaces = Vec::with_capacity(workspace_count);
+    for _ in 0..workspace_count {
+        workspaces.push(UiRect::from_center_size(
+            x + FOOTER_BUTTON / 2.0,
+            center_y,
+            FOOTER_BUTTON,
+            FOOTER_BUTTON,
+        ));
+        x += FOOTER_BUTTON + FOOTER_GAP;
+    }
+    let add = UiRect::from_center_size(
+        x + TOOLBAR_BUTTON / 2.0,
+        center_y,
+        TOOLBAR_BUTTON,
+        TOOLBAR_BUTTON,
+    );
+
+    FooterControls {
+        center_y,
+        gear,
+        workspaces,
+        add,
+        downloads,
+    }
+}
+
+/// Vertical plan for the scrollable pinned/normal tab list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabListPlan {
+    pub pinned_tops: Vec<f32>,
+    pub separator_y: Option<f32>,
+    pub normal_tops: Vec<f32>,
+    pub content_height: f32,
+}
+
+/// Lays out pinned rows, an optional pinned/normal hairline separator, and
+/// normal rows from `list_y`. Row tops are at scroll offset zero.
+pub fn plan_tab_list(list_y: f32, pinned_count: usize, normal_count: usize) -> TabListPlan {
+    let mut cursor = list_y + TAB_ROW_GAP;
+    let mut pinned_tops = Vec::with_capacity(pinned_count);
+    for _ in 0..pinned_count {
+        pinned_tops.push(cursor);
+        cursor += TAB_ROW_HEIGHT + TAB_ROW_GAP;
+    }
+
+    let mut separator_y = None;
+    if pinned_count > 0 && normal_count > 0 {
+        let last_pinned_bottom = cursor - TAB_ROW_GAP;
+        let sep_y = last_pinned_bottom + TAB_TO_DIVIDER_GAP;
+        separator_y = Some(sep_y);
+        cursor = sep_y + 1.0 + TAB_TO_DIVIDER_GAP + TAB_ROW_GAP;
+    }
+
+    let mut normal_tops = Vec::with_capacity(normal_count);
+    for _ in 0..normal_count {
+        normal_tops.push(cursor);
+        cursor += TAB_ROW_HEIGHT + TAB_ROW_GAP;
+    }
+
+    let content_height = if pinned_tops.is_empty() && normal_tops.is_empty() {
+        0.0
+    } else {
+        (cursor - TAB_ROW_GAP - list_y).max(0.0)
+    };
+
+    TabListPlan {
+        pinned_tops,
+        separator_y,
+        normal_tops,
+        content_height,
+    }
+}
+
+/// Equal-width Essentials tile rects in one row, starting at `top`.
+pub fn tile_rects(inner_x: f32, inner_w: f32, top: f32, count: usize) -> Vec<UiRect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let gap = ESSENTIAL_TILE_GAP;
+    let tile_w = ((inner_w - gap * (count as f32 - 1.0)) / count as f32).max(0.0);
+    (0..count)
+        .map(|i| {
+            UiRect::new(
+                inner_x + i as f32 * (tile_w + gap),
+                top,
+                tile_w,
+                ESSENTIAL_TILE_HEIGHT,
+            )
+        })
+        .collect()
+}
+
+/// First character of a title, uppercased, for Essentials tiles and tab
+/// avatar fallbacks.
+pub fn initial_letter(title: &str) -> String {
+    title
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_default()
+}
+
+fn active_space_index(state: &AppState) -> usize {
+    let id = state.tabs.active_workspace;
+    state
+        .tabs
+        .workspaces
+        .iter()
+        .position(|workspace| workspace.id == id)
+        .unwrap_or(0)
+}
+
+fn avatar_tile_bg(dot: Color32) -> Color32 {
+    Color32 {
+        a: AVATAR_TILE_ALPHA,
+        ..dot
+    }
+}
+
+fn paint_glyph(painter: &mut Painter, cx: f32, cy: f32, side: f32, icon: Icon, color: Color32) {
+    painter.paint_icon(UiRect::from_center_size(cx, cy, side, side), icon, color);
+}
+
+fn hovered_in_clip(painter: &Painter, rect: UiRect, clip: UiRect) -> bool {
+    painter.hovered(rect)
+        && painter
+            .hover_pointer
+            .is_some_and(|(x, y)| clip.contains(x, y))
+}
+
 /// Paints the sidebar into `rect`. `compact` draws it as a floating panel
-/// sliding in over the page (Ren's compact mode).
+/// sliding in over the page card (Ren's compact mode).
 pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool) -> SidebarLayout {
-    let palette = painter.palette;
     let mut out = SidebarLayout::default();
+    let space_index = active_space_index(state);
+    let space_dot = space_dot_color(space_index);
+    let ground = sidebar_ground(space_index, compact);
 
     if compact {
-        painter.shadow(rect, 12.0, 90);
-        painter.rect(rect, 12.0, palette.panel);
-        painter.stroke(rect, 12.0, 1.0, palette.panel_border);
+        painter.shadow(rect, RADIUS_PANEL, 90);
+        painter.rect(rect, RADIUS_PANEL, ground);
+        painter.stroke(rect, RADIUS_PANEL, 1.0, rgba_u32(SURFACE_DIVIDER));
+    } else {
+        painter.rect(rect, 0.0, ground);
     }
 
     // The empty parts of the sidebar move the window, like a title bar.
@@ -45,132 +340,132 @@ pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool
     background.drag_window = true;
     painter.register(background);
 
-    let inner = rect.shrink2(MARGIN, MARGIN);
-    let mut y = inner.y;
-
-    // Header: navigation on the left, window controls on the right.
-    let header = UiRect::new(inner.x, y, inner.w, ICON_BUTTON);
+    let inner_x = rect.x + SIDEBAR_PAD_LEFT;
+    let inner_right = rect.right() - SIDEBAR_PAD_RIGHT;
+    let inner_w = (inner_right - inner_x).max(0.0);
+    let header_y = rect.y;
+    let header = header_controls(inner_x, inner_right, header_y);
     let active = state.tabs.active();
     let can_back = active.is_some_and(|tab| tab.can_go_back);
     let can_forward = active.is_some_and(|tab| tab.can_go_forward);
-    let mut x = header.x;
-    if icon_button(
+
+    if let Some(drag) = header.drag_between {
+        out.drag_strips.push(drag);
+    }
+    toolbar_button(
         painter,
-        UiRect::new(x, header.y, ICON_BUTTON, ICON_BUTTON),
+        header.menu,
+        Icon::Ellipsis,
+        true,
+        UiAction::TogglePanel(Panel::Settings),
+        "Settings",
+        GLYPH_TOOLBAR,
+    );
+    toolbar_button(
+        painter,
+        header.sidebar_toggle,
+        Icon::Sidebar,
+        true,
+        UiAction::ToggleCompact,
+        "Toggle compact mode",
+        GLYPH_TOOLBAR,
+    );
+    toolbar_button(
+        painter,
+        header.back,
         Icon::Back,
         can_back,
-        Some(UiAction::Back),
-    ) {
-        // Click is registered inside `icon_button`; nothing to collect here.
-    }
-    x += ICON_BUTTON + 2.0;
-    let _ = icon_button(
+        UiAction::Back,
+        "Back",
+        GLYPH_TOOLBAR,
+    );
+    toolbar_button(
         painter,
-        UiRect::new(x, header.y, ICON_BUTTON, ICON_BUTTON),
+        header.forward,
         Icon::Forward,
         can_forward,
-        Some(UiAction::Forward),
+        UiAction::Forward,
+        "Forward",
+        GLYPH_TOOLBAR,
     );
-    x += ICON_BUTTON + 2.0;
-    let _ = icon_button(
+    toolbar_button(
         painter,
-        UiRect::new(x, header.y, ICON_BUTTON, ICON_BUTTON),
+        header.reload,
         Icon::Reload,
         active.is_some(),
-        Some(UiAction::Reload),
+        UiAction::Reload,
+        "Reload",
+        GLYPH_TOOLBAR,
     );
 
-    let mut wx = header.right() - ICON_BUTTON;
-    let close = UiRect::new(wx, header.y, ICON_BUTTON, ICON_BUTTON);
-    window_button(painter, close, Icon::Close, true, UiAction::WindowClose);
-    wx -= ICON_BUTTON + 2.0;
+    window_button(
+        painter,
+        header.minimize,
+        Icon::Minimize,
+        UiAction::WindowMinimize,
+    );
     let max_icon = if state.maximized {
         Icon::Restore
     } else {
         Icon::Maximize
     };
-    let max = UiRect::new(wx, header.y, ICON_BUTTON, ICON_BUTTON);
     window_button(
         painter,
-        max,
+        header.maximize,
         max_icon,
-        false,
         UiAction::WindowToggleMaximize,
     );
-    wx -= ICON_BUTTON + 2.0;
-    let min = UiRect::new(wx, header.y, ICON_BUTTON, ICON_BUTTON);
-    window_button(
-        painter,
-        min,
-        Icon::Minimize,
-        false,
-        UiAction::WindowMinimize,
-    );
+    window_button(painter, header.close, Icon::Close, UiAction::WindowClose);
     out.window_controls = WindowControlRects {
-        minimize: Some(min),
-        maximize: Some(max),
-        close: Some(close),
+        minimize: Some(header.minimize),
+        maximize: Some(header.maximize),
+        close: Some(header.close),
     };
-    // Native drag regions for the empty parts of the sidebar header and the
-    // top margin (same `WindowControlArea::Drag` approach as `tessera-gpui`).
-    // The manual `start_window_move` fallback is a no-op on Windows, so the
-    // window would otherwise only move from the native control hitboxes.
-    let drag_left = x + ICON_BUTTON + 2.0;
-    let drag_right = min.x - 2.0;
-    if drag_right > drag_left + 8.0 {
-        out.drag_strips.push(UiRect::new(
-            drag_left,
-            header.y,
-            drag_right - drag_left,
-            ICON_BUTTON,
-        ));
-    }
-    if MARGIN > 0.0 && inner.w > 0.0 {
-        out.drag_strips.push(UiRect::new(
-            inner.x,
-            rect.y,
-            inner.w,
-            (inner.y - rect.y).max(MARGIN),
-        ));
-    }
-    y += ICON_BUTTON + 8.0;
 
-    // Address bar.
-    let url_rect = UiRect::new(inner.x, y, inner.w, 36.0);
-    address_bar(painter, state, url_rect);
-    y += 36.0 + 8.0;
+    // Search / URL pill.
+    let pill = UiRect::new(inner_x, header_y + HEADER_HEIGHT, inner_w, URLBAR_HEIGHT);
+    address_bar(painter, state, pill);
+    let mut y = pill.bottom();
 
-    // Extension buttons.
+    // Extension action buttons (compact fixture row kept for popup anchoring).
     if !state.action_buttons.is_empty() {
-        let mut x = inner.x;
+        y += URLBAR_TO_TILES_GAP;
+        let mut x = inner_x;
         for button in &state.action_buttons {
-            if x + ICON_BUTTON > inner.right() {
+            if x + TOOLBAR_BUTTON > inner_right {
                 break;
             }
-            let r = UiRect::new(x, y, ICON_BUTTON, ICON_BUTTON);
-            let hovered = painter.hovered(r);
-            if hovered {
-                painter.rect(r, 8.0, palette.hover);
+            let r = UiRect::new(x, y, TOOLBAR_BUTTON, TOOLBAR_BUTTON);
+            if painter.hovered(r) {
+                painter.rect(r, RADIUS_ROW, rgba_u32(HOVER_WASH));
             }
-            let icon_rect = UiRect::from_center_size(r.center_x(), r.center_y(), 18.0, 18.0);
             let color = if button.enabled {
-                palette.text_dim
+                rgba_u32(TEXT_PRIMARY)
             } else {
-                palette.text_faint.gamma_multiply(0.6)
+                scale_alpha(rgba_u32(TEXT_MUTED), 0.4)
             };
-            painter.paint_icon(icon_rect, Icon::Puzzle, color);
+            paint_glyph(
+                painter,
+                r.center_x(),
+                r.center_y(),
+                GLYPH_ACTION_BUTTON,
+                Icon::Puzzle,
+                color,
+            );
             if !button.badge.is_empty() {
-                let text_w = painter.text_width(&button.badge, 9.0, false);
+                let text_w =
+                    painter.text_width_font(&button.badge, 9.0, GEIST_FONT, FontWeight::SEMIBOLD);
                 let size_w = text_w.max(8.0) + 6.0;
                 let badge = UiRect::new(r.right() - size_w, r.bottom() - 12.0, size_w, 12.0);
-                painter.rect(badge, 6.0, button.badge_color);
-                painter.text_cc(
+                painter.rect(badge, 5.0, button.badge_color);
+                painter.text_cc_font(
                     badge.center_x(),
                     badge.center_y(),
                     &button.badge,
                     9.0,
-                    super::theme::Color32::WHITE,
-                    false,
+                    Color32::WHITE,
+                    GEIST_FONT,
+                    FontWeight::SEMIBOLD,
                 );
             }
             painter.register(
@@ -180,60 +475,45 @@ pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool
                     .cursor(CursorKind::PointingHand),
             );
             out.action_rects.push((button.ext_id.clone(), r));
-            x += ICON_BUTTON + 4.0;
+            x += TOOLBAR_BUTTON + ACTION_BUTTON_GAP;
         }
-        y += ICON_BUTTON + 8.0;
+        y += TOOLBAR_BUTTON;
     }
 
-    // Footer with the workspace switcher.
-    let footer_height = 34.0;
-    let footer = UiRect::from_min_max(
-        inner.x,
-        inner.bottom() - footer_height,
-        inner.right(),
-        inner.bottom(),
-    );
-    out.footer_rect = footer;
-
-    // Essentials grid.
-    let essentials: Vec<&Tab> = state.tabs.essentials().collect();
     let active_id = state.tabs.active_id();
-    if !essentials.is_empty() {
-        let columns = 3usize;
-        let gap = 6.0;
-        let tile_w = (inner.w - gap * (columns as f32 - 1.0)) / columns as f32;
-        let tile_h = 44.0;
-        for (i, tab) in essentials.iter().enumerate() {
-            let col = (i % columns) as f32;
-            let row = (i / columns) as f32;
-            let r = UiRect::new(
-                inner.x + col * (tile_w + gap),
-                y + row * (tile_h + gap),
-                tile_w,
-                tile_h,
-            );
+
+    // Essentials tiles: one equal-width row, global to every workspace.
+    let essentials: Vec<&Tab> = state.tabs.essentials().collect();
+    let has_tiles = !essentials.is_empty();
+    if has_tiles {
+        y += URLBAR_TO_TILES_GAP;
+        let rects = tile_rects(inner_x, inner_w, y, essentials.len());
+        for (tab, tile) in essentials.iter().zip(rects) {
             let is_active = active_id == Some(tab.id);
-            let hovered = painter.hovered(r);
-            let fill = if is_active {
-                palette.active
-            } else if hovered {
-                palette.field.gamma_multiply(1.4)
-            } else {
-                palette.field
-            };
-            painter.rect(r, 10.0, fill);
-            if is_active {
-                painter.stroke(r, 10.0, 1.0, palette.accent.gamma_multiply(0.7));
+            let hovered = painter.hovered(tile);
+            painter.rect(
+                tile,
+                ESSENTIAL_TILE_RADIUS,
+                rgba_u32(if is_active {
+                    SURFACE_TAB_ACTIVE
+                } else {
+                    SURFACE_TILE
+                }),
+            );
+            if hovered {
+                painter.rect(tile, ESSENTIAL_TILE_RADIUS, rgba_u32(HOVER_WASH));
             }
-            let icon = UiRect::from_center_size(r.center_x(), r.center_y(), 18.0, 18.0);
-            let tint = if tab.is_loaded() {
-                palette.text
-            } else {
-                palette.text_faint
-            };
-            paint_favicon(painter, icon, tint);
+            painter.text_cc_font(
+                tile.center_x(),
+                tile.center_y(),
+                &initial_letter(&tab.title),
+                12.0,
+                space_dot,
+                GEIST_FONT,
+                FontWeight::SEMIBOLD,
+            );
             painter.register(
-                HitRegion::new(r)
+                HitRegion::new(tile)
                     .click(UiAction::Activate(tab.id))
                     .middle(UiAction::Close(tab.id))
                     .right(UiAction::OpenTabMenu(tab.id))
@@ -241,27 +521,86 @@ pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool
                     .cursor(CursorKind::PointingHand),
             );
         }
-        let rows = essentials.len().div_ceil(columns) as f32;
-        y += rows * (tile_h + gap) + 6.0;
+        y += ESSENTIAL_TILE_HEIGHT;
     }
 
-    // Workspace name.
-    if let Some(workspace) = state.tabs.current_workspace() {
-        let label = format!("{}  {}", workspace.icon, workspace.name);
-        painter.text_lc(
-            inner.x + 6.0,
-            y + 10.0,
-            &label,
-            12.5,
-            palette.text_dim,
-            false,
+    // Named Space label: the current workspace name.
+    let workspace = state.tabs.current_workspace();
+    let has_label = workspace.is_some();
+    if let Some(workspace) = workspace {
+        y += if has_tiles {
+            TILES_TO_SPACE_GAP
+        } else {
+            URLBAR_TO_SPACE_GAP
+        };
+        let label_h = 12.0 * 1.3;
+        let label = UiRect::new(inner_x, y, inner_w, label_h);
+        painter.text_clipped_font(
+            label,
+            inner_x + 9.0,
+            label.center_y(),
+            &workspace.name,
+            12.0,
+            rgba_u32(TEXT_MUTED),
+            GEIST_FONT,
+            FontWeight::MEDIUM,
         );
+        y += label_h;
     }
-    y += 24.0;
+
+    // New Tab row above the tab list.
+    y += if has_tiles || has_label {
+        SPACE_TO_FIRST_ROW_GAP
+    } else {
+        URLBAR_TO_SPACE_GAP
+    };
+    let new_tab = UiRect::new(inner_x, y, inner_w, TAB_ROW_HEIGHT);
+    if painter.hovered(new_tab) {
+        painter.rect(new_tab, RADIUS_ROW, rgba_u32(HOVER_WASH));
+    }
+    paint_glyph(
+        painter,
+        new_tab.x + 12.0 + 6.0,
+        new_tab.center_y(),
+        GLYPH_SMALL_PLUS,
+        Icon::Plus,
+        rgba_u32(TEXT_MUTED),
+    );
+    painter.text_lc_font(
+        new_tab.x + 12.0 + 12.0 + 12.0,
+        new_tab.center_y(),
+        "New Tab",
+        13.0,
+        rgba_u32(TEXT_MUTED),
+        GEIST_FONT,
+        FontWeight::NORMAL,
+    );
+    painter.register(
+        HitRegion::new(new_tab)
+            .click(UiAction::OpenCommandBar)
+            .cursor(CursorKind::PointingHand),
+    );
+    y = new_tab.bottom();
+
+    // Hairline divider: mt 13, h 1, mb 24.
+    let divider_y = y + TAB_TO_DIVIDER_GAP;
+    painter.rect(
+        UiRect::new(inner_x, divider_y, inner_w, 1.0),
+        0.0,
+        rgba_u32(SURFACE_DIVIDER),
+    );
+    let list_top = divider_y + 1.0 + DIVIDER_TO_NEWTAB_GAP;
+
+    // Footer box (fixed at the bottom of the sidebar).
+    let footer = UiRect::new(
+        inner_x,
+        rect.bottom() - FOOTER_HEIGHT,
+        inner_w,
+        FOOTER_HEIGHT,
+    );
+    out.footer_rect = footer;
 
     // Pinned and normal tabs, scrollable.
-    let list_rect = UiRect::from_min_max(inner.x, y, inner.right(), footer.y - 6.0);
-    let tab_list_height = list_rect.h.max(1.0);
     let pinned: Vec<&Tab> = state
         .tabs
         .workspace_tabs()
@@ -272,250 +611,298 @@ pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool
         .workspace_tabs()
         .filter(|tab| tab.kind == TabKind::Normal)
         .collect();
-
-    // Same spacing rhythm as Ren's egui vertical layout (2 px item spacing).
-    let mut content_h = 0.0f32;
-    for _ in &pinned {
-        content_h += ROW_HEIGHT + 2.0;
-    }
-    if !pinned.is_empty() {
-        content_h += 9.0 + 2.0;
-    }
-    content_h += ROW_HEIGHT + 2.0;
-    for _ in &normals {
-        content_h += ROW_HEIGHT + 2.0;
-    }
-    let max_scroll = (content_h - tab_list_height).max(0.0);
+    let plan = plan_tab_list(list_top, pinned.len(), normals.len());
+    let list_rect = UiRect::new(
+        inner_x,
+        list_top,
+        inner_w,
+        (footer.y - 6.0 - list_top).max(0.0),
+    );
+    let max_scroll = (plan.content_height - list_rect.h).max(0.0);
     let scroll = state.ui.tab_scroll.clamp(0.0, max_scroll);
     out.tab_list_rect = list_rect;
     out.tab_list_max_scroll = max_scroll;
 
-    let list_rect_clip = list_rect;
-    painter.with_clip(list_rect, |p| {
-        let mut row_y = list_rect.y - scroll;
-        for tab in &pinned {
-            tab_row(
-                p,
-                state,
-                tab,
-                active_id == Some(tab.id),
-                row_y,
-                inner.w,
-                list_rect_clip,
-                &mut out.animating,
-            );
-            row_y += ROW_HEIGHT + 2.0;
-        }
-        if !pinned.is_empty() {
-            let sep_y = row_y + 4.5;
-            p.line(
-                inner.x + 6.0,
-                sep_y,
-                inner.right() - 6.0,
-                sep_y,
-                1.0,
-                palette.separator,
-            );
-            row_y += 9.0 + 2.0;
-        }
-        // "New tab" row, like Zen's.
-        let new_tab = UiRect::new(inner.x, row_y, inner.w, ROW_HEIGHT);
-        if p.hovered(new_tab) {
-            p.rect(new_tab, 8.0, palette.hover);
-        }
-        p.paint_icon(
-            UiRect::from_center_size(new_tab.x + 18.0, new_tab.center_y(), 20.0, 20.0),
-            Icon::Plus,
-            palette.text_dim,
-        );
-        p.text_lc(
-            new_tab.x + 36.0,
-            new_tab.center_y(),
-            "New Tab",
-            13.5,
-            palette.text_dim,
-            false,
-        );
-        p.register_clipped(
-            HitRegion::new(new_tab)
-                .click(UiAction::OpenCommandBar)
-                .cursor(CursorKind::PointingHand),
-            list_rect_clip,
-        );
-        row_y += ROW_HEIGHT + 2.0;
-        for tab in &normals {
-            tab_row(
-                p,
-                state,
-                tab,
-                active_id == Some(tab.id),
-                row_y,
-                inner.w,
-                list_rect_clip,
-                &mut out.animating,
-            );
-            row_y += ROW_HEIGHT + 2.0;
-        }
-    });
+    if list_rect.h > 0.0 {
+        painter.with_clip(list_rect, |p| {
+            if let Some(sep_y) = plan.separator_y {
+                let sep = UiRect::new(list_rect.x, sep_y - scroll, list_rect.w, 1.0);
+                if sep.bottom() > list_rect.y && sep.y < list_rect.bottom() {
+                    p.rect(sep, 0.0, rgba_u32(SURFACE_DIVIDER));
+                }
+            }
+            for (tab, top) in pinned.iter().zip(plan.pinned_tops.iter()) {
+                tab_row(
+                    p,
+                    tab,
+                    active_id == Some(tab.id),
+                    top - scroll,
+                    list_rect,
+                    space_dot,
+                );
+            }
+            for (tab, top) in normals.iter().zip(plan.normal_tops.iter()) {
+                tab_row(
+                    p,
+                    tab,
+                    active_id == Some(tab.id),
+                    top - scroll,
+                    list_rect,
+                    space_dot,
+                );
+            }
+        });
+    }
 
     footer_bar(painter, state, footer);
     out
 }
 
 fn address_bar(painter: &mut Painter, state: &AppState, rect: UiRect) {
-    let palette = painter.palette;
     let active = state.tabs.active();
     let editing = state.ui.url_editing;
-    let fill = if editing {
-        palette.active
+    painter.rect(rect, URLBAR_RADIUS, rgba_u32(SURFACE_URLBAR));
+
+    let search_cx = rect.x + URLBAR_PAD_LEFT + 7.0;
+    paint_glyph(
+        painter,
+        search_cx,
+        rect.center_y(),
+        GLYPH_SEARCH,
+        Icon::Search,
+        rgba_u32(TEXT_MUTED),
+    );
+
+    // Register the pill click region first so the Shield/Star buttons on top
+    // win the reverse hit test.
+    let pill_action = if editing {
+        UiAction::FocusField(EditField::Address)
     } else {
-        palette.field
+        UiAction::EditUrl
     };
-    painter.rect(rect, 10.0, fill);
-    if editing {
-        painter.stroke(rect, 10.0, 1.0, palette.accent.gamma_multiply(0.8));
-    }
+    painter.register(
+        HitRegion::new(rect)
+            .click(pill_action)
+            .cursor(CursorKind::Text),
+    );
 
-    let secure = active.is_some_and(|tab| tab.url.scheme() == "https");
-    let icon_rect = UiRect::from_center_size(rect.x + 16.0, rect.center_y(), 16.0, 16.0);
+    let mut text_right = rect.right() - URLBAR_PAD_RIGHT;
     if !editing {
-        let icon = if secure { Icon::Lock } else { Icon::Search };
-        painter.paint_icon(icon_rect.expand(2.0), icon, palette.text_faint);
-    }
-
-    // Requests blocked by extensions on this page.
-    let mut text_right = rect.right() - 8.0;
-    if let Some(tab) = active.filter(|tab| tab.blocked_requests > 0 && !editing) {
-        let label = tab.blocked_requests.to_string();
-        let text_w = painter.text_width(&label, 11.0, false);
-        let badge = UiRect::new(
-            text_right - text_w - 24.0,
-            rect.center_y() - 9.0,
-            text_w + 22.0,
-            18.0,
+        let star = UiRect::new(
+            rect.right() - URLBAR_PAD_RIGHT - TOOLBAR_BUTTON,
+            rect.center_y() - TOOLBAR_BUTTON / 2.0,
+            TOOLBAR_BUTTON,
+            TOOLBAR_BUTTON,
         );
-        painter.paint_icon(
-            UiRect::from_center_size(badge.x + 8.0, badge.center_y(), 14.0, 14.0),
+        let shield = UiRect::new(
+            star.x - URLBAR_ICON_GAP - TOOLBAR_BUTTON,
+            star.y,
+            TOOLBAR_BUTTON,
+            TOOLBAR_BUTTON,
+        );
+
+        let blocked = active.map_or(0, |tab| tab.blocked_requests);
+        let shield_notice = if blocked > 0 {
+            format!("Shield: {blocked} request(s) blocked on this page")
+        } else {
+            "Shield: No blocked requests on this page".to_owned()
+        };
+        if painter.hovered(shield) {
+            painter.rect(shield, RADIUS_ROW, rgba_u32(HOVER_WASH));
+        }
+        paint_glyph(
+            painter,
+            shield.center_x(),
+            shield.center_y(),
+            GLYPH_URL_ACTION,
             Icon::Shield,
-            palette.accent,
+            rgba_u32(TEXT_MUTED),
         );
-        painter.text_lc(
-            badge.x + 18.0,
-            badge.center_y(),
-            &label,
-            11.0,
-            palette.text_dim,
-            false,
+        painter.register(
+            HitRegion::new(shield)
+                .click(UiAction::LocalNotice(shield_notice.clone()))
+                .tooltip(shield_notice)
+                .cursor(CursorKind::PointingHand),
         );
-        text_right = badge.x - 4.0;
+
+        let star_notice = "Bookmarks are not part of this prototype";
+        if painter.hovered(star) {
+            painter.rect(star, RADIUS_ROW, rgba_u32(HOVER_WASH));
+        }
+        paint_glyph(
+            painter,
+            star.center_x(),
+            star.center_y(),
+            GLYPH_URL_ACTION,
+            Icon::Star,
+            rgba_u32(TEXT_MUTED),
+        );
+        painter.register(
+            HitRegion::new(star)
+                .click(UiAction::LocalNotice(star_notice.to_owned()))
+                .tooltip(star_notice)
+                .cursor(CursorKind::PointingHand),
+        );
+
+        text_right = shield.x - URLBAR_ICON_GAP;
+        if blocked > 0 {
+            let label = blocked.to_string();
+            let label_w = painter.text_width_font(&label, 11.0, GEIST_FONT, FontWeight::NORMAL);
+            let label_x = shield.x - 6.0 - label_w;
+            painter.text_lc_font(
+                label_x,
+                rect.center_y(),
+                &label,
+                11.0,
+                rgba_u32(TEXT_MUTED),
+                GEIST_FONT,
+                FontWeight::NORMAL,
+            );
+            text_right = (label_x - 8.0).max(rect.x + URLBAR_PAD_LEFT);
+        }
     }
 
-    let text_x = rect.x + if editing { 10.0 } else { 30.0 };
-    let text_rect = UiRect::from_min_max(text_x, rect.y, text_right, rect.bottom());
+    let text_x = rect.x + URLBAR_PAD_LEFT + 14.0 + URLBAR_ICON_GAP;
+    let text_rect = UiRect::from_min_max(text_x, rect.y, text_right.max(text_x), rect.bottom());
     let cy = rect.center_y();
     if editing {
-        let text = if state.ui.url_text.is_empty() {
+        let empty = state.ui.url_text.is_empty();
+        let shown = if empty {
             "Search or enter address"
         } else {
             state.ui.url_text.as_str()
         };
-        let color = if state.ui.url_text.is_empty() {
-            palette.text_faint
+        let color = if empty {
+            rgba_u32(TEXT_MUTED)
         } else {
-            palette.text
+            rgba_u32(TEXT_PRIMARY)
         };
-        if state.ui.url_text.is_empty() {
-            painter.text_clipped(text_rect, text_x, cy, text, 13.5, color, false);
-        } else {
-            painter.text_clipped(text_rect, text_x, cy, text, 13.5, color, false);
-            if state.ui.active_field == Some(EditField::Address) {
-                let prefix: String = state.ui.url_text.chars().take(state.ui.caret).collect();
-                let caret_x = text_x + painter.text_width(&prefix, 13.5, false);
-                let max_x = text_rect.right() - 1.0;
-                let caret_x = caret_x.min(max_x).max(text_x);
-                painter.line(caret_x, cy - 9.0, caret_x, cy + 9.0, 1.5, palette.accent);
-            }
-        }
-        painter.register(
-            HitRegion::new(rect)
-                .click(UiAction::FocusField(EditField::Address))
-                .cursor(CursorKind::Text),
+        painter.text_clipped_font(
+            text_rect,
+            text_x,
+            cy,
+            shown,
+            13.0,
+            color,
+            GEIST_FONT,
+            FontWeight::NORMAL,
         );
+        if !empty && state.ui.active_field == Some(EditField::Address) {
+            let prefix: String = state.ui.url_text.chars().take(state.ui.caret).collect();
+            let prefix_w = painter.text_width_font(&prefix, 13.0, GEIST_FONT, FontWeight::NORMAL);
+            let max_x = (text_rect.right() - 1.0).max(text_x);
+            let caret_x = (text_x + prefix_w).clamp(text_x, max_x);
+            painter.line(caret_x, cy - 9.0, caret_x, cy + 9.0, 1.5, rgba_u32(ACCENT));
+        }
     } else {
+        let placeholder = active.is_none();
         let shown = active
             .map(|tab| display_url(&tab.url))
             .unwrap_or_else(|| "Search or enter address".to_owned());
-        let color = if active.is_some() {
-            palette.text
+        let color = if placeholder {
+            rgba_u32(TEXT_MUTED)
         } else {
-            palette.text_faint
+            rgba_u32(TEXT_PRIMARY)
         };
-        painter.text_clipped(text_rect, text_x, cy, &shown, 13.5, color, false);
-        painter.register(
-            HitRegion::new(rect)
-                .click(UiAction::EditUrl)
-                .cursor(CursorKind::Text),
+        painter.text_clipped_font(
+            text_rect,
+            text_x,
+            cy,
+            &shown,
+            13.0,
+            color,
+            GEIST_FONT,
+            FontWeight::NORMAL,
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn tab_row(
     painter: &mut Painter,
-    state: &AppState,
     tab: &Tab,
     is_active: bool,
     top: f32,
-    width: f32,
     clip: UiRect,
-    animating: &mut bool,
+    space_dot: Color32,
 ) {
-    let palette = painter.palette;
-    let r = UiRect::new(clip.x, top, width, ROW_HEIGHT);
+    let r = UiRect::new(clip.x, top, clip.w, TAB_ROW_HEIGHT);
     if r.bottom() <= clip.y || r.y >= clip.bottom() {
         return;
     }
-    let hovered = painter.hovered(r) && clip.contains(r.center_x(), r.center_y());
+
+    let unloaded = !tab.is_loaded() && !tab.is_loading();
+    let row_alpha = if unloaded { UNLOADED_ROW_FADE } else { 1.0 };
+    let hovered = hovered_in_clip(painter, r, clip);
     if is_active {
-        painter.rect(r, 8.0, palette.active);
-    } else if hovered {
-        painter.rect(r, 8.0, palette.hover);
+        painter.rect(r, RADIUS_ROW, rgba_u32(SURFACE_TAB_ACTIVE));
+    }
+    if hovered {
+        painter.rect(r, RADIUS_ROW, rgba_u32(HOVER_WASH));
     }
 
-    let icon = UiRect::from_center_size(r.x + 18.0, r.center_y(), 16.0, 16.0);
+    // Avatar slot: loading glyph, else the Space-tinted initial tile.
+    let avatar = UiRect::new(
+        r.x + TAB_PAD_LEFT,
+        r.center_y() - TAB_FAVICON_SIZE / 2.0,
+        TAB_FAVICON_SIZE,
+        TAB_FAVICON_SIZE,
+    );
     if tab.is_loading() {
-        painter.paint_spinner(icon.expand(2.0), palette.accent, state.time);
-        *animating = true;
+        paint_glyph(
+            painter,
+            avatar.center_x(),
+            avatar.center_y(),
+            GLYPH_AVATAR,
+            Icon::Reload,
+            scale_alpha(rgba_u32(TEXT_MUTED), row_alpha),
+        );
     } else {
-        let tint = if tab.is_loaded() {
-            palette.text
-        } else {
-            palette.text_faint
-        };
-        paint_favicon(painter, icon, tint);
+        painter.rect(
+            avatar,
+            5.0,
+            scale_alpha(avatar_tile_bg(space_dot), row_alpha),
+        );
+        let initial = initial_letter(&tab.title);
+        if !initial.is_empty() {
+            painter.text_cc_font(
+                avatar.center_x(),
+                avatar.center_y(),
+                &initial,
+                10.0,
+                scale_alpha(space_dot, row_alpha),
+                GEIST_FONT,
+                FontWeight::NORMAL,
+            );
+        }
     }
 
-    let show_close = is_active || hovered;
-    let close = UiRect::from_center_size(r.right() - 16.0, r.center_y(), 22.0, 22.0);
-    let title_right = if show_close {
-        close.x - 4.0
-    } else {
-        r.right() - 8.0
-    };
-    let color = if tab.is_loaded() {
-        palette.text
-    } else {
-        palette.text_dim
-    };
-    let text_rect = UiRect::from_min_max(r.x + 34.0, r.y, title_right, r.bottom());
-    painter.text_clipped(
-        text_rect,
-        text_rect.x,
+    // Right-hand affordances: optional pin, always-visible close button.
+    let close = UiRect::new(r.right() - 4.0 - 18.0, r.center_y() - 9.0, 18.0, 18.0);
+    let mut content_right = close.x - TAB_ICON_GAP;
+    if tab.kind == TabKind::Pinned {
+        let pin = UiRect::new(content_right - 12.0, r.center_y() - 6.0, 12.0, 12.0);
+        paint_glyph(
+            painter,
+            pin.center_x(),
+            pin.center_y(),
+            GLYPH_PIN,
+            Icon::Pin,
+            scale_alpha(rgba_u32(TEXT_MUTED), row_alpha),
+        );
+        content_right = pin.x - TAB_ICON_GAP;
+    }
+
+    let title_x = avatar.right() + TAB_ICON_GAP;
+    let title_rect = UiRect::from_min_max(title_x, r.y, content_right.max(title_x), r.bottom());
+    painter.text_clipped_font(
+        title_rect,
+        title_x,
         r.center_y(),
         &tab.title,
-        13.5,
-        color,
-        false,
+        13.0,
+        scale_alpha(rgba_u32(TEXT_PRIMARY), row_alpha),
+        GEIST_FONT,
+        FontWeight::NORMAL,
     );
 
     // Row-level interactions first; the close button is registered after so
@@ -530,186 +917,73 @@ fn tab_row(
         clip,
     );
 
-    if show_close {
-        if painter.hovered(close) && clip.contains(close.center_x(), close.center_y()) {
-            painter.rect(close, 6.0, palette.active);
-        }
-        painter.paint_icon(close.shrink(3.0), Icon::Close, palette.text_dim);
-        painter.register_clipped(
-            HitRegion::new(close)
-                .click(UiAction::Close(tab.id))
-                .cursor(CursorKind::PointingHand),
-            clip,
-        );
+    if hovered_in_clip(painter, close, clip) {
+        painter.rect(close, 5.0, rgba_u32(HOVER_WASH));
     }
-}
-
-fn footer_bar(painter: &mut Painter, state: &AppState, footer: UiRect) {
-    let palette = painter.palette;
-    let y = footer.center_y() - ICON_BUTTON / 2.0;
-
-    let ext = UiRect::new(footer.x, y, ICON_BUTTON, ICON_BUTTON);
-    let _ = icon_button_tip(
+    paint_glyph(
         painter,
-        ext,
-        Icon::Puzzle,
-        true,
-        Some(UiAction::TogglePanel(super::state::Panel::Extensions)),
-        "Extensions",
+        close.center_x(),
+        close.center_y(),
+        GLYPH_CLOSE,
+        Icon::Close,
+        scale_alpha(rgba_u32(TEXT_MUTED), row_alpha),
     );
-    let gear = UiRect::new(footer.x + ICON_BUTTON + 2.0, y, ICON_BUTTON, ICON_BUTTON);
-    let _ = icon_button_tip(
-        painter,
-        gear,
-        Icon::Gear,
-        true,
-        Some(UiAction::TogglePanel(super::state::Panel::Settings)),
-        "Settings",
-    );
-
-    // Memory readout on the right.
-    let mut right = footer.right();
-    if state.settings.show_memory {
-        if let Some(bytes) = state.memory {
-            let label = format_bytes(bytes);
-            let text_w = painter.text_width(&label, 11.0, false);
-            let r = UiRect::new(right - text_w - 4.0, footer.center_y() - 7.0, text_w, 14.0);
-            painter.text_lc(
-                r.x,
-                footer.center_y(),
-                &label,
-                11.0,
-                palette.text_faint,
-                false,
-            );
-            let unloaded = state
-                .tabs
-                .tabs
-                .len()
-                .saturating_sub(state.tabs.loaded_count());
-            painter.register(HitRegion::new(r.expand(4.0)).tooltip(format!(
-                "Memory Ren is using right now.\n{} tab(s) loaded, {} unloaded.",
-                state.tabs.loaded_count(),
-                unloaded
-            )));
-            right = r.x - 6.0;
-        }
-    }
-
-    // Workspace switcher, centred between the buttons and the memory readout.
-    let workspaces = &state.tabs.workspaces;
-    let count = workspaces.len() as f32 + 1.0;
-    let size = 24.0;
-    let left = gear.right() + 6.0;
-    let total = count * (size + 2.0);
-    let mut x = left + ((right - left - total) / 2.0).max(0.0);
-    for workspace in workspaces {
-        let r = UiRect::new(x, footer.center_y() - size / 2.0, size, size);
-        let active = workspace.id == state.tabs.active_workspace;
-        let hovered = painter.hovered(r);
-        if active {
-            painter.rect(r, 7.0, palette.active);
-        } else if hovered {
-            painter.rect(r, 7.0, palette.hover);
-        }
-        let color = if active {
-            palette.text
-        } else {
-            palette.text_dim
-        };
-        if workspace.icon.chars().count() <= 2 {
-            painter.symbol_cc(r.center_x(), r.center_y(), &workspace.icon, 13.0, color);
-        } else {
-            painter.text_cc(
-                r.center_x(),
-                r.center_y(),
-                &workspace.icon,
-                13.0,
-                color,
-                false,
-            );
-        }
-        painter.register(
-            HitRegion::new(r)
-                .click(UiAction::SwitchWorkspace(workspace.id))
-                .right(UiAction::OpenWorkspaceMenu(workspace.id))
-                .tooltip(workspace.name.clone())
-                .cursor(CursorKind::PointingHand),
-        );
-        x += size + 2.0;
-    }
-    let add = UiRect::new(x, footer.center_y() - size / 2.0, size, size);
-    let _ = icon_button_tip(
-        painter,
-        add,
-        Icon::Plus,
-        true,
-        Some(UiAction::AddWorkspace),
-        "New workspace",
+    painter.register_clipped(
+        HitRegion::new(close)
+            .click(UiAction::Close(tab.id))
+            .cursor(CursorKind::PointingHand),
+        clip,
     );
 }
 
-/// A 28-point icon button. Returns whether the pointer is hovering it.
-pub fn icon_button(
+fn toolbar_button(
     painter: &mut Painter,
     rect: UiRect,
     icon: Icon,
     enabled: bool,
-    action: Option<UiAction>,
-) -> bool {
-    icon_button_tip(painter, rect, icon, enabled, action, "")
-}
-
-fn icon_button_tip(
-    painter: &mut Painter,
-    rect: UiRect,
-    icon: Icon,
-    enabled: bool,
-    action: Option<UiAction>,
+    action: UiAction,
     tooltip: &str,
-) -> bool {
-    let palette = painter.palette;
+    glyph_side: f32,
+) {
     let hovered = painter.hovered(rect);
     if enabled && hovered {
-        painter.rect(rect, 8.0, palette.hover);
+        painter.rect(rect, RADIUS_ROW, rgba_u32(HOVER_WASH));
     }
     let color = if enabled {
-        palette.text_dim
+        rgba_u32(TEXT_PRIMARY)
     } else {
-        palette.text_faint.gamma_multiply(0.6)
+        scale_alpha(rgba_u32(TEXT_MUTED), 0.4)
     };
-    painter.paint_icon(rect, icon, color);
+    paint_glyph(
+        painter,
+        rect.center_x(),
+        rect.center_y(),
+        glyph_side,
+        icon,
+        color,
+    );
     if enabled {
-        if let Some(action) = action {
-            let mut region = HitRegion::new(rect)
+        painter.register(
+            HitRegion::new(rect)
                 .click(action)
-                .cursor(CursorKind::PointingHand);
-            if !tooltip.is_empty() {
-                region = region.tooltip(tooltip);
-            }
-            painter.register(region);
-        }
+                .tooltip(tooltip)
+                .cursor(CursorKind::PointingHand),
+        );
     }
-    hovered
 }
 
-fn window_button(painter: &mut Painter, rect: UiRect, icon: Icon, danger: bool, action: UiAction) {
-    let palette = painter.palette;
-    let hovered = painter.hovered(rect);
-    if hovered {
-        let fill = if danger {
-            super::theme::Color32::from_rgb(0xC4, 0x2B, 0x1C)
-        } else {
-            palette.hover
-        };
-        painter.rect(rect, 8.0, fill);
+fn window_button(painter: &mut Painter, rect: UiRect, icon: Icon, action: UiAction) {
+    if painter.hovered(rect) {
+        painter.rect(rect, RADIUS_ROW, rgba_u32(HOVER_WASH));
     }
-    let color = if hovered && danger {
-        super::theme::Color32::WHITE
-    } else {
-        palette.text_dim
-    };
-    painter.paint_icon(rect, icon, color);
+    paint_glyph(
+        painter,
+        rect.center_x(),
+        rect.center_y(),
+        GLYPH_WINDOW,
+        icon,
+        rgba_u32(TEXT_MUTED),
+    );
     painter.register(
         HitRegion::new(rect)
             .click(action)
@@ -717,18 +991,72 @@ fn window_button(painter: &mut Painter, rect: UiRect, icon: Icon, danger: bool, 
     );
 }
 
-/// Paint a favicon placeholder (the prototype has no real favicons): a globe.
-pub fn paint_favicon(painter: &mut Painter, rect: UiRect, color: super::theme::Color32) {
-    painter.paint_icon(rect.expand(3.0), Icon::Globe, color);
+fn footer_bar(painter: &mut Painter, state: &AppState, footer: UiRect) {
+    let workspaces = &state.tabs.workspaces;
+    let controls = footer_controls(footer, workspaces.len());
+
+    toolbar_button(
+        painter,
+        controls.gear,
+        Icon::Gear,
+        true,
+        UiAction::TogglePanel(Panel::Settings),
+        "Settings",
+        GLYPH_FOOTER,
+    );
+
+    for (index, workspace) in workspaces.iter().enumerate() {
+        let Some(button) = controls.workspaces.get(index).copied() else {
+            break;
+        };
+        let active = workspace.id == state.tabs.active_workspace;
+        if painter.hovered(button) {
+            painter.rect(button, RADIUS_ROW, rgba_u32(HOVER_WASH));
+        }
+        let mut dot = space_dot_color(index);
+        if !active {
+            dot = scale_alpha(dot, INACTIVE_DOT_ALPHA);
+        }
+        painter.circle(button.center_x(), button.center_y(), 4.0, dot);
+        painter.register(
+            HitRegion::new(button)
+                .click(UiAction::SwitchWorkspace(workspace.id))
+                .right(UiAction::OpenWorkspaceMenu(workspace.id))
+                .tooltip(workspace.name.clone())
+                .cursor(CursorKind::PointingHand),
+        );
+    }
+
+    toolbar_button(
+        painter,
+        controls.add,
+        Icon::Plus,
+        true,
+        UiAction::AddWorkspace,
+        "New workspace",
+        GLYPH_TOOLBAR,
+    );
+
+    let downloads_tip = "Downloads are not part of this prototype";
+    toolbar_button(
+        painter,
+        controls.downloads,
+        Icon::FileDown,
+        true,
+        UiAction::LocalNotice(downloads_tip.to_owned()),
+        downloads_tip,
+        GLYPH_FOOTER,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::theme::SIDEBAR_WIDTH;
 
     #[test]
     fn sidebar_width_matches_theme_constant() {
-        assert_eq!(super::super::theme::SIDEBAR_WIDTH, 248.0);
+        assert_eq!(SIDEBAR_WIDTH, 271.0);
     }
 
     #[test]
@@ -737,5 +1065,116 @@ mod tests {
         assert_eq!(layout.tab_list_max_scroll, 0.0);
         assert!(layout.action_rects.is_empty());
         assert!(layout.window_controls.minimize.is_none());
+    }
+
+    #[test]
+    fn header_controls_match_tessera_metrics() {
+        let rect = UiRect::new(0.0, 0.0, SIDEBAR_WIDTH, 820.0);
+        let inner_x = rect.x + SIDEBAR_PAD_LEFT;
+        let inner_right = rect.right() - SIDEBAR_PAD_RIGHT;
+        assert_eq!(inner_right - inner_x, 260.0);
+
+        let header = header_controls(inner_x, inner_right, rect.y);
+        assert_eq!(header.menu, UiRect::new(7.0, 7.0, 28.0, 28.0));
+        assert_eq!(header.sidebar_toggle, UiRect::new(43.0, 7.0, 28.0, 28.0));
+        assert_eq!(header.back, UiRect::new(95.0, 7.0, 28.0, 28.0));
+        assert_eq!(header.forward, UiRect::new(131.0, 7.0, 28.0, 28.0));
+        assert_eq!(header.reload, UiRect::new(167.0, 7.0, 28.0, 28.0));
+        assert_eq!(header.minimize, UiRect::new(195.0, 9.0, 24.0, 24.0));
+        assert_eq!(header.maximize, UiRect::new(219.0, 9.0, 24.0, 24.0));
+        assert_eq!(header.close, UiRect::new(243.0, 9.0, 24.0, 24.0));
+        assert_eq!(
+            header.drag_between,
+            Some(UiRect::new(71.0, 0.0, 24.0, 42.0))
+        );
+
+        // Right cluster is flush: Reload touches Minimize, controls have no gaps.
+        assert_eq!(header.reload.right(), header.minimize.x);
+        assert_eq!(header.minimize.right(), header.maximize.x);
+        assert_eq!(header.maximize.right(), header.close.x);
+        assert_eq!(header.close.right(), inner_right);
+    }
+
+    #[test]
+    fn footer_controls_center_dots_between_gear_and_downloads() {
+        let footer = UiRect::new(7.0, 820.0 - FOOTER_HEIGHT, 260.0, FOOTER_HEIGHT);
+        let controls = footer_controls(footer, 2);
+        assert_eq!(controls.center_y, footer.y + 13.5);
+        assert_eq!(controls.gear, UiRect::new(11.0, footer.y - 0.5, 28.0, 28.0));
+        assert_eq!(
+            controls.downloads,
+            UiRect::new(233.0, footer.y - 0.5, 28.0, 28.0)
+        );
+        assert_eq!(controls.workspaces.len(), 2);
+        assert_eq!(
+            controls.workspaces[0],
+            UiRect::new(94.0, footer.y + 1.5, 24.0, 24.0)
+        );
+        assert_eq!(
+            controls.workspaces[1],
+            UiRect::new(122.0, footer.y + 1.5, 24.0, 24.0)
+        );
+        assert_eq!(controls.add, UiRect::new(150.0, footer.y - 0.5, 28.0, 28.0));
+
+        // Dots + add row is centred in the padded content box.
+        let group_left = controls.workspaces[0].x;
+        let group_right = controls.add.right();
+        assert_eq!((group_left + group_right) / 2.0, 136.0);
+    }
+
+    #[test]
+    fn space_dot_and_avatar_alphas_follow_design_rules() {
+        let dot = space_dot_color(1);
+        let inactive = scale_alpha(dot, INACTIVE_DOT_ALPHA);
+        assert_eq!(inactive.a, 115);
+        assert_eq!((inactive.r, inactive.g, inactive.b), (dot.r, dot.g, dot.b));
+
+        let tile = avatar_tile_bg(dot);
+        assert_eq!(tile.a, 64);
+        assert_eq!((tile.r, tile.g, tile.b), (dot.r, dot.g, dot.b));
+    }
+
+    #[test]
+    fn tab_list_plan_spaces_pinned_normal_and_separator() {
+        let both = plan_tab_list(0.0, 1, 1);
+        assert_eq!(both.pinned_tops, vec![4.0]);
+        assert_eq!(both.separator_y, Some(53.0));
+        assert_eq!(both.normal_tops, vec![71.0]);
+        assert_eq!(both.content_height, 107.0);
+
+        let normal_only = plan_tab_list(0.0, 0, 1);
+        assert!(normal_only.pinned_tops.is_empty());
+        assert_eq!(normal_only.separator_y, None);
+        assert_eq!(normal_only.normal_tops, vec![4.0]);
+        assert_eq!(normal_only.content_height, 40.0);
+
+        let pinned_only = plan_tab_list(0.0, 2, 0);
+        assert_eq!(pinned_only.pinned_tops, vec![4.0, 44.0]);
+        assert_eq!(pinned_only.separator_y, None);
+        assert!(pinned_only.normal_tops.is_empty());
+        assert_eq!(pinned_only.content_height, 80.0);
+
+        assert_eq!(plan_tab_list(0.0, 0, 0).content_height, 0.0);
+    }
+
+    #[test]
+    fn essentials_tiles_share_one_equal_width_row() {
+        let two = tile_rects(7.0, 260.0, 85.0, 2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0], UiRect::new(7.0, 85.0, 126.5, 37.0));
+        assert_eq!(two[1], UiRect::new(140.5, 85.0, 126.5, 37.0));
+        assert_eq!(two[1].right(), 267.0);
+
+        let one = tile_rects(7.0, 260.0, 85.0, 1);
+        assert_eq!(one, vec![UiRect::new(7.0, 85.0, 260.0, 37.0)]);
+        assert!(tile_rects(7.0, 260.0, 85.0, 0).is_empty());
+    }
+
+    #[test]
+    fn initial_letter_trims_and_uppercases_first_char() {
+        assert_eq!(initial_letter("  example Domain"), "E");
+        assert_eq!(initial_letter("github"), "G");
+        assert_eq!(initial_letter("éclair"), "É");
+        assert_eq!(initial_letter("   "), "");
     }
 }

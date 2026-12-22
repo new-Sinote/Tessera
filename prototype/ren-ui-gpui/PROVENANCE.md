@@ -29,6 +29,16 @@ copied into Tessera.
 Not included from Ren Browser: the engine, content process, extension system,
 session persistence, and installer.
 
+## Tessera design-system additions
+
+The sidebar's visual layer (geometry and dark tokens) borrows Tessera's own
+Zen-glass / Tarn Solid design system from `prototype/tessera-gpui/src/theme.rs`
+and `src/shell/sidebar.rs` (Apache-2.0 project code, not Ren code). Ren's
+MPL-2.0 headers and action/hit-region semantics are preserved in the modified
+sidebar file. Third-party font assets: Geist Regular/Medium/SemiBold by Vercel
+and basement.studio, licensed under the SIL Open Font License 1.1
+`assets/fonts/LICENSE.txt` / `assets/fonts/OFL.txt`.
+
 ## Vendored resolution stub
 
 `vendor/gpui-platform-web` is copied from `prototype/tessera-gpui/vendor`

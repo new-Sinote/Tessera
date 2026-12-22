@@ -72,6 +72,9 @@ pub enum UiAction {
     DialogRespond(bool),
     AuthRespond(Option<(String, String)>),
     ClosePopup,
+    /// Honest local-only notice shown as a toast (for sidebar affordances
+    /// whose real feature is not built in this prototype).
+    LocalNotice(String),
     SettingsChanged(Settings),
     ClearCookies,
     ClearCache,

@@ -46,11 +46,19 @@ pub enum Icon {
     Shield,
     /// Magnifying glass.
     Search,
+    /// Three-dot overflow menu (Tessera sidebar).
+    Ellipsis,
+    /// Bookmark star outline (Tessera sidebar).
+    Star,
+    /// Pushpin for pinned tabs (Tessera sidebar).
+    Pin,
+    /// Download document with a downward arrow (Tessera sidebar footer).
+    FileDown,
 }
 
 impl Icon {
     /// Every icon in the set, in rendering order.
-    pub const ALL: [Icon; 15] = [
+    pub const ALL: [Icon; 19] = [
         Icon::Back,
         Icon::Forward,
         Icon::Reload,
@@ -66,6 +74,10 @@ impl Icon {
         Icon::Sidebar,
         Icon::Shield,
         Icon::Search,
+        Icon::Ellipsis,
+        Icon::Star,
+        Icon::Pin,
+        Icon::FileDown,
     ];
 }
 
@@ -303,6 +315,63 @@ pub fn icon_shapes(icon: Icon) -> Vec<IconShape> {
             circle((-0.15, -0.15), 0.5, 1.5),
             segment((0.22, 0.22), (0.75, 0.75), 1.8),
         ],
+        Icon::Ellipsis => {
+            const HALF: f32 = 0.11;
+            [-0.55f32, 0.0, 0.55]
+                .into_iter()
+                .map(|cx| IconShape::FilledRect {
+                    min: (cx - HALF, -HALF),
+                    max: (cx + HALF, HALF),
+                    radius: 1.2,
+                })
+                .collect()
+        }
+        Icon::Star => {
+            let points: Vec<(f32, f32)> = (0..10)
+                .map(|i| {
+                    let angle = -PI / 2.0 + i as f32 * PI / 5.0;
+                    let radius = if i % 2 == 0 { 0.85 } else { 0.36 };
+                    (angle.cos() * radius, angle.sin() * radius)
+                })
+                .collect();
+            vec![IconShape::Polyline {
+                points,
+                closed: true,
+                width: 1.4,
+            }]
+        }
+        Icon::Pin => vec![
+            IconShape::Polyline {
+                points: vec![(-0.42, -0.72), (0.42, -0.72), (0.2, 0.02), (-0.2, 0.02)],
+                closed: true,
+                width: 1.3,
+            },
+            segment((0.0, 0.02), (0.0, 0.8), 1.5),
+        ],
+        Icon::FileDown => vec![
+            IconShape::Polyline {
+                points: vec![
+                    (-0.55, -0.8),
+                    (0.18, -0.8),
+                    (0.55, -0.43),
+                    (0.55, 0.8),
+                    (-0.55, 0.8),
+                ],
+                closed: true,
+                width: 1.3,
+            },
+            IconShape::Polyline {
+                points: vec![(0.18, -0.8), (0.18, -0.43), (0.55, -0.43)],
+                closed: false,
+                width: 1.2,
+            },
+            segment((0.0, -0.2), (0.0, 0.45), 1.3),
+            IconShape::Polyline {
+                points: vec![(-0.28, 0.18), (0.0, 0.45), (0.28, 0.18)],
+                closed: false,
+                width: 1.3,
+            },
+        ],
     }
 }
 
@@ -416,11 +485,47 @@ mod tests {
 
     #[test]
     fn every_icon_has_at_least_one_shape() {
-        assert_eq!(Icon::ALL.len(), 15);
+        assert_eq!(Icon::ALL.len(), 19);
         for icon in Icon::ALL {
             let shapes = icon_shapes(icon);
             assert!(!shapes.is_empty(), "{icon:?} produced no shapes");
         }
+    }
+
+    #[test]
+    fn tessera_sidebar_glyphs_match_expected_structure() {
+        let ellipsis = icon_shapes(Icon::Ellipsis);
+        assert_eq!(ellipsis.len(), 3);
+        assert!(ellipsis.iter().all(|shape| matches!(
+            shape,
+            IconShape::FilledRect { min, max, radius }
+                if min.0 < max.0 && min.1 < max.1 && *radius > 0.0
+        )));
+
+        let star = icon_shapes(Icon::Star);
+        assert_eq!(star.len(), 1);
+        assert!(matches!(
+            star.first(),
+            Some(IconShape::Polyline {
+                points,
+                closed: true,
+                ..
+            }) if points.len() == 10
+        ));
+
+        let pin = icon_shapes(Icon::Pin);
+        assert_eq!(pin.len(), 2);
+        assert!(matches!(
+            pin.first(),
+            Some(IconShape::Polyline {
+                points,
+                closed: true,
+                ..
+            }) if points.len() == 4
+        ));
+
+        let file_down = icon_shapes(Icon::FileDown);
+        assert_eq!(file_down.len(), 4);
     }
 
     #[test]

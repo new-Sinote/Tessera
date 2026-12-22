@@ -13,8 +13,8 @@
 //! painting methods are exercised by the live application.
 
 use gpui::{
-    fill, outline, point, px, size, App, BorderStyle, Bounds, ContentMask, Pixels, TextAlign,
-    TextRun, Window,
+    fill, outline, point, px, size, App, BorderStyle, Bounds, ContentMask, FontWeight, Pixels,
+    TextAlign, TextRun, Window,
 };
 
 use super::icons::{self, Icon};
@@ -578,6 +578,177 @@ impl<'a> Painter<'a> {
     ) -> f32 {
         let width = self.text_width(text, size, bold);
         self.text_lc(cx - width / 2.0, cy, text, size, color, bold)
+    }
+
+    fn make_run_weighted(text: &str, color: Color32, family: &str, weight: FontWeight) -> TextRun {
+        let mut font = gpui::font(family.to_owned());
+        font.weight = weight;
+        TextRun {
+            len: text.len(),
+            font,
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    /// Width of one unwrapped line with an explicit family and weight.
+    pub fn text_width_font(&self, text: &str, size: f32, family: &str, weight: FontWeight) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let run = Self::make_run_weighted(text, Color32::WHITE, family, weight);
+        let line = self.window.text_system().shape_line(
+            text.to_owned().into(),
+            px(size),
+            std::slice::from_ref(&run),
+            None,
+        );
+        line.width().as_f32()
+    }
+
+    /// Paints one unwrapped line with an explicit family and weight, its
+    /// top-left at `(x, top)`, returning the painted width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_font(
+        &mut self,
+        x: f32,
+        top: f32,
+        text: &str,
+        size: f32,
+        color: Color32,
+        family: &str,
+        weight: FontWeight,
+    ) -> f32 {
+        if text.is_empty() || color.a == 0 {
+            return 0.0;
+        }
+        let line_h = size * 1.3;
+        let run = Self::make_run_weighted(text, color, family, weight);
+        let line = self.window.text_system().shape_line(
+            text.to_owned().into(),
+            px(size),
+            std::slice::from_ref(&run),
+            None,
+        );
+        let width = line.width().as_f32();
+        let _ = line.paint(
+            point(px(x), px(top)),
+            px(line_h),
+            TextAlign::Left,
+            None,
+            self.window,
+            self.cx,
+        );
+        width
+    }
+
+    /// Left-aligned text with an explicit family and weight, vertically
+    /// centred on `cy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_lc_font(
+        &mut self,
+        x: f32,
+        cy: f32,
+        text: &str,
+        size: f32,
+        color: Color32,
+        family: &str,
+        weight: FontWeight,
+    ) -> f32 {
+        self.text_font(
+            x,
+            cy - (size * 1.3) / 2.0,
+            text,
+            size,
+            color,
+            family,
+            weight,
+        )
+    }
+
+    /// Centred text with an explicit family and weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_cc_font(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        text: &str,
+        size: f32,
+        color: Color32,
+        family: &str,
+        weight: FontWeight,
+    ) -> f32 {
+        let width = self.text_width_font(text, size, family, weight);
+        self.text_lc_font(cx - width / 2.0, cy, text, size, color, family, weight)
+    }
+
+    /// Truncates `text` with a trailing ellipsis for an explicit family and
+    /// weight so it fits `max_width`.
+    pub fn truncate_font(
+        &self,
+        text: &str,
+        size: f32,
+        family: &str,
+        weight: FontWeight,
+        max_width: f32,
+    ) -> String {
+        if max_width <= 0.0 {
+            return String::new();
+        }
+        if self.text_width_font(text, size, family, weight) <= max_width {
+            return text.to_owned();
+        }
+        let ellipsis = "…";
+        if self.text_width_font(ellipsis, size, family, weight) > max_width {
+            return String::new();
+        }
+        let indices: Vec<usize> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        let mut low = 0usize;
+        let mut high = indices.len().saturating_sub(1);
+        let mut best = 0usize;
+        while low <= high {
+            let mid = (low + high) / 2;
+            let end = indices[mid];
+            let candidate = format!("{}{}", &text[..end], ellipsis);
+            if self.text_width_font(&candidate, size, family, weight) <= max_width {
+                best = mid;
+                low = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let end = indices[best];
+        format!("{}{}", &text[..end], ellipsis)
+    }
+
+    /// Paints `text` with an explicit family and weight clipped to `rect` by
+    /// truncation, starting at `x` and vertically centred on `cy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_clipped_font(
+        &mut self,
+        rect: UiRect,
+        x: f32,
+        cy: f32,
+        text: &str,
+        size: f32,
+        color: Color32,
+        family: &str,
+        weight: FontWeight,
+    ) -> f32 {
+        let max_width = (rect.right() - x).max(0.0);
+        let fitted = self.truncate_font(text, size, family, weight, max_width);
+        if fitted.is_empty() {
+            return x;
+        }
+        x + self.text_lc_font(x, cy, &fitted, size, color, family, weight)
     }
 
     /// Centred glyph in the symbol font (workspace icons).

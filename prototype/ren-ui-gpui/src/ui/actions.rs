@@ -282,6 +282,10 @@ impl AppState {
                 }
                 self.ui.content_focused = true;
             }
+            UiAction::LocalNotice(message) => {
+                let now = self.time;
+                self.ui.toast(message, false, now);
+            }
             UiAction::DemoAlert => {
                 self.open_dialog(
                     DialogKind::Alert,
