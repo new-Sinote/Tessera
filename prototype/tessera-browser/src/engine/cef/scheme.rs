@@ -18,9 +18,11 @@
 //! - `BrowserSettings.background_color: u32` exists (ARGB).
 //!
 //! Defense in depth for the bridge surface (spec §Bridge): factory creation
-//! is gated to the welcome browser, `on_before_browse` admits only the
-//! exact `tessera://welcome` main-frame navigation from that browser, and
-//! the resource request handler cancels any other `tessera` scheme request.
+//! is gated to the welcome browser's main frame on the exact welcome
+//! document (actions stricter: exact document URL, no unsettled frame),
+//! `on_before_browse` admits only the exact `tessera://welcome` main-frame
+//! navigation from that browser, and the resource request handler cancels
+//! any other `tessera` scheme request (action URLs included).
 
 use std::sync::{Arc, Mutex};
 
@@ -142,6 +144,10 @@ fn valid_favicon_host(host: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
 }
 
+fn is_welcome_document_url(url: &str) -> bool {
+    url == WELCOME_URL || url == WELCOME_URL_SLASH
+}
+
 /// May this navigation to `url` proceed as the welcome document? Only the
 /// exact welcome URL, only a main-frame navigation, only from a browser
 /// flagged welcome at creation. Every other browser is cancelled.
@@ -150,22 +156,49 @@ pub(super) fn welcome_browse_allowed(
     is_main_frame: bool,
     is_welcome_browser: bool,
 ) -> bool {
-    is_welcome_browser && is_main_frame && (url == WELCOME_URL || url == WELCOME_URL_SLASH)
+    is_welcome_browser && is_main_frame && is_welcome_document_url(url)
 }
 
-/// May the scheme factory create a handler for this browser/frame? The
-/// welcome browser's CEF identifier (recorded at `on_after_created`) is
-/// the primary gate; a requesting main frame already on the welcome
-/// document covers the initial load racing that callback. A regular
-/// site's frame URL is its own origin, so it can never pass the fallback.
+/// May the scheme factory create a handler for this browser/frame?
+/// Layer 2 (spec §Bridge): only the welcome browser (CEF identifier
+/// recorded at `on_after_created`, before any load dispatch), only its
+/// main frame, and only while that frame is on the exact welcome
+/// document — or before the initial navigation's URL settles (empty /
+/// `about:blank`), which may load the document but never actions (see
+/// [`action_factory_allowed`]).
 pub(super) fn scheme_factory_allowed(
     browser_id: i32,
     welcome_browser_id: i32,
     frame_is_main: bool,
     frame_url: &str,
 ) -> bool {
-    (welcome_browser_id != 0 && browser_id == welcome_browser_id)
-        || (frame_is_main && (frame_url == WELCOME_URL || frame_url == WELCOME_URL_SLASH))
+    welcome_browser_id != 0
+        && browser_id == welcome_browser_id
+        && frame_is_main
+        && (is_welcome_document_url(frame_url)
+            || frame_url.is_empty()
+            || frame_url == "about:blank")
+}
+
+/// May an **action** route pass the factory? Stricter than the document
+/// gate: the exact welcome document URL is required (no unsettled
+/// initial frame), via the pure core validator.
+pub(super) fn action_factory_allowed(
+    browser_id: i32,
+    welcome_browser_id: i32,
+    frame_is_main: bool,
+    frame_url: &str,
+) -> bool {
+    frame_is_main
+        && crate::core::welcome_action::welcome_action_allowed(
+            frame_url,
+            welcome_browser_id != 0 && browser_id == welcome_browser_id,
+        )
+}
+
+/// Only GET may reach the handler; an empty method fails closed.
+pub(super) fn request_method_allowed(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
 }
 
 /// Bundled starter favicon bytes for a host (Task 4 adds host-fetched
@@ -220,14 +253,14 @@ fn not_found() -> Served {
         status: 404,
         status_text: "Not Found",
         mime: "text/plain; charset=utf-8",
-        headers: Vec::new(),
+        headers: vec![("Cache-Control".to_owned(), "no-store".to_owned())],
         body: Arc::new(b"not found\n".to_vec()),
     }
 }
 
 /// Resolve a route to a full response. Pure (asset bytes are compile-time
-/// includes); the action endpoint is a 204 acknowledgement in this spike —
-/// the validated bridge queue lands in the next task.
+/// includes); the action endpoint answers 204 after the factory has
+/// validated and queued the action (invalid actions never reach here).
 fn serve_route(route: &SchemeRoute) -> Served {
     match route {
         SchemeRoute::Index => Served {
@@ -402,31 +435,59 @@ wrap_scheme_handler_factory! {
                 .state
                 .welcome_browser_id
                 .load(std::sync::atomic::Ordering::Acquire);
+            let route = match url::Url::parse(&url) {
+                Ok(parsed) => {
+                    let path_and_query = match parsed.query() {
+                        Some(query) => format!("{}?{query}", parsed.path()),
+                        None => parsed.path().to_owned(),
+                    };
+                    route_for_path(&path_and_query)
+                }
+                Err(_) => SchemeRoute::NotFound,
+            };
+            let allowed = scheme_factory_allowed(browser_id, welcome_id, frame_is_main, &frame_url);
             if scheme_probe_enabled() {
-                eprintln!(
-                    "SCHEME_PROBE create browser_id={browser_id} welcome_id={welcome_id} main={frame_is_main} frame_url={frame_url} url={url} method={method} allowed={}",
-                    scheme_factory_allowed(browser_id, welcome_id, frame_is_main, &frame_url)
-                );
+                // Action queries may carry hosts: log the event name
+                // only, never the full query string.
+                match &route {
+                    SchemeRoute::Action { event, .. } => eprintln!(
+                        "SCHEME_PROBE create browser_id={browser_id} welcome_id={welcome_id} main={frame_is_main} frame_url={frame_url} action_event={event} method={method} allowed={allowed}"
+                    ),
+                    _ => eprintln!(
+                        "SCHEME_PROBE create browser_id={browser_id} welcome_id={welcome_id} main={frame_is_main} frame_url={frame_url} url={url} method={method} allowed={allowed}"
+                    ),
+                }
             }
-            if !scheme_factory_allowed(browser_id, welcome_id, frame_is_main, &frame_url) {
-                // Not the welcome browser: CEF sees no handler (load fails
-                // closed). on_before_browse already cancelled navigations;
-                // this covers subresource fetches from regular sites.
+            if !allowed {
+                // Not the welcome browser's welcome main frame: CEF sees
+                // no handler (load fails closed). on_before_browse already
+                // cancelled navigations; this covers subresource fetches
+                // from regular sites.
                 return None;
             }
-            let served = if !method.eq_ignore_ascii_case("GET") && !method.is_empty() {
+            let served = if !request_method_allowed(&method) {
                 not_found()
-            } else {
-                let route = match url::Url::parse(&url) {
-                    Ok(parsed) => {
-                        let path_and_query = match parsed.query() {
-                            Some(query) => format!("{}?{query}", parsed.path()),
-                            None => parsed.path().to_owned(),
-                        };
-                        route_for_path(&path_and_query)
+            } else if let SchemeRoute::Action { event, query } = &route {
+                // Layer 2 for effects: exact welcome document only.
+                if !action_factory_allowed(browser_id, welcome_id, frame_is_main, &frame_url) {
+                    return None;
+                }
+                match crate::core::welcome_action::parse_welcome_action(event, query) {
+                    Ok(action) => {
+                        {
+                            let mut queue =
+                                crate::engine::cef_state::lock(&self.state.welcome_actions);
+                            queue.push_back(action);
+                        }
+                        let waker = crate::engine::cef_state::lock(&self.state.waker).clone();
+                        if let Some(waker) = waker {
+                            waker.engine_wake();
+                        }
+                        serve_route(&route)
                     }
-                    Err(_) => SchemeRoute::NotFound,
-                };
+                    Err(_) => not_found(),
+                }
+            } else {
                 serve_route(&route)
             };
             Some(WelcomeResourceHandler::new(
@@ -533,15 +594,68 @@ mod tests {
 
     #[test]
     fn scheme_factory_gate_matrix() {
-        // Known welcome browser id: allowed even before the frame URL settles.
-        assert!(scheme_factory_allowed(7, 7, false, "https://example.com/"));
-        // Unknown browser whose requesting frame is the welcome main frame
-        // (initial load racing on_after_created): allowed.
-        assert!(scheme_factory_allowed(9, 7, true, "tessera://welcome"));
-        assert!(scheme_factory_allowed(9, 7, true, "tessera://welcome/"));
-        // Any other browser/frame: refused.
+        // Welcome browser, main frame on the welcome document: allowed.
+        assert!(scheme_factory_allowed(7, 7, true, "tessera://welcome"));
+        assert!(scheme_factory_allowed(7, 7, true, "tessera://welcome/"));
+        // Welcome browser, main frame before the URL settles (initial
+        // load): allowed for the document, never enough for actions
+        // (see action_factory_gate_matrix).
+        assert!(scheme_factory_allowed(7, 7, true, ""));
+        assert!(scheme_factory_allowed(7, 7, true, "about:blank"));
+        // Flipped Task 1 expectation: a subframe (or any frame not on
+        // the welcome document) inside the welcome browser is refused.
+        assert!(!scheme_factory_allowed(7, 7, false, "https://example.com/"));
+        assert!(!scheme_factory_allowed(7, 7, true, "https://example.com/"));
+        // Subframe on the welcome document: refused.
+        assert!(!scheme_factory_allowed(7, 7, false, "tessera://welcome"));
+        // Any other browser: refused, even with a welcome frame URL.
+        assert!(!scheme_factory_allowed(9, 7, true, "tessera://welcome"));
+        assert!(!scheme_factory_allowed(9, 7, true, "tessera://welcome/"));
         assert!(!scheme_factory_allowed(9, 7, true, "https://example.com/"));
-        assert!(!scheme_factory_allowed(9, 7, false, "tessera://welcome"));
-        assert!(!scheme_factory_allowed(9, 0, true, "https://example.com/"));
+        assert!(!scheme_factory_allowed(9, 0, true, "tessera://welcome"));
+        assert!(!scheme_factory_allowed(0, 0, true, "tessera://welcome"));
+    }
+
+    #[test]
+    fn action_factory_gate_matrix() {
+        use super::action_factory_allowed;
+        // Only the welcome browser's main frame on the exact welcome
+        // document may pass an action route.
+        assert!(action_factory_allowed(7, 7, true, "tessera://welcome"));
+        assert!(action_factory_allowed(7, 7, true, "tessera://welcome/"));
+        // Unsettled initial frame: document may load, actions may not.
+        assert!(!action_factory_allowed(7, 7, true, ""));
+        assert!(!action_factory_allowed(7, 7, true, "about:blank"));
+        // Subframe / foreign frame / foreign browser: refused.
+        assert!(!action_factory_allowed(7, 7, false, "tessera://welcome"));
+        assert!(!action_factory_allowed(7, 7, true, "https://example.com/"));
+        assert!(!action_factory_allowed(9, 7, true, "tessera://welcome"));
+        assert!(!action_factory_allowed(7, 0, true, "tessera://welcome"));
+        assert!(!action_factory_allowed(0, 0, true, "tessera://welcome"));
+    }
+
+    #[test]
+    fn request_method_gate_fails_closed_on_empty() {
+        use super::request_method_allowed;
+        assert!(request_method_allowed("GET"));
+        assert!(request_method_allowed("get"));
+        assert!(!request_method_allowed(""));
+        assert!(!request_method_allowed("POST"));
+        assert!(!request_method_allowed("HEAD"));
+    }
+
+    #[test]
+    fn not_found_carries_no_store() {
+        use super::{serve_route, SchemeRoute};
+        let served = serve_route(&SchemeRoute::NotFound);
+        assert_eq!(served.status, 404);
+        assert!(
+            served
+                .headers
+                .iter()
+                .any(|(key, value)| key == "Cache-Control" && value == "no-store"),
+            "404 must carry Cache-Control: no-store, got {:?}",
+            served.headers
+        );
     }
 }

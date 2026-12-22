@@ -590,6 +590,12 @@ impl Engine {
         self.inner.take_download_records()
     }
 
+    /// Drain validated welcome-page bridge actions (origin-locked at
+    /// the scheme factory) for the shell to apply on its wake path.
+    pub fn take_welcome_actions(&mut self) -> Vec<crate::core::welcome_action::WelcomeAction> {
+        self.inner.take_welcome_actions()
+    }
+
     pub fn find_active(&mut self, text: &str, forward: bool, find_next: bool) {
         self.inner.find_active(text, forward, find_next);
     }

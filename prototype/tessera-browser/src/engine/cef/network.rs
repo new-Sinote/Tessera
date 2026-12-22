@@ -4,9 +4,9 @@ use std::sync::{Arc, OnceLock};
 use cef::rc::Rc;
 use cef::{
     wrap_cookie_access_filter, wrap_resource_request_handler, Browser, Callback, CefString, Cookie,
-    CookieAccessFilter, Frame, ImplCookieAccessFilter, ImplRequest, ImplResourceRequestHandler,
-    Request, ResourceRequestHandler, Response, ReturnValue, WrapCookieAccessFilter,
-    WrapResourceRequestHandler,
+    CookieAccessFilter, Frame, ImplCookieAccessFilter, ImplFrame, ImplRequest,
+    ImplResourceRequestHandler, Request, ResourceRequestHandler, Response, ReturnValue,
+    WrapCookieAccessFilter, WrapResourceRequestHandler,
 };
 
 use crate::engine::{ProtocolConsentEvent, UiWaker};
@@ -137,6 +137,16 @@ fn shields_override_for(
     guard.get(&key).copied().unwrap_or_default()
 }
 
+/// Is this URL a welcome bridge action request (`tessera://welcome/action/…`)?
+/// Pure classification for the layer-2 resource gate; unit-tested.
+fn is_welcome_action_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "tessera"
+            && parsed.host_str() == Some("welcome")
+            && parsed.path().starts_with("/action/")
+    })
+}
+
 /// F4: strict referrer trimming for cross-origin requests (unless
 /// the site allows the full referrer): https->http drops entirely,
 /// cross-origin keeps origin only, same-origin keeps full.
@@ -213,7 +223,7 @@ HTMLCanvasElement.prototype.toDataURL=function(){try{const x=document.createElem
 /// Best-effort page-world patch at load start (same posture as the
 /// fingerprint script); sites with a Shields allow-webrtc override
 /// skip it entirely.
-pub(super) const WEBRTC_UDP_RESTRICT_SCRIPT: &str = "\try{const OrigRTC=window.RTCPeerConnection;if(OrigRTC&&!OrigRTC.__tessera){\
+pub(super) const WEBRTC_UDP_RESTRICT_SCRIPT: &str = "try{const OrigRTC=window.RTCPeerConnection;if(OrigRTC&&!OrigRTC.__tessera){\
 const Wrapped=function(cfg,...rest){cfg=cfg||{};cfg.iceTransportPolicy='relay';return new OrigRTC(cfg,...rest);};\
 Wrapped.prototype=OrigRTC.prototype;Object.setPrototypeOf(Wrapped,OrigRTC);Wrapped.__tessera=1;\
 window.RTCPeerConnection=Wrapped;}}catch(e){}";
@@ -464,7 +474,7 @@ wrap_resource_request_handler! {
         fn on_before_resource_load(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
@@ -478,14 +488,29 @@ wrap_resource_request_handler! {
             // Welcome scheme gate (spec §Bridge layer 2): `tessera://`
             // requests exist only inside the welcome browser; any regular
             // tab reaching for them (fetch, img, iframe) is cancelled.
-            // The welcome browser's own requests pass straight through to
-            // the scheme factory (no referrer/adblock mangling).
+            // Action URLs are stricter still: only the welcome browser's
+            // main frame while it sits on the exact welcome document may
+            // load one — a subframe or settled foreign frame is cancelled
+            // here, before the factory ever sees it. Other welcome
+            // requests (document, fonts, favicons) pass straight through
+            // to the scheme factory (no referrer/adblock mangling).
             if url_scheme(&url) == "tessera" {
-                return if self.is_welcome {
-                    ReturnValue::CONTINUE
-                } else {
-                    ReturnValue::CANCEL
-                };
+                if !self.is_welcome {
+                    return ReturnValue::CANCEL;
+                }
+                if is_welcome_action_url(&url) {
+                    let frame_ok = frame.as_ref().is_some_and(|frame| {
+                        frame.is_main() != 0
+                            && crate::core::welcome_action::welcome_action_allowed(
+                                &userfree_to_string(&frame.url()),
+                                true,
+                            )
+                    });
+                    if !frame_ok {
+                        return ReturnValue::CANCEL;
+                    }
+                }
+                return ReturnValue::CONTINUE;
             }
             // F4: per-site Shields relaxations for this request's
             // first-party (referrer/initiator) host. Private tabs
@@ -602,6 +627,34 @@ mod tests {
         // Already-https / malformed stay untouched.
         assert_eq!(https_upgrade("https://example.com/x"), None);
         assert_eq!(https_upgrade("http://"), None);
+    }
+
+    #[test]
+    fn welcome_action_url_classification() {
+        use super::is_welcome_action_url;
+        assert!(is_welcome_action_url("tessera://welcome/action/skip"));
+        assert!(is_welcome_action_url(
+            "tessera://welcome/action/preview_preset?preset=calm"
+        ));
+        assert!(!is_welcome_action_url("tessera://welcome/"));
+        assert!(!is_welcome_action_url(
+            "tessera://welcome/favicon/github.com"
+        ));
+        assert!(!is_welcome_action_url(
+            "tessera://welcome.evil.com/action/skip"
+        ));
+        assert!(!is_welcome_action_url("https://example.com/action/skip"));
+        assert!(!is_welcome_action_url("not a url"));
+    }
+
+    #[test]
+    fn injected_scripts_start_with_try() {
+        // Regression pin (found in the welcome live check): the WebRTC
+        // script began `"<TAB>ry{` — Rust reads `\t` as a tab escape, so
+        // every load logged an Uncaught SyntaxError and the patch never
+        // applied. Both injected scripts must start with `try{`.
+        assert!(super::WEBRTC_UDP_RESTRICT_SCRIPT.starts_with("try{"));
+        assert!(super::FINGERPRINT_REDUCTION_SCRIPT.starts_with("try{"));
     }
 
     #[test]

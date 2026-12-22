@@ -499,6 +499,23 @@
   var CHECK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12.5L9.5 18L20 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   function el(id) { return document.getElementById(id); }
+  /* Host bridge: same-origin GET to the engine scheme handler
+     (tessera://welcome/action/<event>?<params>). Validated actions queue
+     engine-side and surface as a GPUI toast — that toast is the only
+     feedback, so the page shows nothing extra. Preview events are
+     superseded by the next change and drop quietly on failure; terminal
+     events (skip/complete/open_new_tab) retry once so a transient
+     failure cannot silently lose them. */
+  function notifyHost(event, params) {
+    var qs = params ? "?" + new URLSearchParams(params).toString() : "";
+    var url = "tessera://welcome/action/" + event + qs;
+    function send() { return fetch(url, { method: "GET", credentials: "omit" }); }
+    var attempt = send();
+    if (event === "skip" || event === "complete" || event === "open_new_tab") {
+      attempt = attempt.catch(function () { return send(); });
+    }
+    attempt.catch(function () { /* superseded preview; shell state stands */ });
+  }
   function radioRow(group, item) {
     var label = document.createElement("label");
     label.className = "row";
@@ -613,7 +630,11 @@
       wrap.appendChild(radioRow("browser", { id: b.id, name: b.name, desc: b.desc, badge: "Detected", checked: first }));
       first = false;
     });
-    wrap.addEventListener("change", syncBrowserCopy);
+    wrap.addEventListener("change", function () {
+      syncBrowserCopy();
+      var picked = checkedInput("browser");
+      if (picked) notifyHost("select_browser", { browser: picked.value });
+    });
   }
   function renderImports() {
     var wrap = el("importRows");
@@ -626,6 +647,11 @@
       { id: "explore", name: "Pick a Tessera preset", desc: "Calm, Balanced, Workspace, Privacy-First, Everything" },
       { id: "customize", name: "Customize it myself", desc: "Density and memory saver, your call" }
     ].forEach(function (i) { wrap.appendChild(radioRow("layout", i)); });
+    wrap.addEventListener("change", function (ev) {
+      if (ev.target.value !== "familiar") return;
+      var picked = checkedInput("browser");
+      if (picked) notifyHost("preview_origin", { origin: picked.value });
+    });
   }
   var PRESET_BLURBS = {
     calm: "Quiet and out of the way, for a browser that stays in the background.",
@@ -639,6 +665,7 @@
     PRESETS.forEach(function (p) { wrap.appendChild(radioRow("preset", p)); });
     wrap.addEventListener("change", function (ev) {
       el("presetLede").textContent = PRESET_BLURBS[ev.target.value] || "";
+      notifyHost("preview_preset", { preset: ev.target.value });
     });
   }
   function renderCustomize() {
@@ -653,6 +680,12 @@
       { id: "balanced", name: "Balanced", desc: "Sleep idle tabs", checked: true },
       { id: "aggressive", name: "Aggressive", desc: "Sleep idle tabs sooner" }
     ].forEach(function (i) { saver.appendChild(radioRow("saver", i)); });
+    function notifyCustom() {
+      var d = checkedInput("density"), s = checkedInput("saver");
+      if (d && s) notifyHost("preview_custom", { density: d.value, saver: s.value });
+    }
+    density.addEventListener("change", notifyCustom);
+    saver.addEventListener("change", notifyCustom);
   }
   function updateEssentialCount() {
     var n = document.querySelectorAll('input[name="essential"]:checked').length;
@@ -661,7 +694,14 @@
   function renderEssentials() {
     var wrap = el("essentialTiles");
     ESSENTIALS.forEach(function (s) { wrap.appendChild(tile(s, false)); });
-    wrap.addEventListener("change", updateEssentialCount);
+    wrap.addEventListener("change", function () {
+      updateEssentialCount();
+      var hosts = Array.prototype.map.call(
+        document.querySelectorAll('input[name="essential"]:checked'),
+        function (i) { return i.dataset.host; }
+      );
+      notifyHost("toggle_essential", { hosts: hosts.join(",") });
+    });
     updateEssentialCount();
   }
   function renderAddEssential() {
@@ -674,6 +714,7 @@
       var first = host.split(".")[0];
       var name = first.charAt(0).toUpperCase() + first.slice(1);
       el("essentialTiles").appendChild(tile({ id: "custom-" + host, name: name, domain: host }, true));
+      notifyHost("add_essential", { host: host });
       hint.textContent = "";
       input.value = "";
       updateEssentialCount();
@@ -721,7 +762,7 @@
         : choice.value === "explore" ? 4 : 5;
     }
     else if (step === 4 || step === 5) next = 6;
-    else if (step === 6) next = 7;
+    else if (step === 6) { notifyHost("complete"); next = 7; }
     else return;
     show(next);
   }
@@ -732,6 +773,7 @@
   }
   function skip() {
     skipped = true;
+    notifyHost("skip");
     show(7);
   }
   function layoutSummary() {
@@ -783,12 +825,13 @@
   el("nextBtn").addEventListener("click", advance);
   el("skipBtn").addEventListener("click", skip);
   /* The host bridge (tessera://welcome/action/open_new_tab) closes the
-     welcome and opens a new tab; wired by the shell bridge task. */
+     welcome and opens a new tab; the shell drains it and toasts. */
   el("wizard").addEventListener("submit", function (ev) { ev.preventDefault(); });
   el("openBtn").addEventListener("click", function () {
-    el("demoStatus").textContent = "Finishing setup is not wired yet in this build.";
+    notifyHost("open_new_tab");
   });
   el("againBtn").addEventListener("click", function () {
+    notifyHost("reset_preview");
     el("wizard").reset();
     document.querySelectorAll('input[name="essential"]').forEach(function (i) {
       if (i.value.indexOf("custom-") === 0) i.closest("label").remove();

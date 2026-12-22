@@ -14,6 +14,7 @@ pub mod settings;
 pub mod shields;
 pub mod storage;
 pub mod vault;
+pub mod welcome_action;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};

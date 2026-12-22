@@ -2231,6 +2231,10 @@ impl BrowserShell {
                 if let Some(engine) = &mut self.engine {
                     engine.on_engine_wake();
                 }
+                // Bridge actions drain before sync_from_engine, which
+                // early-returns while an internal page is active (the
+                // welcome wizard's usual state).
+                self.drain_welcome_actions();
                 self.sync_from_engine(window, cx);
             }
             UserEvent::EngineShortcut(shortcut) => {
@@ -3659,6 +3663,27 @@ impl BrowserShell {
             self.show_toast("Nothing to print yet.".to_owned());
         }
         printed
+    }
+
+    /// Drains validated welcome-bridge actions queued engine-side and
+    /// notes each one. No engine (tests) is a no-op.
+    fn drain_welcome_actions(&mut self) {
+        let actions = match &mut self.engine {
+            Some(engine) => engine.take_welcome_actions(),
+            None => Vec::new(),
+        };
+        self.note_welcome_actions(actions);
+    }
+
+    /// Task 2 bridge surface: each validated action toasts its debug
+    /// label. Task 3 replaces these toasts with live-preview effects.
+    fn note_welcome_actions(
+        &mut self,
+        actions: Vec<tessera_browser::core::welcome_action::WelcomeAction>,
+    ) {
+        for action in actions {
+            self.show_toast(format!("Welcome action: {action:?}"));
+        }
     }
 
     /// Shows a toast strip (Orbit pattern). Toasts stack newest
@@ -5345,6 +5370,28 @@ mod tests {
             "URL fallback keeps the final segment"
         );
         assert_eq!(download_label("", ""), "Download");
+    }
+
+    #[test]
+    fn welcome_actions_toast_their_debug_labels() {
+        use tessera_browser::core::welcome_action::WelcomeAction;
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        // Engineless shell: draining is a no-op with no toasts.
+        shell.drain_welcome_actions();
+        assert!(shell.toasts.is_empty(), "no engine, no actions, no toasts");
+        shell.note_welcome_actions(vec![
+            WelcomeAction::PreviewPreset("calm".to_owned()),
+            WelcomeAction::Skip,
+        ]);
+        let toasted: Vec<&str> = shell.toasts.iter().map(String::as_str).collect();
+        assert_eq!(
+            toasted,
+            vec![
+                "Welcome action: PreviewPreset(\"calm\")",
+                "Welcome action: Skip"
+            ],
+            "each drained action surfaces as its debug label (Task 3 replaces effects)"
+        );
     }
 
     #[test]

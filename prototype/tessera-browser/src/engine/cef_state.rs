@@ -218,6 +218,16 @@ pub(crate) struct CefState {
     /// Recorded on the UI thread at `on_after_created`, read by the
     /// scheme factory gate; cleared at `on_before_close`.
     pub(crate) welcome_browser_id: AtomicI32,
+    /// Validated welcome-page actions waiting for the shell to drain
+    /// (`Engine::take_welcome_actions`). Pushed on the CEF UI thread by
+    /// the scheme factory; the guard is dropped before the wake.
+    pub(crate) welcome_actions:
+        Mutex<std::collections::VecDeque<crate::core::welcome_action::WelcomeAction>>,
+    /// Shell waker published by the engine at construction (before CEF
+    /// init registers the scheme factory), so factory-created actions
+    /// can wake the shell. `None` only in preflight helper states that
+    /// never register the factory.
+    pub(crate) waker: Mutex<Option<super::UiWaker>>,
 }
 
 impl Default for CefState {
@@ -235,6 +245,8 @@ impl Default for CefState {
             lifecycle: LifecycleCounters::default(),
             next_request_id: AtomicU64::new(1),
             welcome_browser_id: AtomicI32::new(0),
+            welcome_actions: Mutex::new(std::collections::VecDeque::new()),
+            waker: Mutex::new(None),
         }
     }
 }

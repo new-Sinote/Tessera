@@ -1,0 +1,411 @@
+//! Validated `tessera://welcome` bridge actions (spec §Bridge).
+//!
+//! Pure: the scheme handler hands the raw event/query here and only
+//! validated actions may enter the engine queue. Unit-tested without CEF.
+
+/// Maximum accepted action query length, in bytes. The page sends a
+/// handful of short enum/host params; anything longer is refused before
+/// any parsing.
+pub const MAX_QUERY_BYTES: usize = 512;
+
+/// One validated action from the welcome page bridge. Produced only by
+/// [`parse_welcome_action`]; the shell drains these from the engine
+/// queue and applies effects (Task 3 owns the effects).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WelcomeAction {
+    SelectBrowser(String),
+    PreviewPreset(String),
+    PreviewOrigin(String),
+    PreviewCustom { density: String, saver: String },
+    ToggleEssential(Vec<String>),
+    AddEssential(String),
+    Complete,
+    OpenNewTab,
+    Skip,
+    ResetPreview,
+}
+
+/// Frame gate for the bridge (pure): only the welcome browser, only
+/// while its main frame sits on the exact welcome document URL. The
+/// scheme factory and the resource request handler enforce the
+/// main-frame half; this is the URL+browser half they share.
+pub fn welcome_action_allowed(frame_url: &str, browser_is_welcome: bool) -> bool {
+    browser_is_welcome && (frame_url == "tessera://welcome" || frame_url == "tessera://welcome/")
+}
+
+const BROWSER_IDS: [&str; 6] = [
+    "arczen",
+    "chromeedge",
+    "firefoxfloorp",
+    "vivaldi",
+    "braveprivacy",
+    "fresh",
+];
+const ORIGIN_IDS: [&str; 5] = [
+    "arczen",
+    "chromeedge",
+    "firefoxfloorp",
+    "vivaldi",
+    "braveprivacy",
+];
+const PRESET_IDS: [&str; 5] = ["calm", "balanced", "workspace", "privacy", "everything"];
+const DENSITY_IDS: [&str; 2] = ["comfortable", "compact"];
+const SAVER_IDS: [&str; 3] = ["relaxed", "balanced", "aggressive"];
+
+/// Parse and validate one bridge action. `event` is the path segment
+/// after `/action/`; `query` is the raw (still percent-encoded) query
+/// string. Any unknown event, malformed/duplicate/unknown parameter,
+/// out-of-allowlist value, invalid host, or overlong query is refused.
+pub fn parse_welcome_action(event: &str, query: &str) -> Result<WelcomeAction, String> {
+    if query.len() > MAX_QUERY_BYTES {
+        return Err("welcome action query too long".to_owned());
+    }
+    match event {
+        "select_browser" => {
+            let params = parse_params(query)?;
+            reject_unknown(&params, &["browser"])?;
+            Ok(WelcomeAction::SelectBrowser(enum_value(
+                required(&params, "browser")?,
+                &BROWSER_IDS,
+            )?))
+        }
+        "preview_preset" => {
+            let params = parse_params(query)?;
+            reject_unknown(&params, &["preset"])?;
+            Ok(WelcomeAction::PreviewPreset(enum_value(
+                required(&params, "preset")?,
+                &PRESET_IDS,
+            )?))
+        }
+        "preview_origin" => {
+            let params = parse_params(query)?;
+            reject_unknown(&params, &["origin"])?;
+            Ok(WelcomeAction::PreviewOrigin(enum_value(
+                required(&params, "origin")?,
+                &ORIGIN_IDS,
+            )?))
+        }
+        "preview_custom" => {
+            let params = parse_params(query)?;
+            reject_unknown(&params, &["density", "saver"])?;
+            Ok(WelcomeAction::PreviewCustom {
+                density: enum_value(required(&params, "density")?, &DENSITY_IDS)?,
+                saver: enum_value(required(&params, "saver")?, &SAVER_IDS)?,
+            })
+        }
+        "toggle_essential" => {
+            let params = parse_params(query)?;
+            reject_unknown(&params, &["hosts"])?;
+            let raw = required(&params, "hosts")?;
+            if raw.is_empty() {
+                return Ok(WelcomeAction::ToggleEssential(Vec::new()));
+            }
+            let mut hosts = Vec::new();
+            for host in raw.split(',') {
+                hosts.push(normalize_host(host)?);
+            }
+            Ok(WelcomeAction::ToggleEssential(hosts))
+        }
+        "add_essential" => {
+            let params = parse_params(query)?;
+            reject_unknown(&params, &["host"])?;
+            Ok(WelcomeAction::AddEssential(normalize_host(required(
+                &params, "host",
+            )?)?))
+        }
+        "complete" => Ok(WelcomeAction::Complete),
+        "open_new_tab" => Ok(WelcomeAction::OpenNewTab),
+        "skip" => Ok(WelcomeAction::Skip),
+        "reset_preview" => Ok(WelcomeAction::ResetPreview),
+        _ => Err("unknown welcome action event".to_owned()),
+    }
+}
+
+fn parse_params(query: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if query.is_empty() {
+        return Ok(out);
+    }
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err("welcome action parameter without value".to_owned());
+        };
+        if key.is_empty() {
+            return Err("welcome action parameter without a name".to_owned());
+        }
+        let key = decode_component(key);
+        if out.iter().any(|(seen, _)| seen == &key) {
+            return Err("duplicate welcome action parameter".to_owned());
+        }
+        out.push((key, decode_component(value)));
+    }
+    Ok(out)
+}
+
+fn decode_component(raw: &str) -> String {
+    crate::core::percent_decode(&raw.replace('+', " "))
+}
+
+fn required<'a>(params: &'a [(String, String)], key: &str) -> Result<&'a str, String> {
+    params
+        .iter()
+        .find(|(seen, _)| seen == key)
+        .map(|(_, value)| value.as_str())
+        .ok_or_else(|| "missing welcome action parameter".to_owned())
+}
+
+fn reject_unknown(params: &[(String, String)], allowed: &[&str]) -> Result<(), String> {
+    if params
+        .iter()
+        .any(|(key, _)| !allowed.contains(&key.as_str()))
+    {
+        return Err("unknown welcome action parameter".to_owned());
+    }
+    Ok(())
+}
+
+fn enum_value(value: &str, allowed: &[&str]) -> Result<String, String> {
+    if allowed.contains(&value) {
+        Ok(value.to_owned())
+    } else {
+        Err("welcome action parameter value not allowed".to_owned())
+    }
+}
+
+/// Normalize a bare host for Essentials: trim, lowercase, drop one
+/// leading `www.` and one trailing dot, then require dot-separated
+/// `[a-z0-9-]` labels (1..=63 bytes each, no leading/trailing hyphen),
+/// at least two labels, an alphabetic TLD of 2+ bytes, and at most 253
+/// bytes overall. Schemes, paths, ports, quotes, and non-ASCII input
+/// all fail the charset check.
+fn normalize_host(raw: &str) -> Result<String, String> {
+    let invalid = || "invalid welcome essential host".to_owned();
+    if !raw.is_ascii() {
+        return Err(invalid());
+    }
+    let lowered = raw.trim().to_ascii_lowercase();
+    let no_www = lowered.strip_prefix("www.").unwrap_or(lowered.as_str());
+    let host = no_www.strip_suffix('.').unwrap_or(no_www);
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with(['.', '-'])
+        || host.ends_with(['.', '-'])
+    {
+        return Err(invalid());
+    }
+    let mut labels = host.split('.');
+    let mut count = 0usize;
+    let mut last_len = 0usize;
+    let mut last_alpha = true;
+    for label in &mut labels {
+        count += 1;
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(invalid());
+        }
+        last_len = label.len();
+        last_alpha = label.bytes().all(|b| b.is_ascii_lowercase());
+    }
+    if count < 2 || last_len < 2 || !last_alpha {
+        return Err(invalid());
+    }
+    Ok(host.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_welcome_action, welcome_action_allowed, WelcomeAction};
+
+    #[test]
+    fn valid_preview_preset() {
+        assert_eq!(
+            parse_welcome_action("preview_preset", "preset=calm"),
+            Ok(WelcomeAction::PreviewPreset("calm".to_owned()))
+        );
+        assert_eq!(
+            parse_welcome_action("preview_preset", "preset=privacy"),
+            Ok(WelcomeAction::PreviewPreset("privacy".to_owned()))
+        );
+        assert_eq!(
+            parse_welcome_action("preview_preset", "preset=everything"),
+            Ok(WelcomeAction::PreviewPreset("everything".to_owned()))
+        );
+    }
+
+    #[test]
+    fn valid_select_browser_and_origin() {
+        assert_eq!(
+            parse_welcome_action("select_browser", "browser=chromeedge"),
+            Ok(WelcomeAction::SelectBrowser("chromeedge".to_owned()))
+        );
+        assert_eq!(
+            parse_welcome_action("select_browser", "browser=fresh"),
+            Ok(WelcomeAction::SelectBrowser("fresh".to_owned()))
+        );
+        assert_eq!(
+            parse_welcome_action("preview_origin", "origin=firefoxfloorp"),
+            Ok(WelcomeAction::PreviewOrigin("firefoxfloorp".to_owned()))
+        );
+    }
+
+    #[test]
+    fn valid_preview_custom() {
+        assert_eq!(
+            parse_welcome_action("preview_custom", "density=compact&saver=relaxed"),
+            Ok(WelcomeAction::PreviewCustom {
+                density: "compact".to_owned(),
+                saver: "relaxed".to_owned(),
+            })
+        );
+        // Order-independent.
+        assert_eq!(
+            parse_welcome_action("preview_custom", "saver=aggressive&density=comfortable"),
+            Ok(WelcomeAction::PreviewCustom {
+                density: "comfortable".to_owned(),
+                saver: "aggressive".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn valid_toggle_and_add_essential() {
+        assert_eq!(
+            parse_welcome_action("toggle_essential", "hosts=github.com,example.com"),
+            Ok(WelcomeAction::ToggleEssential(vec![
+                "github.com".to_owned(),
+                "example.com".to_owned(),
+            ]))
+        );
+        assert_eq!(
+            parse_welcome_action("toggle_essential", "hosts="),
+            Ok(WelcomeAction::ToggleEssential(Vec::new()))
+        );
+        assert_eq!(
+            parse_welcome_action("add_essential", "host=example.com"),
+            Ok(WelcomeAction::AddEssential("example.com".to_owned()))
+        );
+    }
+
+    #[test]
+    fn host_normalization_lowercases_and_strips_www_and_trailing_dot() {
+        assert_eq!(
+            parse_welcome_action("add_essential", "host=Example.COM"),
+            Ok(WelcomeAction::AddEssential("example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_welcome_action("add_essential", "host=www.example.com."),
+            Ok(WelcomeAction::AddEssential("example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_welcome_action("add_essential", "host=example%2Ecom"),
+            Ok(WelcomeAction::AddEssential("example.com".to_owned()))
+        );
+    }
+
+    #[test]
+    fn valid_no_param_events() {
+        assert_eq!(
+            parse_welcome_action("complete", ""),
+            Ok(WelcomeAction::Complete)
+        );
+        assert_eq!(
+            parse_welcome_action("open_new_tab", ""),
+            Ok(WelcomeAction::OpenNewTab)
+        );
+        assert_eq!(parse_welcome_action("skip", ""), Ok(WelcomeAction::Skip));
+        assert_eq!(
+            parse_welcome_action("reset_preview", ""),
+            Ok(WelcomeAction::ResetPreview)
+        );
+    }
+
+    #[test]
+    fn invalid_unknown_event_and_values() {
+        assert!(parse_welcome_action("evil_event", "").is_err());
+        assert!(parse_welcome_action("", "").is_err());
+        assert!(parse_welcome_action("preview_preset", "preset=../../x").is_err());
+        assert!(parse_welcome_action("preview_preset", "preset=CALM").is_err());
+        assert!(parse_welcome_action("preview_preset", "").is_err());
+        assert!(parse_welcome_action("preview_preset", "preset=").is_err());
+        assert!(parse_welcome_action("select_browser", "browser=evil").is_err());
+        assert!(parse_welcome_action("preview_origin", "origin=../../x").is_err());
+        assert!(parse_welcome_action("preview_custom", "density=compact").is_err());
+        assert!(parse_welcome_action("preview_custom", "density=wide&saver=relaxed").is_err());
+        assert!(parse_welcome_action("preview_custom", "density=compact&saver=hyper").is_err());
+    }
+
+    #[test]
+    fn invalid_hosts() {
+        // Quotes (raw and percent-encoded).
+        assert!(parse_welcome_action("add_essential", "host=exa\"mple.com").is_err());
+        assert!(parse_welcome_action("add_essential", "host=exa%22mple.com").is_err());
+        assert!(parse_welcome_action("add_essential", "host='example.com'").is_err());
+        // Unicode.
+        assert!(parse_welcome_action("add_essential", "host=münchen.de").is_err());
+        assert!(parse_welcome_action("add_essential", "host=m%C3%BCnchen.de").is_err());
+        // A scheme is not a bare host, in any case.
+        assert!(parse_welcome_action("add_essential", "host=HTTPS://example.com").is_err());
+        assert!(parse_welcome_action("add_essential", "host=https://example.com").is_err());
+        // Path/query/userinfo/port/underscore/leading hyphen/empty label.
+        assert!(parse_welcome_action("add_essential", "host=example.com/x").is_err());
+        assert!(parse_welcome_action("add_essential", "host=example.com?x=1").is_err());
+        assert!(parse_welcome_action("add_essential", "host=user@example.com").is_err());
+        assert!(parse_welcome_action("add_essential", "host=example.com:8080").is_err());
+        assert!(parse_welcome_action("add_essential", "host=bad_host.com").is_err());
+        assert!(parse_welcome_action("add_essential", "host=-example.com").is_err());
+        assert!(parse_welcome_action("add_essential", "host=example..com").is_err());
+        assert!(parse_welcome_action("add_essential", "host=localhost").is_err());
+        assert!(parse_welcome_action("add_essential", "host=example.c").is_err());
+        assert!(parse_welcome_action("add_essential", "").is_err());
+        // Overlong host (254 bytes) and overlong label (64 bytes).
+        let overlong = format!("{}.com", "a".repeat(250));
+        assert_eq!(overlong.len(), 254);
+        assert!(parse_welcome_action("add_essential", &format!("host={overlong}")).is_err());
+        let long_label = format!("{}.com", "a".repeat(64));
+        assert!(parse_welcome_action("add_essential", &format!("host={long_label}")).is_err());
+        // Toggle list validates every host too.
+        assert!(parse_welcome_action("toggle_essential", "hosts=github.com,bad_host").is_err());
+    }
+
+    #[test]
+    fn invalid_query_shape() {
+        // Over the 512-byte query cap.
+        let big = format!("preset=calm&pad={}", "x".repeat(600));
+        assert!(parse_welcome_action("preview_preset", &big).is_err());
+        // Duplicate and unknown params are refused for param events.
+        assert!(parse_welcome_action("preview_preset", "preset=calm&preset=balanced").is_err());
+        assert!(parse_welcome_action("preview_preset", "preset=calm&extra=1").is_err());
+        assert!(parse_welcome_action("add_essential", "hosts=example.com").is_err());
+        // Malformed pair without '='.
+        assert!(parse_welcome_action("preview_preset", "preset").is_err());
+        // Empty hosts entries are refused (only a wholly empty list is ok).
+        assert!(parse_welcome_action("toggle_essential", "hosts=example.com,").is_err());
+        assert!(parse_welcome_action("toggle_essential", "hosts=,example.com").is_err());
+    }
+
+    #[test]
+    fn frame_gate_matrix() {
+        // Welcome browser on the exact welcome document: allowed.
+        assert!(welcome_action_allowed("tessera://welcome", true));
+        assert!(welcome_action_allowed("tessera://welcome/", true));
+        // Regular site frame: never, even in a welcome-flagged browser slot.
+        assert!(!welcome_action_allowed("https://example.com", true));
+        assert!(!welcome_action_allowed("https://example.com/", true));
+        // Welcome URL from a non-welcome browser: never.
+        assert!(!welcome_action_allowed("tessera://welcome", false));
+        assert!(!welcome_action_allowed("tessera://welcome/", false));
+        // Action URL itself / lookalikes / empty: never a frame URL.
+        assert!(!welcome_action_allowed(
+            "tessera://welcome/action/skip",
+            true
+        ));
+        assert!(!welcome_action_allowed("tessera://welcome.evil.com/", true));
+        assert!(!welcome_action_allowed("", true));
+    }
+}

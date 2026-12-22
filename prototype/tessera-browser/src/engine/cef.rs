@@ -502,6 +502,9 @@ impl CefEngine {
     fn new_inner(parent_hwnd: isize, waker: UiWaker) -> Result<Self, String> {
         validate_parent_hwnd(parent_hwnd)?;
         let state = Arc::new(super::cef_state::CefState::default());
+        // Published before init so the scheme factory (registered from
+        // `on_context_initialized`) can wake the shell for actions.
+        *super::cef_state::lock(&state.waker) = Some(waker.clone());
         ensure_initialized(&state)?;
         #[cfg(debug_assertions)]
         {
@@ -1099,6 +1102,14 @@ impl CefEngine {
 
     pub fn take_download_records(&mut self) -> Vec<crate::core::storage::DownloadRecord> {
         self.state.downloads.take_records()
+    }
+
+    /// Drain validated welcome-page bridge actions queued by the scheme
+    /// factory, in arrival order. Called on the shell's engine-wake
+    /// path; empty when nothing arrived.
+    pub fn take_welcome_actions(&self) -> Vec<crate::core::welcome_action::WelcomeAction> {
+        let mut queue = super::cef_state::lock(&self.state.welcome_actions);
+        queue.drain(..).collect()
     }
 
     pub fn active_downloads(&self) -> Vec<ActiveDownload> {
