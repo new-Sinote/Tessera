@@ -5,14 +5,12 @@
 # page-state checks read the fixture page's visible state via
 # screenshots (human-reviewed captures in $OutDir) instead of the
 # window title. Window-title checks verify the constant label.
-# KNOWN LIMIT: this harness runs against the REAL profile DB
-# (KnownFolder path resolution ignores APPDATA overrides), so a
-# restored many-tab session means the active tab may not be the one
-# just navigated; screenshots then show a different tab than the
-# step intended. Interaction + navigation themselves are verified
-# (fixture URL lands in session history; maximize/restore/close and
-# clean exit are asserted). For deterministic page-state asserts,
-# run with a fresh profile via a future TESSERA_PROFILE_DIR override.
+# ISOLATED PROFILE: the harness launches with TESSERA_PROFILE_DIR
+# pointing at a fresh temp dir (post-overnight fix), so the real
+# profile DB is never touched and the session starts deterministic
+# (zero workspaces, one default tab, welcome overlay). Page-state
+# checks still read screenshots (constant window title), but the
+# active tab is now the navigated one.
 param(
     [string]$Exe = 'C:\New folder\prototype\tessera-gpui\target\bundled-release\tessera_gpui.exe',
     [string]$OutDir = 'C:\Users\Me\AppData\Local\Temp\opencode\tessera-engine-cef-out',
@@ -311,6 +309,10 @@ try {
     $server = Start-Process -FilePath 'python' -ArgumentList @('-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $FixtureDir) -PassThru -WindowStyle Hidden
     Start-Sleep -Milliseconds 900
 
+    # Isolated profile (TESSERA_PROFILE_DIR): fresh temp DB per run.
+    $isoProfile = Join-Path $OutDir ('profile-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force $isoProfile | Out-Null
+    $env:TESSERA_PROFILE_DIR = $isoProfile
     $proc = Start-Process -FilePath $Exe -ArgumentList '--engine=cef' -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $null = $proc.Handle
     for ($i = 0; $i -lt 150; $i++) {
@@ -325,6 +327,14 @@ try {
     ParkCursor
     Check 'startup window title is Tessera' ([Native]::Title($hwnd) -eq 'Tessera') ([Native]::Title($hwnd))
     Shot '01-newtab'
+
+    # 0. Fresh isolated profile shows the welcome overlay; dismiss
+    # it via "Skip for now" (client ~ (360, 888) at 1536x1095) so
+    # later steps exercise real pages, not the overlay.
+    Start-Sleep -Milliseconds 800
+    [void](DoClick 360 888)
+    Start-Sleep -Milliseconds 1200
+    Shot '01b-after-welcome-skip'
 
     # 1. Navigate to local interaction page via omnibox paste (HTTP loopback).
     GoUrl 'http://127.0.0.1:8765/test-page-stage1b.html'

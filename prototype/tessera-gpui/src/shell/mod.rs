@@ -4072,7 +4072,7 @@ impl Render for BrowserShell {
                             },
                         ))
                         .child(div().flex_1().window_control_area(WindowControlArea::Drag))
-                        .child(Self::window_controls(window.is_maximized(), cx)),
+                        .child(Self::window_controls(window.is_maximized(), false, cx)),
                 )
             })
             .child(self.render_prompt_strip(cx).into_any_element())

@@ -105,6 +105,12 @@ fn lock_state(shared: &Arc<Mutex<SharedState>>) -> MutexGuard<'_, SharedState> {
 }
 
 fn cef_cache_dir() -> std::path::PathBuf {
+    // Isolated-profile override keeps CEF cache beside the DB.
+    if let Ok(profile) = crate::platform::profile_dir() {
+        if std::env::var_os(crate::platform::PROFILE_DIR_ENV).is_some() {
+            return profile.join("cef-cache");
+        }
+    }
     let root = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);

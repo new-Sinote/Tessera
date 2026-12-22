@@ -67,8 +67,16 @@ impl BrowserShell {
         area: WindowControlArea,
         icon: crate::tarn_icon::Icon,
         is_maximized: bool,
+        compact: bool,
         cx: &Context<Self>,
     ) -> impl gpui_kit::IntoElement {
+        // Sidebar header row is width-capped (271px): compact
+        // controls at 24px keep Min/Max/Close inside the sidebar.
+        let button_size = if compact {
+            crate::theme::HEADER_BUTTON - 4.0
+        } else {
+            crate::theme::HEADER_BUTTON
+        };
         let theme = cx.theme();
         let glyph: gpui_kit::AnyElement = if area == WindowControlArea::Max {
             // No square glyph in the live set: draw the maximize box as a
@@ -120,8 +128,8 @@ impl BrowserShell {
         };
         div()
             .id(id)
-            .w(px(crate::theme::HEADER_BUTTON))
-            .h(px(crate::theme::HEADER_BUTTON))
+            .w(px(button_size))
+            .h(px(button_size))
             .flex()
             .flex_none()
             .items_center()
@@ -139,6 +147,7 @@ impl BrowserShell {
     /// and sidebar-hidden strip). The OS control areas do the work.
     pub(super) fn window_controls(
         window_is_maximized: bool,
+        compact: bool,
         cx: &Context<Self>,
     ) -> impl gpui_kit::IntoElement {
         use gpui_kit::component::h_flex;
@@ -150,6 +159,7 @@ impl BrowserShell {
                 WindowControlArea::Min,
                 crate::tarn_icon::Icon::Minus,
                 window_is_maximized,
+                compact,
                 cx,
             ))
             .child(Self::window_control_button(
@@ -157,6 +167,7 @@ impl BrowserShell {
                 WindowControlArea::Max,
                 crate::tarn_icon::Icon::Copy,
                 window_is_maximized,
+                compact,
                 cx,
             ))
             .child(Self::window_control_button(
@@ -164,6 +175,7 @@ impl BrowserShell {
                 WindowControlArea::Close,
                 crate::tarn_icon::Icon::Close,
                 window_is_maximized,
+                compact,
                 cx,
             ))
     }

@@ -159,7 +159,7 @@ impl BrowserShell {
             // No gap before the window cluster: the fixed row must
             // fit 271px exactly (264px of buttons/gaps + pads);
             // an 8px gap here pushed Close past the sidebar edge.
-            .child(Self::window_controls(window_is_maximized, cx));
+            .child(Self::window_controls(window_is_maximized, true, cx));
         column = column.child(header);
 
         // Search / URL pill (36px, borderless). Idle shows the
