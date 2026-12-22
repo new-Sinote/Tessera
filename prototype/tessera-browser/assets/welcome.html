@@ -1,0 +1,821 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<!-- Tessera welcome wizard, served at tessera://welcome by the engine
+     scheme handler (no network). Tokens are Tessera Zen glass values from
+     prototype/tessera-gpui/src/theme.rs. No sidebar in this file: the real
+     GPUI sidebar sits beside this page in the app.
+     Fonts: subset SF Pro WOFF2 via @font-face (Display/Text Regular+Medium,
+     Mono Regular+Medium); system-font fallback until subsets are bundled.
+     Favicons: bundled starter bytes at /favicon/<host>; custom hosts are
+     host-fetched by the engine, never by a third-party API. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src tessera:; base-uri 'none'; form-action 'none'" />
+<title>Welcome to Tessera</title>
+<style>
+  @font-face {
+    font-family: "SF Pro Display";
+    src: url("fonts/SF-Pro-Display-Regular.woff2") format("woff2");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "SF Pro Display";
+    src: url("fonts/SF-Pro-Display-Medium.woff2") format("woff2");
+    font-weight: 500;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "SF Pro Text";
+    src: url("fonts/SF-Pro-Text-Regular.woff2") format("woff2");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "SF Pro Text";
+    src: url("fonts/SF-Pro-Text-Medium.woff2") format("woff2");
+    font-weight: 500;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "SF Pro";
+    src: url("fonts/SF-Pro-Text-Regular.woff2") format("woff2");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "SF Pro";
+    src: url("fonts/SF-Pro-Text-Medium.woff2") format("woff2");
+    font-weight: 500;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "SF Mono";
+    src: url("fonts/SF-Mono-Regular.woff2") format("woff2");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "SF Mono";
+    src: url("fonts/SF-Mono-Medium.woff2") format("woff2");
+    font-weight: 500;
+    font-style: normal;
+    font-display: swap;
+  }
+  :root {
+    color-scheme: dark;
+    --canvas: #101116;
+    --card: #1f1f1f;
+    --panel: #1c1b19;
+    --text: #cbd0d4;
+    --muted: #929598;
+    --faint: #6e7072;
+    --accent: #ff8a5c;
+    --on-accent: #131313;
+    --selected: rgba(255, 255, 255, 0.13);
+    --hover: rgba(255, 255, 255, 0.06);
+    --pressed: rgba(255, 255, 255, 0.14);
+    --tile: rgba(255, 255, 255, 0.10);
+    --pill: rgba(255, 255, 255, 0.11);
+    --hairline: rgba(255, 255, 255, 0.10);
+    --lit: rgba(255, 255, 255, 0.22);
+    --cta: #cbd0d4;
+    --cta-ink: #131313;
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --font-sans: "SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+    --font-display: "SF Pro Display", "SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "SF Mono", "Geist Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --card: #ffffff;
+      --panel: #ffffff;
+      --text: #1c1c1e;
+      --muted: rgba(60, 60, 67, 0.8);
+      --faint: rgba(60, 60, 67, 0.7);
+      --accent: #2563c4;
+      --on-accent: #ffffff;
+      --selected: rgba(0, 0, 0, 0.08);
+      --hover: rgba(0, 0, 0, 0.05);
+      --pressed: rgba(0, 0, 0, 0.12);
+      --tile: rgba(0, 0, 0, 0.06);
+      --pill: rgba(0, 0, 0, 0.05);
+      --hairline: rgba(0, 0, 0, 0.10);
+      --lit: rgba(0, 0, 0, 0.2);
+      --cta: #1c1c1e;
+      --cta-ink: #ffffff;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--canvas);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-optical-sizing: auto;
+    font-size: 18px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+    padding: 12px;
+  }
+  .window { display: flex; gap: 12px; height: 100%; min-height: 540px; }
+
+  /* Welcome pane only. The real sidebar is GPUI chrome beside this page. */
+  /* (sidebar styles removed: the file is the page pane only) */
+
+  /* ── Welcome pane (the part a real build would serve) ── */
+  .pane {
+    flex: 1;
+    min-width: 0;
+    background: var(--card);
+    border-radius: 5px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .pane-top {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 20px 24px 20px 32px;
+  }
+  .pane-body { flex: 1; overflow-y: auto; display: flex; flex-direction: column; }
+  #wizard { display: flex; flex-direction: column; flex: 1 0 auto; }
+  .column { width: 100%; max-width: 880px; margin: auto; padding: 48px; }
+  section h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 42px;
+    font-weight: 500;
+    letter-spacing: 0;
+    line-height: 1.25;
+    text-wrap: balance;
+  }
+  section h2:focus { outline: none; }
+  .lede { margin: 16px 0 0; color: var(--muted); font-size: 19px; max-width: 64ch; text-wrap: pretty; }
+  .meta-line { margin-top: 28px; color: var(--muted); font-size: 16px; display: flex; flex-wrap: wrap; gap: 12px; }
+  .meta-line i { font-style: normal; opacity: 0.6; }
+  section[hidden] { display: none; }
+  .rise { animation: riseIn 320ms var(--ease) both; }
+  @keyframes riseIn {
+    from { opacity: 0; transform: translateY(10px); filter: blur(3px); }
+    to { opacity: 1; transform: none; filter: blur(0); }
+  }
+  .summary-row { animation: riseIn 320ms var(--ease) both; }
+  .summary-row:nth-child(2) { animation-delay: 60ms; }
+  .summary-row:nth-child(3) { animation-delay: 120ms; }
+  .summary-row:nth-child(4) { animation-delay: 180ms; }
+  @media (prefers-reduced-motion: reduce) {
+    .rise, .summary-row { animation: none; }
+    *, *::before, *::after { transition-duration: 0.01ms !important; }
+  }
+
+  fieldset { border: 0; margin: 40px 0 0; padding: 0; }
+  legend { padding: 0; color: var(--muted); font-size: 16px; margin-bottom: 16px; }
+  .rows { display: grid; gap: 10px; }
+  .row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    min-height: 68px;
+    padding: 16px 20px;
+    border: 1px solid var(--hairline);
+    border-radius: 6.5px;
+    cursor: pointer;
+    transition: background-color 150ms var(--ease), border-color 150ms var(--ease), transform 150ms var(--ease);
+  }
+  .row:hover { background: var(--hover); transform: translateX(2px); }
+  .row:has(input:checked) { background: var(--selected); border-color: var(--lit); }
+  .row:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .row input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .row .name { font-size: 20px; font-weight: 500; }
+  .row .desc { color: var(--muted); font-size: 16px; margin-left: 10px; }
+  .row .grow { flex: 1; min-width: 0; }
+  .radio-dot {
+    width: 24px; height: 24px; flex: 0 0 24px;
+    border-radius: 50%;
+    border: 1px solid var(--lit);
+    display: grid; place-items: center;
+  }
+  .radio-dot::after {
+    content: "";
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--text);
+    transform: scale(0);
+    transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  .row:has(input:checked) .radio-dot::after { transform: scale(1); }
+  .badge {
+    color: var(--accent);
+    font-size: 16px;
+    font-weight: 500;
+  }
+  .effect-note { margin-top: 20px; color: var(--muted); font-size: 16px; min-height: 28px; }
+
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .tile-check { color: var(--faint); opacity: 0; transition: opacity 150ms var(--ease); }
+  .row:has(input:checked) .tile-check svg path { stroke-dasharray: 24; stroke-dashoffset: 24; animation: drawCheck 220ms var(--ease) forwards; }
+  @keyframes drawCheck { to { stroke-dashoffset: 0; } }
+  .row:has(input:checked) .tile-check { opacity: 1; color: var(--text); }
+  .avatar {
+    position: relative;
+    overflow: hidden;
+    width: 44px; height: 44px; flex: 0 0 44px;
+    border-radius: 6.5px;
+    background: var(--tile);
+    display: grid; place-items: center;
+    font-size: 17px; font-weight: 500;
+  }
+  .avatar img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    padding: 7px;
+    object-fit: contain;
+    opacity: 0;
+    transition: opacity 150ms var(--ease);
+  }
+  .avatar img.on { opacity: 1; }
+  .avatar:has(> img.on) .avatar-letter { visibility: hidden; }
+  .add-row { display: flex; gap: 12px; margin-top: 16px; }
+  .add-row input {
+    flex: 1;
+    min-width: 0;
+    min-height: 56px;
+    padding: 0 20px;
+    border: 1px solid var(--hairline);
+    border-radius: 6.5px;
+    background: var(--pill);
+    color: var(--text);
+    font: inherit;
+    font-size: 18px;
+  }
+  .add-row input::placeholder { color: var(--muted); }
+  .add-row input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .shortcut-strip {
+    margin-top: 40px;
+    padding-top: 24px;
+    border-top: 1px solid var(--hairline);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px 32px;
+    color: var(--muted);
+    font-size: 16px;
+  }
+  kbd {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    background: var(--tile);
+    border: 1px solid var(--hairline);
+    border-radius: 5px;
+    padding: 4px 10px;
+    margin-right: 10px;
+  }
+
+  .summary { margin-top: 24px; border-top: 1px solid var(--hairline); }
+  .summary-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 20px 0;
+    border-bottom: 1px solid var(--hairline);
+    font-size: 18px;
+  }
+  .summary-row .k { color: var(--muted); }
+  .summary-row .v { font-weight: 500; text-align: right; }
+  .demo-status { margin-top: 20px; color: var(--muted); font-size: 16px; min-height: 28px; }
+
+  .actions-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 48px;
+  }
+  .btn {
+    appearance: none;
+    font: inherit;
+    font-size: 18px;
+    font-weight: 500;
+    min-height: 56px;
+    padding: 0 28px;
+    border-radius: 6.5px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition-property: background-color, border-color, transform;
+    transition-duration: 150ms;
+    transition-timing-function: var(--ease);
+  }
+  .btn:active { transform: scale(0.98); }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn--primary { background: var(--cta); color: var(--cta-ink); }
+  .btn--primary:hover { background: var(--pressed); color: var(--text); }
+  .btn--ghost { background: transparent; color: var(--text); border-color: var(--hairline); }
+  .btn--ghost:hover { background: var(--hover); }
+  .btn--skip { min-height: 48px; padding: 0 20px; font-weight: 500; color: var(--muted); border-color: transparent; background: transparent; }
+  .btn--skip:hover { background: var(--hover); color: var(--text); }
+  .is-hidden { visibility: hidden; }
+  .actions-hero { margin-top: 36px; display: flex; gap: 16px; flex-wrap: wrap; }
+
+  @media (max-width: 900px) {
+    .btn, .row { min-height: 44px; }
+    .column { padding: 32px 24px; }
+    .tiles { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="window">
+  <!-- No sidebar in this file: the real GPUI sidebar sits beside this page in the app. -->
+
+  <main class="pane">
+    <h1 class="sr-only">Tessera setup</h1>
+    <header class="pane-top">
+      <button type="button" class="btn btn--skip" id="skipBtn">Skip setup</button>
+    </header>
+
+    <div class="pane-body">
+      <form id="wizard" novalidate>
+        <div class="column">
+          <!-- Step 0: Welcome -->
+          <section data-step="0">
+            <h2 tabindex="-1">Welcome to Tessera</h2>
+            <p class="lede">A sidebar-first browser with vertical tabs and workspaces. This setup stays on this PC. No account, and no network requests while you choose.</p>
+            <div class="actions-hero">
+              <button type="button" class="btn btn--primary" id="startBtn">Choose a starting point</button>
+            </div>
+            <div class="meta-line"><span>Local only</span><i>·</i><span>No account required</span><i>·</i><span>Change any of this later in Settings</span></div>
+          </section>
+
+          <!-- Step 1: Browser (auto-detected installed browsers, existence-only) -->
+          <section data-step="1" hidden>
+            <h2 tabindex="-1">Where are you coming from?</h2>
+            <p class="lede">Tessera checks which browsers are installed on this PC. Pick the one whose habits feel familiar, or start fresh. Nothing is imported yet.</p>
+            <p class="meta-line" id="detectedLine"></p>
+            <fieldset id="browserFieldset">
+              <legend>Source browser</legend>
+              <div class="rows" id="browserRows"></div>
+            </fieldset>
+          </section>
+
+          <!-- Step 2: Import ask (supported browsers only; preview before anything copies) -->
+          <section data-step="2" hidden>
+            <h2 tabindex="-1">Bring things over?</h2>
+            <p class="lede">Optional. Choose what Tessera may copy from <span id="importFrom">your browser</span>. You see an exact preview first. Nothing moves until you confirm it.</p>
+            <fieldset>
+              <legend>Import from <span id="importFromName">your browser</span></legend>
+              <div class="rows" id="importRows"></div>
+            </fieldset>
+            <p class="effect-note">Passwords stay off until you turn them on, and need a Windows Hello confirm. Extensions can’t be imported.</p>
+          </section>
+
+          <!-- Step 3: Familiar layout offer (supported browsers only) -->
+          <section data-step="3" hidden>
+            <h2 tabindex="-1">A layout that feels familiar</h2>
+            <p class="lede">Tessera ships a starting layout mapped from <span id="layoutFrom">your browser</span>: the shortcuts and sidebar habits you already know. Use it and skip the preset picker, pick a Tessera preset instead, or set it up your way.</p>
+            <fieldset>
+              <legend>Layout</legend>
+              <div class="rows" id="layoutRows"></div>
+            </fieldset>
+          </section>
+
+          <!-- Step 4: Presets (only on the Pick-a-preset path, or Fresh start) -->
+          <section data-step="4" hidden>
+            <h2 tabindex="-1">Choose a preset</h2>
+            <p class="lede" id="presetLede">The everyday middle ground. Familiar from the first minute.</p>
+            <fieldset>
+              <legend>Preset</legend>
+              <div class="rows" id="presetRows"></div>
+            </fieldset>
+          </section>
+
+          <!-- Step 5: Customize (only on the Customize path; real settings only) -->
+          <section data-step="5" hidden>
+            <h2 tabindex="-1">Make it yours</h2>
+            <p class="lede">Two choices that shape the sidebar. Everything else can be fine-tuned later in Settings.</p>
+            <fieldset>
+              <legend>Sidebar density</legend>
+              <div class="rows" id="densityRows"></div>
+            </fieldset>
+            <fieldset>
+              <legend>Memory saver</legend>
+              <div class="rows" id="saverRows"></div>
+            </fieldset>
+            <p class="effect-note">In Tessera, density changes the real sidebar beside this page.</p>
+          </section>
+
+          <!-- Step 6: Essentials -->
+          <section data-step="6" hidden>
+            <h2 tabindex="-1">Pin your Essentials</h2>
+            <p class="lede">Pinned sites shown as tiles at the top of the sidebar. They stay unloaded until you open one.</p>
+            <fieldset>
+              <legend>Starter Essentials</legend>
+              <div class="tiles" id="essentialTiles"></div>
+              <div class="add-row">
+                <input id="essentialInput" type="text" placeholder="Add a site, e.g. example.com" aria-label="Site to add as an Essential" autocomplete="off" spellcheck="false" />
+                <button type="button" class="btn btn--ghost" id="addEssentialBtn">Add</button>
+              </div>
+              <p class="effect-note" id="addHint" aria-live="polite"></p>
+            </fieldset>
+            <p class="effect-note" id="essentialCount" aria-live="polite"></p>
+            <div class="shortcut-strip" aria-label="Shortcuts">
+              <span><kbd>Ctrl+T</kbd>New tab</span>
+              <span><kbd>Ctrl+L</kbd>Address bar</span>
+              <span><kbd>Ctrl+B</kbd>Sidebar</span>
+            </div>
+          </section>
+
+          <!-- Step 7: Done -->
+          <section data-step="7" hidden>
+            <h2 tabindex="-1" id="doneTitle">Tessera is ready</h2>
+            <p class="lede" id="doneCopy">Your starting point is set locally. Everything can be changed later in Settings.</p>
+            <div class="summary" id="summaryList"></div>
+            <div class="actions-hero">
+              <button type="button" class="btn btn--primary" id="openBtn">Indulge</button>
+              <button type="button" class="btn btn--ghost" id="againBtn">Restart preview</button>
+            </div>
+            <p class="demo-status" id="demoStatus" aria-live="polite"></p>
+          </section>
+
+          <div class="actions-row">
+            <button type="button" class="btn btn--ghost is-hidden" id="backBtn">Back</button>
+            <button type="button" class="btn btn--primary is-hidden" id="nextBtn">Continue</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </main>
+</div>
+
+<script>
+  "use strict";
+  /* `detected` is provided by the host's existence-only detector;
+     empty means none found. The first detected browser is preselected. */
+  var DETECTED = [];
+  var BROWSERS = [
+    { id: "arczen", name: "Arc / Zen", desc: "Vertical tabs and workspaces" },
+    { id: "chromeedge", name: "Chrome / Edge", desc: "Classic tab and address bar habits" },
+    { id: "firefoxfloorp", name: "Firefox / Floorp", desc: "Familiar shortcuts, privacy-first feel" },
+    { id: "vivaldi", name: "Vivaldi", desc: "Panel-first layout" },
+    { id: "braveprivacy", name: "Brave / Privacy", desc: "Strict blocking by default" }
+  ];
+  var IMPORTS = [
+    { id: "bookmarks", name: "Bookmarks", desc: "Preview the list before copying", checked: true },
+    { id: "history", name: "History", desc: "Recent history, within your retention setting" },
+    { id: "cookies", name: "Cookies", desc: "So signed-in sites stay signed in" },
+    { id: "passwords", name: "Saved passwords", desc: "Sealed locally, Windows Hello confirm" }
+  ];
+  var PRESETS = [
+    { id: "calm", name: "Calm", desc: "Compact sidebar rows, relaxed memory saver" },
+    { id: "balanced", name: "Balanced", desc: "Comfortable rows, Tessera defaults", checked: true },
+    { id: "workspace", name: "Workspace", desc: "Defaults, with Spaces and split view" },
+    { id: "privacy", name: "Privacy-First", desc: "Defaults, with letterboxing on" },
+    { id: "everything", name: "Everything", desc: "Comfortable rows, aggressive memory saver, all tools on" }
+  ];
+  var ESSENTIALS = [
+    { id: "github", name: "GitHub", domain: "github.com" },
+    { id: "duckduckgo", name: "DuckDuckGo", domain: "duckduckgo.com" },
+    { id: "wikipedia", name: "Wikipedia", domain: "wikipedia.org" },
+    { id: "youtube", name: "YouTube", domain: "youtube.com" },
+    { id: "reddit", name: "Reddit", domain: "reddit.com" },
+    { id: "mdn", name: "MDN Docs", domain: "developer.mozilla.org" }
+  ];
+  var CHECK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12.5L9.5 18L20 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function el(id) { return document.getElementById(id); }
+  function radioRow(group, item) {
+    var label = document.createElement("label");
+    label.className = "row";
+    var input = document.createElement("input");
+    input.type = "radio"; input.name = group; input.value = item.id;
+    if (item.checked) { input.checked = true; input.defaultChecked = true; }
+    label.appendChild(input);
+    var span = document.createElement("span");
+    span.style.display = "contents";
+    span.innerHTML = '<span class="radio-dot" aria-hidden="true"></span><span class="grow"><span class="name"></span><span class="desc"></span></span>' + (item.badge ? '<span class="badge"></span>' : "");
+    span.querySelector(".name").textContent = item.name;
+    span.querySelector(".desc").textContent = item.desc || "";
+    var badge = span.querySelector(".badge");
+    if (badge) badge.textContent = item.badge;
+    label.appendChild(span);
+    return label;
+  }
+  function checkRow(group, item) {
+    var label = document.createElement("label");
+    label.className = "row";
+    var input = document.createElement("input");
+    input.type = "checkbox"; input.name = group; input.value = item.id;
+    if (item.checked) { input.checked = true; input.defaultChecked = true; }
+    label.appendChild(input);
+    var span = document.createElement("span");
+    span.style.display = "contents";
+    span.innerHTML = '<span class="grow"><span class="name"></span><span class="desc"></span></span><span class="tile-check" aria-hidden="true">' + CHECK + "</span>";
+    span.querySelector(".name").textContent = item.name;
+    span.querySelector(".desc").textContent = item.desc || "";
+    label.appendChild(span);
+    return label;
+  }
+  function tile(site, checkedFlag) {
+    var label = document.createElement("label");
+    label.className = "row";
+    var input = document.createElement("input");
+    input.type = "checkbox"; input.name = "essential"; input.value = site.id;
+    input.dataset.host = site.domain;
+    if (checkedFlag) input.checked = true;
+    label.appendChild(input);
+    var span = document.createElement("span");
+    span.style.display = "contents";
+    span.innerHTML =
+      '<span class="avatar" aria-hidden="true"><span class="avatar-letter"></span></span>' +
+      '<span class="grow"><span class="name"></span><br><span class="desc" style="margin-left:0"></span></span>' +
+      '<span class="tile-check" aria-hidden="true">' + CHECK + "</span>";
+    label.appendChild(span);
+    label.querySelector(".avatar-letter").textContent = site.name.charAt(0);
+    label.querySelector(".name").textContent = site.name;
+    label.querySelector(".desc").textContent = site.domain;
+    var img = document.createElement("img");
+    img.src = "favicon/" + site.domain;
+    img.alt = "";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("load", function () { img.classList.add("on"); });
+    img.addEventListener("error", function () { img.remove(); });
+    label.querySelector(".avatar").appendChild(img);
+    return label;
+  }
+
+  function checkedInput(group) {
+    return document.querySelector('input[name="' + group + '"]:checked');
+  }
+  function checkedName(group) {
+    var input = checkedInput(group);
+    if (!input) return "";
+    var label = input.closest("label");
+    return label ? label.querySelector(".name").textContent : "";
+  }
+  function isFreshStart() {
+    var input = checkedInput("browser");
+    return !input || input.value === "fresh";
+  }
+  function syncBrowserCopy() {
+    var name = isFreshStart() ? "your browser" : checkedName("browser");
+    el("importFrom").textContent = name;
+    el("importFromName").textContent = name;
+    el("layoutFrom").textContent = name;
+    var fam = document.querySelector('input[name="layout"][value="familiar"]');
+    if (fam) {
+      var label = fam.closest("label");
+      var desc = label.querySelector(".desc");
+      if (desc) desc.textContent = "Mapped from " + name + ": the habits you already know";
+    }
+  }
+
+  function renderDetected() {
+    var line = el("detectedLine");
+    if (DETECTED.length === 0) {
+      line.textContent = "No other browser was detected on this PC.";
+    } else {
+      line.textContent = "Detected on this PC: " + DETECTED.join(", ") + ".";
+    }
+  }
+  function detectedGroupId(name) {
+    var s = name.toLowerCase();
+    if (s.indexOf("zen") !== -1) return "arczen";
+    if (s.indexOf("chrome") !== -1 || s.indexOf("edge") !== -1) return "chromeedge";
+    if (s.indexOf("firefox") !== -1 || s.indexOf("floorp") !== -1) return "firefoxfloorp";
+    if (s.indexOf("vivaldi") !== -1) return "vivaldi";
+    if (s.indexOf("brave") !== -1) return "braveprivacy";
+    return "";
+  }
+  function renderBrowsers() {
+    var wrap = el("browserRows");
+    var ids = DETECTED.map(detectedGroupId).filter(Boolean);
+    el("browserFieldset").hidden = ids.length === 0;
+    var first = true;
+    BROWSERS.forEach(function (b) {
+      if (ids.indexOf(b.id) === -1) return;
+      wrap.appendChild(radioRow("browser", { id: b.id, name: b.name, desc: b.desc, badge: "Detected", checked: first }));
+      first = false;
+    });
+    wrap.addEventListener("change", syncBrowserCopy);
+  }
+  function renderImports() {
+    var wrap = el("importRows");
+    IMPORTS.forEach(function (i) { wrap.appendChild(checkRow("importcat", i)); });
+  }
+  function renderLayouts() {
+    var wrap = el("layoutRows");
+    [
+      { id: "familiar", name: "Use the familiar layout", desc: "", badge: "Recommended", checked: true },
+      { id: "explore", name: "Pick a Tessera preset", desc: "Calm, Balanced, Workspace, Privacy-First, Everything" },
+      { id: "customize", name: "Customize it myself", desc: "Density and memory saver, your call" }
+    ].forEach(function (i) { wrap.appendChild(radioRow("layout", i)); });
+  }
+  var PRESET_BLURBS = {
+    calm: "Quiet and out of the way, for a browser that stays in the background.",
+    balanced: "The everyday middle ground. Familiar from the first minute.",
+    workspace: "Room to keep work, study and personal tabs apart.",
+    privacy: "Guarded by default, with privacy protections already on.",
+    everything: "Every Tessera tool within reach, for people who want it all."
+  };
+  function renderPresets() {
+    var wrap = el("presetRows");
+    PRESETS.forEach(function (p) { wrap.appendChild(radioRow("preset", p)); });
+    wrap.addEventListener("change", function (ev) {
+      el("presetLede").textContent = PRESET_BLURBS[ev.target.value] || "";
+    });
+  }
+  function renderCustomize() {
+    var density = el("densityRows");
+    [
+      { id: "comfortable", name: "Comfortable", desc: "Roomier tab rows (44px)", checked: true },
+      { id: "compact", name: "Compact", desc: "Tighter tab rows (34px)" }
+    ].forEach(function (i) { density.appendChild(radioRow("density", i)); });
+    var saver = el("saverRows");
+    [
+      { id: "relaxed", name: "Relaxed", desc: "Keep tabs awake longer" },
+      { id: "balanced", name: "Balanced", desc: "Sleep idle tabs", checked: true },
+      { id: "aggressive", name: "Aggressive", desc: "Sleep idle tabs sooner" }
+    ].forEach(function (i) { saver.appendChild(radioRow("saver", i)); });
+  }
+  function updateEssentialCount() {
+    var n = document.querySelectorAll('input[name="essential"]:checked').length;
+    el("essentialCount").textContent = n === 0 ? "None selected" : n + (n === 1 ? " site" : " sites") + " selected";
+  }
+  function renderEssentials() {
+    var wrap = el("essentialTiles");
+    ESSENTIALS.forEach(function (s) { wrap.appendChild(tile(s, false)); });
+    wrap.addEventListener("change", updateEssentialCount);
+    updateEssentialCount();
+  }
+  function renderAddEssential() {
+    var input = el("essentialInput");
+    var hint = el("addHint");
+    function add() {
+      var host = input.value.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0].split("?")[0].replace(/^www\./, "");
+      if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(host)) { hint.textContent = "Enter a site like example.com"; return; }
+      if (document.querySelector('input[name="essential"][data-host="' + host + '"]')) { hint.textContent = host + " is already in your list"; return; }
+      var first = host.split(".")[0];
+      var name = first.charAt(0).toUpperCase() + first.slice(1);
+      el("essentialTiles").appendChild(tile({ id: "custom-" + host, name: name, domain: host }, true));
+      hint.textContent = "";
+      input.value = "";
+      updateEssentialCount();
+      input.focus();
+    }
+    el("addEssentialBtn").addEventListener("click", add);
+    input.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); add(); } });
+  }
+
+  var step = 0;
+  var navStack = [];
+  var skipped = false;
+  function show(next, record) {
+    if (record !== false && next !== step) navStack.push(step);
+    step = next;
+    document.querySelectorAll("section[data-step]").forEach(function (s) {
+      var active = Number(s.getAttribute("data-step")) === step;
+      s.hidden = !active;
+      if (active) {
+        s.querySelector("h2").focus({ preventScroll: true });
+        var targets = s.querySelectorAll(":scope > h2, :scope > .lede, :scope > .meta-line, :scope fieldset legend, :scope fieldset .row, :scope > .effect-note, :scope > .shortcut-strip, :scope > .actions-hero");
+        targets.forEach(function (t, i) {
+          t.classList.remove("rise");
+          void t.offsetWidth;
+          t.style.animationDelay = Math.min(i, 10) * 40 + "ms";
+          t.classList.add("rise");
+        });
+      }
+    });
+    el("skipBtn").classList.toggle("is-hidden", step === 7);
+    el("backBtn").classList.toggle("is-hidden", step === 0 || step === 7);
+    el("nextBtn").classList.toggle("is-hidden", step === 0 || step === 7);
+    el("nextBtn").textContent = step === 6 ? "Finish"
+      : step === 1 && DETECTED.length === 0 ? "Fresh start" : "Continue";
+    if (step === 7) renderSummary();
+  }
+  function advance() {
+    var next;
+    if (step === 0) next = 1;
+    else if (step === 1) next = isFreshStart() ? 4 : 2;
+    else if (step === 2) next = 3;
+    else if (step === 3) {
+      var choice = checkedInput("layout");
+      next = !choice || choice.value === "familiar" ? 6
+        : choice.value === "explore" ? 4 : 5;
+    }
+    else if (step === 4 || step === 5) next = 6;
+    else if (step === 6) next = 7;
+    else return;
+    show(next);
+  }
+  function back() {
+    if (navStack.length === 0) return;
+    var prev = navStack.pop();
+    show(prev, false);
+  }
+  function skip() {
+    skipped = true;
+    show(7);
+  }
+  function layoutSummary() {
+    if (skipped) return "Defaults";
+    if (isFreshStart()) return checkedName("preset") || "Balanced";
+    var choice = checkedInput("layout");
+    if (!choice || choice.value === "familiar") return "Familiar layout · " + checkedName("browser");
+    if (choice.value === "explore") return checkedName("preset") || "Balanced";
+    return "Custom · " + checkedName("density") + ", " + checkedName("saver") + " saver";
+  }
+  function importSummary() {
+    if (skipped || isFreshStart()) return "Nothing";
+    var picked = Array.prototype.map.call(
+      document.querySelectorAll('input[name="importcat"]:checked'),
+      function (i) { return i.closest("label").querySelector(".name").textContent; }
+    );
+    return picked.length ? picked.join(", ") : "Nothing";
+  }
+  function renderSummary() {
+    var browser = checkedName("browser") || "Fresh start";
+    var picked = Array.prototype.map.call(
+      document.querySelectorAll('input[name="essential"]:checked'),
+      function (i) { return i.closest("label").querySelector(".name").textContent; }
+    );
+    el("doneTitle").textContent = skipped ? "Setup skipped" : "Tessera is ready";
+    el("doneCopy").textContent = skipped
+      ? "Tessera opens with its defaults. Change everything later in Settings, or rerun this welcome from Settings > Features."
+      : "Your starting point is set locally. Everything can be changed later in Settings.";
+    var rows = [
+      ["Source browser", browser],
+      ["Layout", layoutSummary()],
+      ["Import", importSummary()],
+      ["Starter Essentials", picked.length ? picked.join(", ") : "None"]
+    ];
+    el("summaryList").innerHTML = "";
+    rows.forEach(function (r) {
+      var row = document.createElement("div");
+      row.className = "summary-row";
+      var k = document.createElement("span"); k.className = "k"; k.textContent = r[0];
+      var v = document.createElement("span"); v.className = "v"; v.textContent = r[1];
+      row.appendChild(k); row.appendChild(v);
+      el("summaryList").appendChild(row);
+    });
+    el("demoStatus").textContent = "";
+  }
+
+  el("startBtn").addEventListener("click", function () { advance(); });
+  el("backBtn").addEventListener("click", back);
+  el("nextBtn").addEventListener("click", advance);
+  el("skipBtn").addEventListener("click", skip);
+  /* The host bridge (tessera://welcome/action/open_new_tab) closes the
+     welcome and opens a new tab; wired by the shell bridge task. */
+  el("wizard").addEventListener("submit", function (ev) { ev.preventDefault(); });
+  el("openBtn").addEventListener("click", function () {
+    el("demoStatus").textContent = "Finishing setup is not wired yet in this build.";
+  });
+  el("againBtn").addEventListener("click", function () {
+    el("wizard").reset();
+    document.querySelectorAll('input[name="essential"]').forEach(function (i) {
+      if (i.value.indexOf("custom-") === 0) i.closest("label").remove();
+    });
+    skipped = false;
+    navStack = [];
+    el("essentialInput").value = "";
+    el("addHint").textContent = "";
+    el("presetLede").textContent = PRESET_BLURBS.balanced;
+    updateEssentialCount();
+    syncBrowserCopy();
+    show(0, false);
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && step < 7) { ev.preventDefault(); skip(); }
+  });
+
+  renderDetected();
+  renderBrowsers();
+  renderImports();
+  renderLayouts();
+  renderPresets();
+  renderCustomize();
+  renderEssentials();
+  renderAddEssential();
+  syncBrowserCopy();
+  show(0, false);
+</script>
+</body>
+</html>

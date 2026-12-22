@@ -563,6 +563,23 @@ impl Engine {
         self.inner.reconcile(valid_tabs, active, panes)
     }
 
+    /// Create (or reposition) the dedicated welcome browser serving
+    /// `tessera://welcome` in the given physical page rect. Not a session
+    /// tab: never persisted, never reconciled by tab id.
+    pub fn create_welcome_browser(&mut self, bounds: (i32, i32, i32, i32)) -> bool {
+        self.inner.create_welcome_browser(bounds)
+    }
+
+    /// Destroy the dedicated welcome browser (existing close-task path).
+    pub fn destroy_welcome_browser(&mut self) {
+        self.inner.destroy_welcome_browser();
+    }
+
+    /// Whether a welcome browser entry currently exists.
+    pub fn welcome_browser_exists(&self) -> bool {
+        self.inner.welcome_browser_exists()
+    }
+
     pub fn sync_active_view(&mut self) -> Option<ActiveViewState> {
         self.inner.sync_active_view()
     }

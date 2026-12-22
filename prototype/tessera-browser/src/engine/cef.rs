@@ -53,6 +53,7 @@ pub(crate) mod network;
 pub(crate) mod permission;
 pub(crate) mod popup;
 pub(crate) mod request;
+pub(crate) mod scheme;
 mod tasks;
 
 #[cfg(test)]
@@ -96,6 +97,11 @@ use self::tasks::{
 };
 
 const CEF_DISPLAY_VERSION: &str = "158.1.1";
+
+/// Sentinel tab id for the dedicated welcome browser. Session tab ids
+/// start at 1 (`core::allocate_tab_id`), so 0 can never collide with a
+/// session/popup tab; the welcome entry lives outside `tabs` entirely.
+pub(super) const WELCOME_TAB_ID: u64 = 0;
 
 fn lock_state(shared: &Arc<Mutex<SharedState>>) -> MutexGuard<'_, SharedState> {
     match shared.lock() {
@@ -217,6 +223,9 @@ pub(crate) struct SharedState {
     /// on CEF's UI thread from `has_dev_tools` by the show/close/query
     /// DevTools tasks; the winit thread only reads this cached value.
     dev_tools_open: bool,
+    /// Dedicated welcome browser (not a session tab): set at creation;
+    /// gates the `tessera://welcome` browse/scheme exceptions.
+    welcome: bool,
 }
 
 impl Default for SharedState {
@@ -262,6 +271,7 @@ impl Default for SharedState {
             icon_png: None,
             icon_url: None,
             dev_tools_open: false,
+            welcome: false,
             js_eval_results: std::collections::HashMap::new(),
         }
     }
@@ -450,6 +460,9 @@ pub struct CefEngine {
     parent_hwnd: isize,
     waker: UiWaker,
     tabs: HashMap<u64, CefTab>,
+    /// Dedicated welcome browser beside the live sidebar (not a session
+    /// tab; never reconciled, never persisted to the session).
+    welcome: Option<CefTab>,
     /// Tab ids marked private by the shell before their engine entry
     /// exists (applied at registration, which may lag a frame).
     pending_private: Vec<u64>,
@@ -502,6 +515,7 @@ impl CefEngine {
             parent_hwnd,
             waker,
             tabs: HashMap::new(),
+            welcome: None,
             pending_private: Vec::new(),
             pending_space_keys: Vec::new(),
             pending_expected_urls: Vec::new(),
@@ -511,6 +525,82 @@ impl CefEngine {
             shutting_down: false,
             state,
         })
+    }
+
+    /// Create (or reposition) the dedicated welcome browser at
+    /// `tessera://welcome` in the given physical page rect. Idempotent:
+    /// calling again with the same rect is a no-op once created; a new
+    /// rect repositions via the existing apply path. Returns false only
+    /// when shutting down or the creation task could not be queued.
+    pub fn create_welcome_browser(&mut self, bounds: (i32, i32, i32, i32)) -> bool {
+        if self.shutting_down {
+            return false;
+        }
+        if let Some(welcome) = &self.welcome {
+            let (changed, created) = {
+                let mut state = lock_state(&welcome.shared);
+                if state.closed {
+                    return false;
+                }
+                let changed = state.bounds != Some(bounds) || !state.visible;
+                state.bounds = Some(bounds);
+                state.visible = true;
+                (changed, state.created)
+            };
+            if changed && created {
+                post_apply_task(WELCOME_TAB_ID, &welcome.shared);
+            }
+            return true;
+        }
+        let shared = Arc::new(Mutex::new(SharedState {
+            welcome: true,
+            bounds: Some(bounds),
+            visible: true,
+            create_posted: true,
+            expected_url: Some(self::scheme::WELCOME_URL_SLASH.to_owned()),
+            last_session_url: Some(self::scheme::WELCOME_URL_SLASH.to_owned()),
+            ..SharedState::default()
+        }));
+        self.welcome = Some(CefTab {
+            shared: Arc::clone(&shared),
+        });
+        let mut task = CreateTabTask::new(
+            WELCOME_TAB_ID,
+            shared,
+            self.parent_hwnd,
+            self::scheme::WELCOME_URL_SLASH.to_owned(),
+            self.waker.clone(),
+            Arc::clone(&self.state),
+        );
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            if let Some(welcome) = &self.welcome {
+                let mut state = lock_state(&welcome.shared);
+                state.create_posted = false;
+                state.create_error = Some("CEF could not queue welcome creation".to_owned());
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Destroy the dedicated welcome browser (existing close-task path;
+    /// mid-run `do_close` destroys its child HWND). No-op when absent.
+    pub fn destroy_welcome_browser(&mut self) {
+        let Some(welcome) = self.welcome.take() else {
+            return;
+        };
+        {
+            let mut state = lock_state(&welcome.shared);
+            state.closed = true;
+            state.visible = false;
+        }
+        let mut task = CloseTabTask::new(WELCOME_TAB_ID, Arc::clone(&self.state));
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
+    /// Whether a welcome browser entry currently exists.
+    pub fn welcome_browser_exists(&self) -> bool {
+        self.welcome.is_some()
     }
 
     /// Mark a shell tab private (R1 #10). Applied immediately when the
@@ -630,8 +720,19 @@ impl CefEngine {
             .store(true, Ordering::Release);
         self.active_tab = None;
         let tabs = std::mem::take(&mut self.tabs);
+        // The welcome browser joins the shutdown close list like any tab
+        // browser (never destroyed synchronously inside do_close).
+        let welcome = self.welcome.take();
         let do_close_base = self.state.lifecycle.do_close_count.load(Ordering::Acquire);
-        let expected_do_close = do_close_base + tabs.len();
+        let expected_do_close = do_close_base + tabs.len() + usize::from(welcome.is_some());
+        if let Some(welcome) = welcome {
+            {
+                let mut state = lock_state(&welcome.shared);
+                state.closed = true;
+            }
+            let mut task = CloseTabTask::new(WELCOME_TAB_ID, Arc::clone(&self.state));
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+        }
         for (id, tab) in tabs {
             {
                 let mut state = lock_state(&tab.shared);

@@ -160,7 +160,7 @@ impl ModalOwner {
     }
 }
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize};
 use std::sync::{Mutex, MutexGuard};
 
 use super::cef::context_menu::ContextMenuRegistry;
@@ -214,6 +214,10 @@ pub(crate) struct CefState {
         Mutex<std::collections::HashMap<String, crate::core::shields::SiteShieldsOverride>>,
     pub(crate) lifecycle: LifecycleCounters,
     pub(crate) next_request_id: AtomicU64,
+    /// CEF identifier of the dedicated welcome browser (0 = none yet).
+    /// Recorded on the UI thread at `on_after_created`, read by the
+    /// scheme factory gate; cleared at `on_before_close`.
+    pub(crate) welcome_browser_id: AtomicI32,
 }
 
 impl Default for CefState {
@@ -230,6 +234,7 @@ impl Default for CefState {
             shields: Mutex::new(std::collections::HashMap::new()),
             lifecycle: LifecycleCounters::default(),
             next_request_id: AtomicU64::new(1),
+            welcome_browser_id: AtomicI32::new(0),
         }
     }
 }

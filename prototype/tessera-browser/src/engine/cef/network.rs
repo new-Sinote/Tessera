@@ -11,7 +11,7 @@ use cef::{
 
 use crate::engine::{ProtocolConsentEvent, UiWaker};
 
-use super::request::request_probe_enabled;
+use super::request::{request_probe_enabled, url_scheme};
 
 use super::userfree_to_string;
 
@@ -381,6 +381,7 @@ wrap_resource_request_handler! {
         is_navigation: bool,
         request_initiator: String,
         is_private: bool,
+        is_welcome: bool,
         waker: UiWaker,
         state: Arc<crate::engine::cef_state::CefState>,
     }
@@ -393,6 +394,19 @@ wrap_resource_request_handler! {
             request: Option<&mut Request>,
             allow_os_execution: Option<&mut ::std::os::raw::c_int>,
         ) {
+            let url = request
+                .as_ref()
+                .map(|r| userfree_to_string(&r.url()))
+                .unwrap_or_default();
+            // Welcome scheme (verified live): CEF routes the welcome
+            // browser's own tessera:// main navigation through this
+            // callback, and denying OS execution here stops the renderer
+            // committing the document. The welcome browser's scheme is
+            // handled in-process by our factory — leave CEF's default.
+            // Any other browser reaching for tessera:// is denied below.
+            if url_scheme(&url) == "tessera" && self.is_welcome {
+                return;
+            }
             // S6: a page wants to hand off to an OS app. Never allow
             // silently — deny first, then let the shell prompt with
             // the exact URL + target app; only an explicit user
@@ -400,10 +414,6 @@ wrap_resource_request_handler! {
             if let Some(allow) = allow_os_execution {
                 *allow = 0;
             }
-            let url = request
-                .as_ref()
-                .map(|r| userfree_to_string(&r.url()))
-                .unwrap_or_default();
             let scheme = crate::core::protocol::scheme_of(&url);
             if crate::core::protocol::scheme_offerable(&scheme) {
                 let command = crate::core::protocol::target_command(&scheme);
@@ -464,6 +474,18 @@ wrap_resource_request_handler! {
             let url = userfree_to_string(&request.url());
             if url.is_empty() {
                 return ReturnValue::CONTINUE;
+            }
+            // Welcome scheme gate (spec §Bridge layer 2): `tessera://`
+            // requests exist only inside the welcome browser; any regular
+            // tab reaching for them (fetch, img, iframe) is cancelled.
+            // The welcome browser's own requests pass straight through to
+            // the scheme factory (no referrer/adblock mangling).
+            if url_scheme(&url) == "tessera" {
+                return if self.is_welcome {
+                    ReturnValue::CONTINUE
+                } else {
+                    ReturnValue::CANCEL
+                };
             }
             // F4: per-site Shields relaxations for this request's
             // first-party (referrer/initiator) host. Private tabs

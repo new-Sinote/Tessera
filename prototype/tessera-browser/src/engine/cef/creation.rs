@@ -23,14 +23,14 @@ pub(super) fn create_browser(
     url: &str,
     waker: &UiWaker,
 ) {
-    let (is_private, space_key) = {
+    let (is_private, space_key, is_welcome) = {
         let state = lock_state(shared);
         // Load errors must not block (re)creation of a not-yet-created
         // browser; creation failures live in create_error instead.
         if state.closed || state.created || state.hwnd.is_some() {
             return;
         }
-        (state.private, state.space_key.clone())
+        (state.private, state.space_key.clone(), state.welcome)
     };
 
     let runtime = RuntimeStyle::ALLOY;
@@ -59,7 +59,17 @@ pub(super) fn create_browser(
         Arc::clone(state),
     );
     let url_string = CefString::from(url);
-    let browser_settings = BrowserSettings::default();
+    // Welcome browser: opaque GPUI card ground (0xFF1F1F1F) so the first
+    // frame matches the page card instead of flashing white. Verified
+    // field in pinned cef 158.1.1: `BrowserSettings.background_color: u32`.
+    let browser_settings = if is_welcome {
+        BrowserSettings {
+            background_color: 0xFF1F_1F1F,
+            ..Default::default()
+        }
+    } else {
+        BrowserSettings::default()
+    };
     // F1/R4d context choice: private overrides everything (ephemeral);
     // a non-legacy Space gets its persistent per-Space context keyed by
     // stable Space id; the legacy Space (id 0 sentinel / unknown) uses

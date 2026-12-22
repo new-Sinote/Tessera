@@ -43,7 +43,14 @@ pub fn preflight() -> Option<i32> {
     }
     pin_api_version();
     let args = Args::new();
-    let code = execute_process(Some(args.as_main_args()), None, sandbox_info());
+    // Custom schemes must register in EVERY process (cef_app_capi.h:
+    // "called on the main thread for each process"); passing None here
+    // left renderer helpers unaware of tessera:// and they refused to
+    // commit its navigations. The app's state is unused in helpers.
+    let mut app = CefHostApp::new(std::sync::Arc::new(
+        crate::engine::cef_state::CefState::default(),
+    ));
+    let code = execute_process(Some(args.as_main_args()), Some(&mut app), sandbox_info());
     if code >= 0 {
         Some(code)
     } else {
@@ -96,7 +103,9 @@ pub fn devtools_enabled() -> bool {
     })
 }
 
-pub(super) fn ensure_initialized(state: &crate::engine::cef_state::CefState) -> Result<(), String> {
+pub(super) fn ensure_initialized(
+    state: &std::sync::Arc<crate::engine::cef_state::CefState>,
+) -> Result<(), String> {
     let result = INIT.get_or_init(|| {
         pin_api_version();
         let cache_dir = cef_cache_dir();
@@ -129,7 +138,7 @@ pub(super) fn ensure_initialized(state: &crate::engine::cef_state::CefState) -> 
         };
 
         let args = Args::new();
-        let mut app = CefHostApp::new();
+        let mut app = CefHostApp::new(std::sync::Arc::clone(state));
         let code = initialize(
             Some(args.as_main_args()),
             Some(&settings),

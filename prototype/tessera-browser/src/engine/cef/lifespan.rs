@@ -13,7 +13,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use super::downloads::remove_zero_byte_reserved;
 use super::permission::PermissionCallback;
 use super::popup::popup_probe_enabled;
-use super::{apply_tab_window, lock_state, same_url, CefClient, SharedState, UiWaker, BROWSERS};
+use super::{
+    apply_tab_window, lock_state, same_url, CefClient, SharedState, UiWaker, BROWSERS,
+    WELCOME_TAB_ID,
+};
 
 wrap_life_span_handler! {
     pub(super) struct CefLifeSpanHandler {
@@ -183,6 +186,13 @@ wrap_life_span_handler! {
                 self.waker.engine_wake();
                 return;
             };
+            if self.tab_id == WELCOME_TAB_ID {
+                // Recorded before any load dispatch so the scheme factory
+                // gate can recognize the welcome browser's requests.
+                self.state
+                    .welcome_browser_id
+                    .store(browser.identifier(), Ordering::Release);
+            }
             let Some(host) = browser.host() else {
                 // A browser object exists but has no host (contract-
                 // violating CEF path). Register it anyway and treat the
@@ -308,6 +318,9 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            if self.tab_id == WELCOME_TAB_ID {
+                self.state.welcome_browser_id.store(0, Ordering::Release);
+            }
             let closed_by_shell = lock_state(&self.shared).closed;
             // A popup page that closed itself must stay closed: keep its
             // registered shared state as a tombstone (closed=true below) so

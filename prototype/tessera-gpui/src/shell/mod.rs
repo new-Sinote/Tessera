@@ -3886,6 +3886,25 @@ impl BrowserShell {
         if let Some(engine) = self.engine.as_mut() {
             engine.sync_space_keys(&keys);
             engine.reconcile(&valid_tabs, active_ref, &panes);
+            // TEMP spike (Task 1): with TESSERA_WELCOME_SPIKE=1, show the
+            // engine's dedicated welcome browser over the page area so
+            // tessera://welcome can be live-checked before Task 4 wires
+            // real welcome state. Default off; removed by Task 4.
+            static WELCOME_SPIKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let spike = *WELCOME_SPIKE
+                .get_or_init(|| std::env::var("TESSERA_WELCOME_SPIKE").as_deref() == Ok("1"));
+            if spike {
+                if let Some(bounds) = self.content_bounds {
+                    let scale = f64::from(self.window_scale_factor.max(0.01));
+                    let physical = (
+                        (bounds.origin.x.to_f64() * scale).round() as i32,
+                        (bounds.origin.y.to_f64() * scale).round() as i32,
+                        (bounds.size.width.to_f64() * scale).round() as i32,
+                        (bounds.size.height.to_f64() * scale).round() as i32,
+                    );
+                    engine.create_welcome_browser(physical);
+                }
+            }
         }
     }
 

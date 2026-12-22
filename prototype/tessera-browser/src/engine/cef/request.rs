@@ -306,7 +306,10 @@ wrap_request_handler! {
             // the only thing standing between a page and a silent OS
             // launch). The other callbacks no-op when their feature
             // is off (adblock check / cookie filter both guard).
-            let is_private = lock_state(&self.shared).private;
+            let (is_private, is_welcome) = {
+                let state = lock_state(&self.shared);
+                (state.private, state.welcome)
+            };
             Some(CefResourceRequestHandler::new(
                 self.tab_id,
                 is_navigation != 0,
@@ -314,6 +317,7 @@ wrap_request_handler! {
                     .map(CefString::to_string)
                     .unwrap_or_default(),
                 is_private,
+                is_welcome,
                 self.waker.clone(),
                 Arc::clone(&self.state),
             ))
@@ -340,7 +344,17 @@ wrap_request_handler! {
                 .map(|request| userfree_to_string(&request.url()))
                 .unwrap_or_default();
             let scheme = url_scheme(&url);
-            let allowed = browse_scheme_allowed(&scheme);
+            // Welcome exception (spec §Bridge layer 1): only the exact
+            // tessera://welcome main-frame navigation, only from the
+            // browser flagged welcome at creation. Every other browser
+            // navigating there is cancelled below like any bad scheme.
+            let welcome_ok = scheme == "tessera"
+                && super::scheme::welcome_browse_allowed(
+                    &url,
+                    frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
+                    lock_state(&self.shared).welcome,
+                );
+            let allowed = browse_scheme_allowed(&scheme) || welcome_ok;
             // F8: a host whose certificate was refused earlier this
             // session never reaches Chromium again — cancel here and
             // show the typed TLS error page. Never silently continued,

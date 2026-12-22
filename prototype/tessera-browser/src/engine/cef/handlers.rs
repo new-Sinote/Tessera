@@ -15,12 +15,12 @@ use cef::{
     ImplDisplayHandler, ImplDownloadImageCallback, ImplDragData, ImplDragHandler, ImplFindHandler,
     ImplFocusHandler, ImplFrame, ImplImage, ImplKeyboardHandler, ImplLoadHandler,
     ImplMediaAccessCallback, ImplMenuModel, ImplPrintHandler, ImplRunContextMenuCallback,
-    JsdialogHandler, KeyEvent, KeyEventType, KeyboardHandler, LifeSpanHandler, LoadHandler,
-    MenuModel, PermissionHandler, PrintHandler, Rect, RequestHandler, RunContextMenuCallback,
-    TransitionType, WrapApp, WrapAudioHandler, WrapBrowserProcessHandler, WrapClient,
-    WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapDownloadImageCallback,
-    WrapDragHandler, WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler,
-    WrapPrintHandler,
+    ImplSchemeRegistrar, JsdialogHandler, KeyEvent, KeyEventType, KeyboardHandler, LifeSpanHandler,
+    LoadHandler, MenuModel, PermissionHandler, PrintHandler, Rect, RequestHandler,
+    RunContextMenuCallback, SchemeOptions, SchemeRegistrar, TransitionType, WrapApp,
+    WrapAudioHandler, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
+    WrapDialogHandler, WrapDisplayHandler, WrapDownloadImageCallback, WrapDragHandler,
+    WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
 };
 
 use crate::engine::cef_state::CefState;
@@ -907,9 +907,27 @@ wrap_drag_handler! {
 }
 
 wrap_app! {
-    pub(super) struct CefHostApp;
+    pub(super) struct CefHostApp {
+        state: Arc<CefState>,
+    }
 
     impl App {
+        /// Register the `tessera` custom scheme before init completes
+        /// (CEF invokes this while initializing; verified shape in
+        /// pinned cef 158.1.1: `add_custom_scheme(name, options: i32)`).
+        /// STANDARD gives host/path URL semantics, SECURE treats it like
+        /// https, DISPLAY_ISOLATED keeps other origins from displaying
+        /// it, FETCH_ENABLED allows the page's same-origin action fetch.
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            let options = SchemeOptions::STANDARD.get_raw()
+                | SchemeOptions::SECURE.get_raw()
+                | SchemeOptions::DISPLAY_ISOLATED.get_raw()
+                | SchemeOptions::FETCH_ENABLED.get_raw();
+            if let Some(registrar) = registrar {
+                registrar.add_custom_scheme(Some(&CefString::from("tessera")), options);
+            }
+        }
+
         /// Phase 6D: low-RAM/fast-startup baseline switches are
         /// appended for the browser process on every launch:
         /// `--disable-extensions` (no extension runtime exists),
@@ -964,13 +982,25 @@ wrap_app! {
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(CefBrowserProcessHandler::new())
+            Some(CefBrowserProcessHandler::new(Arc::clone(&self.state)))
         }
     }
 }
 
 wrap_browser_process_handler! {
-    pub(super) struct CefBrowserProcessHandler;
+    pub(super) struct CefBrowserProcessHandler {
+        state: Arc<CefState>,
+    }
 
-    impl BrowserProcessHandler {}
+    impl BrowserProcessHandler {
+        /// UI thread, after init, before browsers exist: register the
+        /// `tessera://welcome` factory here (verified pinned shape:
+        /// `register_scheme_handler_factory(scheme, domain, factory)`).
+        fn on_context_initialized(&self) {
+            let registered = super::scheme::register_welcome_factory(&self.state);
+            if registered == 0 {
+                eprintln!("tessera: tessera scheme factory registration failed");
+            }
+        }
+    }
 }
