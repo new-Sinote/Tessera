@@ -274,6 +274,20 @@ impl CefState {
         queue.push_back(action);
         true
     }
+
+    /// Clear the recorded welcome browser id only when the closing
+    /// browser is the recorded one (Task 4 ruling 6). A stale close
+    /// from a superseded welcome browser must not evict a newer
+    /// welcome browser's id. Returns whether the id was cleared.
+    pub(crate) fn clear_welcome_browser_id(&self, closing_id: i32) -> bool {
+        use std::sync::atomic::Ordering;
+        if closing_id == 0 {
+            return false;
+        }
+        self.welcome_browser_id
+            .compare_exchange(closing_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +305,27 @@ mod tests {
         assert_eq!(first.next_request_id.fetch_add(1, Ordering::Relaxed), 1);
         assert_eq!(first.next_request_id.fetch_add(1, Ordering::Relaxed), 2);
         assert_eq!(second.next_request_id.fetch_add(1, Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn welcome_browser_id_compare_clears_only_for_closing_browser() {
+        // Task 4 ruling (Task 1 lifecycle hardening): on_before_close
+        // clears the recorded welcome id only when the closing
+        // browser is the recorded one — a stale close must not evict
+        // a newer welcome browser.
+        let state = CefState::default();
+        state.welcome_browser_id.store(7, Ordering::Release);
+        assert!(
+            !state.clear_welcome_browser_id(9),
+            "a different browser closing must not clear"
+        );
+        assert_eq!(state.welcome_browser_id.load(Ordering::Acquire), 7);
+        assert!(state.clear_welcome_browser_id(7), "owner close clears");
+        assert_eq!(state.welcome_browser_id.load(Ordering::Acquire), 0);
+        assert!(
+            !state.clear_welcome_browser_id(7),
+            "clearing an already-empty id is a no-op"
+        );
     }
 
     #[test]

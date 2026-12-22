@@ -1871,7 +1871,14 @@ impl BrowserShell {
                     .child({
                         let fg = theme.foreground;
                         let muted_fg = theme.muted_foreground;
-                        if self.welcome.is_some() {
+                        // Task 4: while the engine welcome browser is
+                        // the active page surface it owns this rect
+                        // (native child HWND paints above GPUI), so
+                        // render nothing here; the GPUI overlay is
+                        // the load-failure fallback only.
+                        if self.use_welcome_browser_pane() {
+                            div().size_full().into_any_element()
+                        } else if self.welcome.is_some() {
                             self.render_welcome_page(cx).into_any_element()
                         } else {
                             match self.internal_page(self.session.active_url(), cx) {

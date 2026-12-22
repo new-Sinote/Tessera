@@ -767,6 +767,13 @@
     el("nextBtn").classList.toggle("is-hidden", step === 0 || step === 7);
     el("nextBtn").textContent = step === 6 ? "Finish"
       : step === 1 && DETECTED.length === 0 ? "Fresh start" : "Continue";
+    // Task 4 ruling 4: entering the preset step previews the checked
+    // preset immediately, so Finish-without-click persists the choice
+    // the user saw (the checked default) rather than only a click.
+    if (step === 4) {
+      var pickedPreset = checkedName("preset");
+      if (pickedPreset) notifyHost("preview_preset", { preset: pickedPreset });
+    }
     if (step === 7) renderSummary();
   }
   function advance() {

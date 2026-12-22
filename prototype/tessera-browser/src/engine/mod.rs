@@ -580,6 +580,19 @@ impl Engine {
         self.inner.welcome_browser_exists()
     }
 
+    /// Whether the welcome browser recorded a load/creation failure
+    /// the shell has not consumed (spec: load failure falls back to
+    /// the GPUI overlay).
+    pub fn welcome_load_failed(&self) -> bool {
+        self.inner.welcome_load_failed()
+    }
+
+    /// Consume the welcome load-failure flag (returns `true` once per
+    /// failure so the shell toasts exactly once).
+    pub fn take_welcome_load_failure(&mut self) -> bool {
+        self.inner.take_welcome_load_failure()
+    }
+
     pub fn sync_active_view(&mut self) -> Option<ActiveViewState> {
         self.inner.sync_active_view()
     }

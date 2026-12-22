@@ -157,7 +157,12 @@ pub(super) fn probe_log_target(url: &str, route: &SchemeRoute) -> String {
     let path = url::Url::parse(url)
         .map(|parsed| parsed.path().to_owned())
         .unwrap_or_default();
+    // Task 4 ruling 1: an unparseable URL must fail closed — if the
+    // raw string contains the action prefix, redact regardless of
+    // parse success.
+    let raw_action_shape = url.contains(crate::core::welcome_action::WELCOME_ACTION_PATH_PREFIX);
     if crate::core::welcome_action::welcome_action_path(&path)
+        || raw_action_shape
         || matches!(route, SchemeRoute::Action { .. })
     {
         "<redacted welcome action>".to_owned()
@@ -724,6 +729,48 @@ mod tests {
         assert!(
             !unclassified.contains("secret"),
             "unclassified action path leaked: {unclassified}"
+        );
+    }
+
+    #[test]
+    fn probe_log_target_redacts_unparseable_action_urls() {
+        use super::probe_log_target;
+        // Task 4 ruling: URL parsing failure must fail closed — a raw
+        // URL containing the action prefix redacts even when `url`
+        // cannot parse (bad host, relative string).
+        for raw in [
+            "http://exa mple.com/action/skip?preset=calm",
+            "/action/preview_preset?preset=calm",
+        ] {
+            let target = probe_log_target(raw, &SchemeRoute::NotFound);
+            assert!(
+                !target.contains("preset") && !target.contains("calm"),
+                "unparseable action URL leaked: {raw} -> {target}"
+            );
+        }
+        // Unparseable non-action URLs still log in full (dev probe).
+        let plain = probe_log_target("not a url at all", &SchemeRoute::NotFound);
+        assert_eq!(plain, "not a url at all");
+    }
+
+    #[test]
+    fn shipped_page_emits_checked_preset_on_preset_step_entry() {
+        // Task 4 ruling: entering the preset step emits the checked
+        // preset default so Finish-without-click persists the choice
+        // the user actually saw (Balanced on first entry), not only
+        // the snapshot on a re-run.
+        let html = super::WELCOME_HTML;
+        let anchor = html
+            .find("step === 4")
+            .expect("step machine must special-case the preset step");
+        let window = &html[anchor..(anchor + 220).min(html.len())];
+        assert!(
+            window.contains("preview_preset"),
+            "preset-step entry must emit preview_preset near the step gate: {window}"
+        );
+        assert!(
+            window.contains("checkedName(\"preset\")"),
+            "the emitted preset must be the checked radio, not a constant: {window}"
         );
     }
 

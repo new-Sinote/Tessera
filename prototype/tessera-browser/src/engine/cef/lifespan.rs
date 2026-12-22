@@ -317,9 +317,16 @@ wrap_life_span_handler! {
             1
         }
 
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
             if self.tab_id == WELCOME_TAB_ID {
-                self.state.welcome_browser_id.store(0, Ordering::Release);
+                // Compare-clear (ruling 6): only the recorded welcome
+                // browser's own close clears the id; a stale close
+                // must not evict a newer welcome browser.
+                let closing_id = browser
+                    .as_ref()
+                    .map(|b| b.identifier())
+                    .unwrap_or(0);
+                let _ = self.state.clear_welcome_browser_id(closing_id);
             }
             let closed_by_shell = lock_state(&self.shared).closed;
             // A popup page that closed itself must stay closed: keep its

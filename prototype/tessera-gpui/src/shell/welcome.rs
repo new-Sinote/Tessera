@@ -94,6 +94,11 @@ impl BrowserShell {
     pub(super) fn open_welcome_rerun(&mut self) {
         self.welcome = Some(WelcomeState::new());
         self.welcome_preview = Some(WelcomePreview::new(self.settings.clone()));
+        self.welcome_failed = false;
+        self.welcome_browser_requested = None;
+        // Task 4: show the dedicated browser (reconcile requests it
+        // at the measured rect on the next frame).
+        self.reconcile_engine();
     }
 
     /// Removes tabs created during live preview (Essentials pinning;
@@ -119,6 +124,8 @@ impl BrowserShell {
             self.remove_preview_created_tabs(preview.created_tab_ids);
         }
         self.welcome = None;
+        self.welcome_failed = false;
+        self.destroy_welcome_browser_if_any();
         self.sync_engine_privacy_switches();
         self.reconcile_engine();
         self.sync_engine_host_focus();
@@ -178,6 +185,8 @@ impl BrowserShell {
         }
         self.welcome = None;
         self.welcome_preview = None;
+        self.welcome_failed = false;
+        self.destroy_welcome_browser_if_any();
         self.sync_engine_privacy_switches();
         self.sync_engine_host_focus();
         let now = now_ms();
@@ -217,16 +226,33 @@ impl BrowserShell {
                     if let Err(err) = self.complete_welcome_preview() {
                         self.show_toast(format!("Welcome choice not saved: {err}"));
                     }
+                    // Ruling 3: terminal — stop draining this batch.
+                    break;
                 }
-                WelcomeAction::OpenNewTab => match self.complete_welcome_preview() {
-                    Ok(_) => {
+                WelcomeAction::OpenNewTab => {
+                    // Ruling 2: after a successful Complete the choice
+                    // is saved; short-circuit without re-persisting so
+                    // a transient disk failure cannot suppress the tab.
+                    let already_done =
+                        self.welcome_preview.is_none() && self.settings.welcome_completed;
+                    if already_done {
                         self.new_tab();
+                    } else {
+                        match self.complete_welcome_preview() {
+                            Ok(_) => {
+                                self.new_tab();
+                            }
+                            Err(err) => {
+                                self.show_toast(format!("Welcome choice not saved: {err}"));
+                            }
+                        }
                     }
-                    Err(err) => {
-                        self.show_toast(format!("Welcome choice not saved: {err}"));
-                    }
-                },
-                WelcomeAction::Skip => self.abandon_welcome(),
+                    break;
+                }
+                WelcomeAction::Skip => {
+                    self.abandon_welcome();
+                    break;
+                }
                 WelcomeAction::ResetPreview => self.reset_welcome_preview(),
             }
         }
@@ -281,6 +307,8 @@ impl BrowserShell {
         }
         self.welcome = None;
         self.welcome_preview = None;
+        self.welcome_failed = false;
+        self.destroy_welcome_browser_if_any();
         self.sync_engine_privacy_switches();
         self.sync_engine_host_focus();
         let now = now_ms();

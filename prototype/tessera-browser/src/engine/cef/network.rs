@@ -404,7 +404,9 @@ wrap_resource_request_handler! {
             // committing the document. The welcome browser's scheme is
             // handled in-process by our factory — leave CEF's default.
             // Any other browser reaching for tessera:// is denied below.
-            if url_scheme(&url) == "tessera" && self.is_welcome {
+            if url_scheme(&url) == crate::core::welcome_action::WELCOME_SCHEME
+                && self.is_welcome
+            {
                 return;
             }
             // S6: a page wants to hand off to an OS app. Never allow
@@ -484,7 +486,7 @@ wrap_resource_request_handler! {
             // here, before the factory ever sees it. Other welcome
             // requests (document, fonts, favicons) pass straight through
             // to the scheme factory (no referrer/adblock mangling).
-            if url_scheme(&url) == "tessera" {
+            if url_scheme(&url) == crate::core::welcome_action::WELCOME_SCHEME {
                 if !self.is_welcome {
                     return ReturnValue::CANCEL;
                 }

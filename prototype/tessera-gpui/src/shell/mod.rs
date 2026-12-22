@@ -986,6 +986,16 @@ pub struct BrowserShell {
     /// snapshot in memory only; restored on skip/reset, dropped on
     /// complete.
     welcome_preview: Option<welcome::WelcomePreview>,
+    /// Task 4: dedicated welcome browser requested at this physical
+    /// page rect. `Some` = the exactly-once create request has been
+    /// issued for that rect; cleared on destroy/failure so a later
+    /// frame can retry. The dedicated pane is shown while welcome is
+    /// open and this request is outstanding (see
+    /// `use_welcome_browser_pane`).
+    welcome_browser_requested: Option<(i32, i32, i32, i32)>,
+    /// Task 4: welcome browser load/creation failed; the GPUI
+    /// overlay is the fallback surface. Set once per failure wake.
+    welcome_failed: bool,
     /// Step 5: Feature Catalog search query + input entity.
     catalog_query: String,
     catalog_input: Option<Entity<InputState>>,
@@ -1244,6 +1254,8 @@ impl BrowserShell {
             settings_section: SettingsSection::Appearance,
             welcome: None,
             welcome_preview: None,
+            welcome_browser_requested: None,
+            welcome_failed: false,
             catalog_query: String::new(),
             catalog_input: Some(catalog_input.clone()),
             _catalog_subscription: Some(catalog_subscription),
@@ -1322,6 +1334,8 @@ impl BrowserShell {
             settings_section: SettingsSection::Appearance,
             welcome: None,
             welcome_preview: None,
+            welcome_browser_requested: None,
+            welcome_failed: false,
             catalog_query: String::new(),
             catalog_input: None,
             _catalog_subscription: None,
@@ -2238,6 +2252,19 @@ impl BrowserShell {
             UserEvent::EngineWake => {
                 if let Some(engine) = &mut self.engine {
                     engine.on_engine_wake();
+                }
+                // Task 4: a welcome load/creation failure wakes here;
+                // latch the GPUI fallback (toast once) before the
+                // action drain so terminal actions in the same wake
+                // still route with correct state.
+                if self.welcome.is_some() && !self.welcome_failed {
+                    let failed = self
+                        .engine
+                        .as_mut()
+                        .is_some_and(|e| e.take_welcome_load_failure());
+                    if failed {
+                        self.note_welcome_load_failed("welcome load failed");
+                    }
                 }
                 // Bridge actions drain before sync_from_engine, which
                 // early-returns while an internal page is active (the
@@ -3896,8 +3923,114 @@ impl BrowserShell {
             .collect()
     }
 
+    /// The dedicated welcome browser is the page surface while
+    /// welcome is open (Task 4), unless it load-failed (GPUI
+    /// fallback) or no welcome request is outstanding. The
+    /// requested check subsumes the engine-present check live (a
+    /// request is only recorded through `reconcile_engine`, which
+    /// no-ops without an engine), and engineless test shells fall
+    /// back to the overlay as they should.
+    pub(super) fn use_welcome_browser_pane(&self) -> bool {
+        self.welcome.is_some() && !self.welcome_failed && self.welcome_browser_requested.is_some()
+    }
+
     /// Posts session state to the engine. A no-op while the engine is
     /// unwired (Task 3); the call shape is final for Task 4.
+
+    /// Physical page rect for the welcome browser from the measured
+    /// content bounds (same plumbing as `single_pane`, letterboxed).
+    fn welcome_physical_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let bounds = self.content_bounds?;
+        let scale = f64::from(self.window_scale_factor.max(0.01));
+        let physical = (
+            (bounds.origin.x.to_f64() * scale).round() as i32,
+            (bounds.origin.y.to_f64() * scale).round() as i32,
+            (bounds.size.width.to_f64() * scale).round() as i32,
+            (bounds.size.height.to_f64() * scale).round() as i32,
+        );
+        Some(self.letterboxed(physical))
+    }
+
+    /// Out standing exactly-once welcome-browser request (diagnostic
+    /// seam for tests; the reconcile path consumes it).
+    #[cfg(test)]
+    pub(super) fn outstanding_welcome_request(&self) -> Option<(i32, i32, i32, i32)> {
+        self.welcome_browser_requested
+    }
+
+    /// Request the welcome browser at the current measured rect.
+    /// Returns the rect when this call newly requested it (first-run
+    /// state exists before the initial reconcile, so the browser is
+    /// created before any restored web tab loads); `None` when the
+    /// request is already outstanding at this rect or welcome is
+    /// closed/failed. Exactly once per rect.
+    pub(super) fn welcome_browser_request(&mut self) -> Option<(i32, i32, i32, i32)> {
+        if self.welcome.is_none() || self.welcome_failed {
+            return None;
+        }
+        let rect = self.welcome_physical_rect()?;
+        if self.welcome_browser_requested == Some(rect) {
+            return None;
+        }
+        self.welcome_browser_requested = Some(rect);
+        Some(rect)
+    }
+
+    /// The engine refused welcome creation at issue time: clear the
+    /// outstanding request so the next frame retries. The failed
+    /// flag is NOT latched here — a refusal (queue-full/shutting
+    /// down probe) is transient, unlike a load failure, which is
+    /// permanent for this welcome open (`note_welcome_load_failed`).
+    /// While clearing, the pane predicate reads "not requested" and
+    /// the GPUI overlay covers until the retry lands.
+    pub(super) fn note_welcome_browser_failed_create(&mut self) {
+        self.welcome_browser_requested = None;
+    }
+
+    /// Record a welcome load failure (engine wake): set the fallback
+    /// flag and toast once. The welcome state itself stays open so
+    /// the GPUI overlay's Skip/Complete work unchanged.
+    pub(super) fn note_welcome_load_failed(&mut self, _detail: &str) {
+        if self.welcome_failed {
+            return;
+        }
+        self.welcome_failed = true;
+        self.welcome_browser_requested = None;
+        self.show_toast(
+            "Welcome page could not load — showing the setup guide instead.".to_owned(),
+        );
+    }
+
+    /// Destroy the dedicated welcome browser via the engine close
+    /// task and clear the request bookkeeping. Called on every
+    /// welcome exit path (complete/skip/open-new-tab/fallback).
+    pub(super) fn destroy_welcome_browser_if_any(&mut self) {
+        self.welcome_browser_requested = None;
+        if let Some(engine) = &mut self.engine {
+            engine.destroy_welcome_browser();
+        }
+    }
+
+    /// Poll the engine welcome load-failure flag (render-frame
+    /// fail-safe twin of the wake-path latch): first matching frame
+    /// latches the GPUI fallback and toasts once. Returns whether
+    /// the fallback was just latched.
+    pub(super) fn poll_welcome_load_failure(&mut self) -> bool {
+        if self.welcome.is_none() || self.welcome_failed {
+            return false;
+        }
+        let failed = self
+            .engine
+            .as_mut()
+            .is_some_and(|e| e.take_welcome_load_failure());
+        if failed {
+            self.note_welcome_load_failed("welcome load failed");
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn reconcile_engine(&mut self) {
         let (valid_tabs, active, panes) = self.reconcile_inputs();
         let active_ref = active.as_ref().map(|(id, url)| (*id, url.as_str()));
@@ -3907,28 +4040,30 @@ impl BrowserShell {
             return;
         }
         let keys = self.space_key_sync_pairs();
+        // Task 4: while welcome is open (and not load-failed), the
+        // dedicated welcome browser owns the page rect. Request it
+        // exactly once per rect; a refusal clears the request so a
+        // later frame retries, and the GPUI overlay covers in the
+        // meantime. Requested BEFORE the tab reconcile so the
+        // welcome browser exists before any restored web tab loads
+        // (first-run: no surprising network on welcome).
+        let welcome_rect = if self.welcome.is_some() && !self.welcome_failed {
+            self.welcome_browser_request()
+        } else {
+            None
+        };
+        let mut create_refused = false;
         if let Some(engine) = self.engine.as_mut() {
             engine.sync_space_keys(&keys);
             engine.reconcile(&valid_tabs, active_ref, &panes);
-            // TEMP spike (Task 1): with TESSERA_WELCOME_SPIKE=1, show the
-            // engine's dedicated welcome browser over the page area so
-            // tessera://welcome can be live-checked before Task 4 wires
-            // real welcome state. Default off; removed by Task 4.
-            static WELCOME_SPIKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let spike = *WELCOME_SPIKE
-                .get_or_init(|| std::env::var("TESSERA_WELCOME_SPIKE").as_deref() == Ok("1"));
-            if spike {
-                if let Some(bounds) = self.content_bounds {
-                    let scale = f64::from(self.window_scale_factor.max(0.01));
-                    let physical = (
-                        (bounds.origin.x.to_f64() * scale).round() as i32,
-                        (bounds.origin.y.to_f64() * scale).round() as i32,
-                        (bounds.size.width.to_f64() * scale).round() as i32,
-                        (bounds.size.height.to_f64() * scale).round() as i32,
-                    );
-                    engine.create_welcome_browser(physical);
-                }
+            if let Some(rect) = welcome_rect {
+                create_refused = !engine.create_welcome_browser(rect);
             }
+        }
+        if create_refused {
+            // Creation refused (shutting down / queue failed): clear
+            // the outstanding request and fall back to the overlay.
+            self.note_welcome_browser_failed_create();
         }
     }
 
@@ -4010,6 +4145,13 @@ impl Render for BrowserShell {
         self.window_scale_factor = window.scale_factor();
         if let Some(notice) = self.storage_notice.take() {
             self.show_toast(notice);
+        }
+        // Task 4: welcome load-failure latch runs every frame so a
+        // failed welcome load can never sit as a blank pane even if
+        // its wake was missed (the wake path latches first when it
+        // arrives; this is the fail-safe).
+        if self.poll_welcome_load_failure() {
+            cx.notify();
         }
         self.flush_session_if_due();
         // Per-frame engine→session sync (Orbit `render_open` syncs
@@ -4961,6 +5103,146 @@ mod tests {
                 .any(|t| t.contains("Welcome choice not saved")),
             "failure is explained by toast: {:?}",
             shell.toasts
+        );
+        cleanup_welcome_dir(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_first_run_requests_browser_once_before_reconcile() {
+        // Task 4: with the first-run predicate true, the shell must
+        // record the welcome-browser request (exactly once per rect)
+        // BEFORE any reconcile could load a restored web tab, and the
+        // dedicated-pane predicate must hold while it is active.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.content_bounds = Some(Bounds {
+            origin: gpui_kit::Point {
+                x: px(10.0),
+                y: px(20.0),
+            },
+            size: gpui_kit::Size {
+                width: px(100.0),
+                height: px(200.0),
+            },
+        });
+        shell.window_scale_factor = 1.5;
+        shell.welcome = Some(super::welcome::WelcomeState::new());
+        shell.welcome_preview = Some(super::welcome::WelcomePreview::new(shell.settings.clone()));
+        assert!(
+            shell.welcome_browser_request().is_some(),
+            "first-run state requests the welcome browser"
+        );
+        assert_eq!(
+            shell.outstanding_welcome_request(),
+            Some((15, 30, 150, 300)),
+            "physical rect from the measured page bounds"
+        );
+        assert!(
+            shell.use_welcome_browser_pane(),
+            "engine welcome active -> dedicated pane, not the GPUI overlay"
+        );
+        shell.note_welcome_browser_failed_create();
+        assert!(
+            !shell.use_welcome_browser_pane(),
+            "creation failure falls back to the GPUI overlay"
+        );
+        assert!(
+            shell.outstanding_welcome_request().is_none(),
+            "failed create clears the outstanding request so a later frame retries"
+        );
+        // Exactly-once: repeated requests at the same rect do not
+        // re-request.
+        shell.content_bounds = Some(Bounds {
+            origin: gpui_kit::Point {
+                x: px(10.0),
+                y: px(20.0),
+            },
+            size: gpui_kit::Size {
+                width: px(100.0),
+                height: px(200.0),
+            },
+        });
+        let _ = shell.welcome_browser_request();
+        let again = shell.welcome_browser_request();
+        assert!(again.is_none(), "same rect requested exactly once");
+    }
+
+    #[test]
+    fn welcome_load_failure_wake_shows_gpui_overlay() {
+        // Load-failure wake -> fallback flag set, GPUI overlay shown,
+        // toast shown exactly once, welcome snapshot state preserved
+        // so Skip/Complete still work from the overlay.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_welcome_rerun();
+        shell.note_welcome_load_failed("ERR_FAILED");
+        assert!(shell.welcome_failed, "load failure sets the fallback flag");
+        assert!(
+            !shell.use_welcome_browser_pane(),
+            "fallback shows the GPUI overlay instead of a blank pane"
+        );
+        assert!(shell.welcome.is_some(), "GPUI overlay state stays open");
+        let failed_toasts = shell
+            .toasts
+            .iter()
+            .filter(|t| t.contains("Welcome page could not load"))
+            .count();
+        assert_eq!(failed_toasts, 1, "toast shown once: {:?}", shell.toasts);
+        shell.note_welcome_load_failed("ERR_FAILED");
+        let failed_toasts = shell
+            .toasts
+            .iter()
+            .filter(|t| t.contains("Welcome page could not load"))
+            .count();
+        assert_eq!(failed_toasts, 1, "repeated failure wakes stay silent");
+    }
+
+    #[test]
+    fn welcome_drain_stops_after_terminal_action() {
+        // Ruling 3: after a terminal Skip/Complete/OpenNewTab in the
+        // same batch, later actions must not run (the welcome is
+        // closed by then; a queued PreviewPreset would resurrect
+        // preview state over the restored snapshot).
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let snapshot = shell.settings.clone();
+        shell.open_welcome_rerun();
+        shell.handle_welcome_actions(vec![
+            WelcomeAction::Skip,
+            WelcomeAction::PreviewPreset("calm".to_owned()),
+        ]);
+        assert_eq!(
+            shell.settings, snapshot,
+            "actions after Skip in the same batch must not preview"
+        );
+        assert!(shell.welcome.is_none());
+    }
+
+    #[test]
+    fn welcome_open_new_tab_after_complete_short_circuits_persist(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Ruling 2: OpenNewTab after a successful Complete (no preview
+        // open, welcome_completed already true) must not re-persist —
+        // a transient disk failure must not suppress the new tab.
+        let (mut shell, path) = welcome_preview_shell("indulge", Settings::default())?;
+        shell.handle_welcome_actions(vec![WelcomeAction::PreviewPreset("calm".to_owned())]);
+        shell.handle_welcome_actions(vec![WelcomeAction::Complete]);
+        assert!(shell.settings.welcome_completed);
+        assert!(shell.welcome_preview.is_none());
+        let disk_after_complete = std::fs::read(&path)?;
+        // Make the settings file unwritable: a re-persist would fail.
+        let mut perms = std::fs::metadata(&path)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms)?;
+        let tabs_before = shell.session.total_tabs();
+        shell.handle_welcome_actions(vec![WelcomeAction::OpenNewTab]);
+        assert_eq!(
+            shell.session.total_tabs(),
+            tabs_before + 1,
+            "Indulge opens a tab without re-persisting"
+        );
+        assert_eq!(
+            std::fs::read(&path)?,
+            disk_after_complete,
+            "no re-persist happened on the short-circuit path"
         );
         cleanup_welcome_dir(&path);
         Ok(())

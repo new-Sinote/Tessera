@@ -371,6 +371,11 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _http_status_code: i32,
         ) {
+            // Task 4 ruling 7: the dedicated welcome browser never
+            // takes fingerprint/WebRTC load-end script injection —
+            // its page is first-party setup UI, not web content.
+            // Small gate on the shared handler via the welcome flag.
+            let is_welcome = lock_state(&self.shared).welcome;
             // F4/B2 (audit): inject the WebRTC UDP restriction at
             // load END (the new document exists) for EVERY frame —
             // subframes own their RTCPeerConnection. CEF offers no
@@ -378,28 +383,33 @@ wrap_load_handler! {
             // so load-end is the reliable point; pages creating
             // RTCPeerConnection before load-end still leak (known
             // residual, documented in CONTEXT).
-            if let Some(frame) = &frame {
-                let page_url = userfree_to_string(&frame.url());
-                let is_private = lock_state(&self.shared).private;
-                let allow_webrtc = !is_private && {
-                    let key = crate::core::shields::shields_host_key(&page_url);
-                    let guard = crate::engine::cef_state::lock(&self.state.shields);
-                    key.and_then(|k| guard.get(&k).copied())
-                        .is_some_and(|ov| ov.allow_webrtc)
-                };
-                if !allow_webrtc {
-                    frame.execute_java_script(
-                        Some(&CefString::from(super::network::WEBRTC_UDP_RESTRICT_SCRIPT)),
-                        None,
-                        0,
-                    );
+            if !is_welcome {
+                if let Some(frame) = &frame {
+                    let page_url = userfree_to_string(&frame.url());
+                    let is_private = lock_state(&self.shared).private;
+                    let allow_webrtc = !is_private && {
+                        let key = crate::core::shields::shields_host_key(&page_url);
+                        let guard = crate::engine::cef_state::lock(&self.state.shields);
+                        key.and_then(|k| guard.get(&k).copied())
+                            .is_some_and(|ov| ov.allow_webrtc)
+                    };
+                    if !allow_webrtc {
+                        frame.execute_java_script(
+                            Some(&CefString::from(
+                                super::network::WEBRTC_UDP_RESTRICT_SCRIPT,
+                            )),
+                            None,
+                            0,
+                        );
+                    }
                 }
             }
             // R6 fingerprinting reduction (best-effort, main frame):
             // narrow the most abused signals pages read without consent.
             // Canvas/WebGL *content* is left alone (breaking it breaks
             // legitimate graphics); we reduce identifying surface.
-            if block_fingerprinting_enabled()
+            if !is_welcome
+                && block_fingerprinting_enabled()
                 && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
             {
                 if let Some(frame) = &frame {

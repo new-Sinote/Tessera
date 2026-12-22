@@ -356,6 +356,45 @@ struct CefTab {
     shared: Arc<Mutex<SharedState>>,
 }
 
+/// Snapshot of the welcome entry fields the create decision needs.
+/// Pure; unit-tested without CEF (Task 4 ruling 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WelcomeEntry {
+    created: bool,
+    create_posted: bool,
+    bounds: Option<(i32, i32, i32, i32)>,
+    visible: bool,
+}
+
+/// What one `create_welcome_browser` call must do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WelcomeCreateAction {
+    /// Post (or re-post after a failed attempt) the creation task.
+    PostCreate,
+    /// Entry exists and creation is in flight or done: reposition only.
+    Reposition,
+}
+
+/// Decide the create call for the current entry state at `bounds`.
+/// A failed attempt (`created=false`, `create_posted=false`) re-posts
+/// so a later create call never falsely reports success (ruling 6).
+fn welcome_create_action(
+    entry: Option<&WelcomeEntry>,
+    _bounds: (i32, i32, i32, i32),
+) -> WelcomeCreateAction {
+    match entry {
+        None => WelcomeCreateAction::PostCreate,
+        Some(entry) if !entry.created && !entry.create_posted => WelcomeCreateAction::PostCreate,
+        Some(_) => WelcomeCreateAction::Reposition,
+    }
+}
+
+/// Shutdown `do_close` quota contribution: only a welcome browser CEF
+/// actually created counts (ruling 6; MISTAKES 45 quota discipline).
+fn welcome_shutdown_quota(tab_count: usize, welcome: Option<&WelcomeEntry>) -> usize {
+    tab_count + usize::from(welcome.is_some_and(|entry| entry.created))
+}
+
 /// Temporary download-probe logging switch (`TESSERA_DOWNLOAD_PROBE=1`).
 static DOWNLOAD_PROBE: OnceLock<bool> = OnceLock::new();
 
@@ -540,20 +579,68 @@ impl CefEngine {
             return false;
         }
         if let Some(welcome) = &self.welcome {
-            let (changed, created) = {
-                let mut state = lock_state(&welcome.shared);
-                if state.closed {
-                    return false;
+            let entry = {
+                let state = lock_state(&welcome.shared);
+                WelcomeEntry {
+                    created: state.created,
+                    create_posted: state.create_posted,
+                    bounds: state.bounds,
+                    visible: state.visible,
                 }
-                let changed = state.bounds != Some(bounds) || !state.visible;
-                state.bounds = Some(bounds);
-                state.visible = true;
-                (changed, state.created)
             };
-            if changed && created {
-                post_apply_task(WELCOME_TAB_ID, &welcome.shared);
+            match welcome_create_action(Some(&entry), bounds) {
+                WelcomeCreateAction::Reposition => {
+                    let (changed, created) = {
+                        let mut state = lock_state(&welcome.shared);
+                        if state.closed {
+                            return false;
+                        }
+                        let changed = state.bounds != Some(bounds) || !state.visible;
+                        let created = state.created;
+                        state.bounds = Some(bounds);
+                        state.visible = true;
+                        state.error_suspended = false;
+                        (changed, created)
+                    };
+                    if changed && created {
+                        post_apply_task(WELCOME_TAB_ID, &welcome.shared);
+                    }
+                    return true;
+                }
+                WelcomeCreateAction::PostCreate => {
+                    // A previous attempt failed to queue (or CEF never
+                    // created it): re-post creation now so this call
+                    // never falsely reports success (ruling 6). The
+                    // stale create_error is cleared first, mirroring
+                    // the tab retry path's bounded-retry gate.
+                    let mut state = lock_state(&welcome.shared);
+                    if state.closed {
+                        return false;
+                    }
+                    state.create_error = None;
+                    state.create_posted = true;
+                    state.bounds = Some(bounds);
+                    state.visible = true;
+                    state.error_suspended = false;
+                    drop(state);
+                    let mut task = CreateTabTask::new(
+                        WELCOME_TAB_ID,
+                        Arc::clone(&welcome.shared),
+                        self.parent_hwnd,
+                        self::scheme::WELCOME_URL_SLASH.to_owned(),
+                        self.waker.clone(),
+                        Arc::clone(&self.state),
+                    );
+                    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                        let mut state = lock_state(&welcome.shared);
+                        state.create_posted = false;
+                        state.create_error =
+                            Some("CEF could not queue welcome creation".to_owned());
+                        return false;
+                    }
+                    return true;
+                }
             }
-            return true;
         }
         let shared = Arc::new(Mutex::new(SharedState {
             welcome: true,
@@ -604,6 +691,35 @@ impl CefEngine {
     /// Whether a welcome browser entry currently exists.
     pub fn welcome_browser_exists(&self) -> bool {
         self.welcome.is_some()
+    }
+
+    /// Whether the welcome browser has a recorded load/creation
+    /// failure the shell has not consumed (spec §Dedicated welcome
+    /// browser: load failure surfaces a wake; the shell falls back
+    /// to the GPUI overlay). Pure query over the welcome entry;
+    /// `take_welcome_load_failure` is the consuming form.
+    pub fn welcome_load_failed(&self) -> bool {
+        self.welcome.as_ref().is_some_and(|welcome| {
+            let state = lock_state(&welcome.shared);
+            state.error_suspended || (state.create_error.is_some() && !state.created)
+        })
+    }
+
+    /// Consume the welcome load-failure flag: returns `true` once per
+    /// failure (the error text is cleared), so the shell toasts once.
+    pub fn take_welcome_load_failure(&mut self) -> bool {
+        let Some(welcome) = &self.welcome else {
+            return false;
+        };
+        let mut state = lock_state(&welcome.shared);
+        let failed = state.error_suspended || (state.create_error.is_some() && !state.created);
+        if failed {
+            state.error_suspended = false;
+            state.error = None;
+            state.failure = None;
+            state.create_error = None;
+        }
+        failed
     }
 
     /// Mark a shell tab private (R1 #10). Applied immediately when the
@@ -724,10 +840,23 @@ impl CefEngine {
         self.active_tab = None;
         let tabs = std::mem::take(&mut self.tabs);
         // The welcome browser joins the shutdown close list like any tab
-        // browser (never destroyed synchronously inside do_close).
+        // browser (never destroyed synchronously inside do_close). Its
+        // quota counts only when CEF actually created it (ruling 6):
+        // an uncreated entry never fires do_close, so counting it
+        // would strand the wait below until the deadline.
         let welcome = self.welcome.take();
+        let welcome_entry = welcome.as_ref().map(|tab| {
+            let state = lock_state(&tab.shared);
+            WelcomeEntry {
+                created: state.created,
+                create_posted: state.create_posted,
+                bounds: state.bounds,
+                visible: state.visible,
+            }
+        });
         let do_close_base = self.state.lifecycle.do_close_count.load(Ordering::Acquire);
-        let expected_do_close = do_close_base + tabs.len() + usize::from(welcome.is_some());
+        let expected_do_close =
+            do_close_base + welcome_shutdown_quota(tabs.len(), welcome_entry.as_ref());
         if let Some(welcome) = welcome {
             {
                 let mut state = lock_state(&welcome.shared);
@@ -1820,6 +1949,57 @@ mod tests {
         assert!(!should_create_browser(false, true, true));
         assert!(!should_create_browser(true, true, true));
         assert!(should_create_browser(false, false, false));
+    }
+
+    #[test]
+    fn welcome_create_decision_and_shutdown_quota() {
+        use super::{
+            welcome_create_action, welcome_shutdown_quota, WelcomeCreateAction, WelcomeEntry,
+        };
+        let rect = (10, 20, 300, 200);
+        // No entry yet: the caller must post creation (once).
+        assert_eq!(
+            welcome_create_action(None, rect),
+            WelcomeCreateAction::PostCreate
+        );
+        let fresh = WelcomeEntry {
+            created: false,
+            create_posted: true,
+            bounds: Some(rect),
+            visible: true,
+        };
+        // In-flight creation: reposition only, never a second create.
+        assert_eq!(
+            welcome_create_action(Some(&fresh), rect),
+            WelcomeCreateAction::Reposition
+        );
+        // Failed creation (create_posted cleared + error left behind):
+        // re-post — a later create call must never falsely report the
+        // welcome browser as shown (Task 4 ruling 6).
+        let failed = WelcomeEntry {
+            created: false,
+            create_posted: false,
+            bounds: Some(rect),
+            visible: true,
+        };
+        assert_eq!(
+            welcome_create_action(Some(&failed), rect),
+            WelcomeCreateAction::PostCreate
+        );
+        let live = WelcomeEntry {
+            created: true,
+            ..fresh
+        };
+        assert_eq!(
+            welcome_create_action(Some(&live), (0, 0, 1, 1)),
+            WelcomeCreateAction::Reposition
+        );
+        // Shutdown quota counts only browsers CEF actually created:
+        // an uncreated welcome entry must not inflate the wait.
+        assert_eq!(welcome_shutdown_quota(2, Some(&live)), 3);
+        assert_eq!(welcome_shutdown_quota(2, Some(&fresh)), 2);
+        assert_eq!(welcome_shutdown_quota(2, Some(&failed)), 2);
+        assert_eq!(welcome_shutdown_quota(2, None), 2);
     }
 
     #[test]
