@@ -2256,16 +2256,9 @@ impl BrowserShell {
                 // Task 4: a welcome load/creation failure wakes here;
                 // latch the GPUI fallback (toast once) before the
                 // action drain so terminal actions in the same wake
-                // still route with correct state.
-                if self.welcome.is_some() && !self.welcome_failed {
-                    let failed = self
-                        .engine
-                        .as_mut()
-                        .is_some_and(|e| e.take_welcome_load_failure());
-                    if failed {
-                        self.note_welcome_load_failed("welcome load failed");
-                    }
-                }
+                // still route with correct state. Single poll seam
+                // (shared with the render-frame fail-safe).
+                let _ = self.poll_welcome_load_failure();
                 // Bridge actions drain before sync_from_engine, which
                 // early-returns while an internal page is active (the
                 // welcome wizard's usual state).
@@ -3934,9 +3927,6 @@ impl BrowserShell {
         self.welcome.is_some() && !self.welcome_failed && self.welcome_browser_requested.is_some()
     }
 
-    /// Posts session state to the engine. A no-op while the engine is
-    /// unwired (Task 3); the call shape is final for Task 4.
-
     /// Physical page rect for the welcome browser from the measured
     /// content bounds (same plumbing as `single_pane`, letterboxed).
     fn welcome_physical_rect(&self) -> Option<(i32, i32, i32, i32)> {
@@ -4031,6 +4021,20 @@ impl BrowserShell {
         }
     }
 
+    /// Test seam (fix round 1): report an engine-side welcome load
+    /// failure exactly as the wake/poll paths consume it — latch the
+    /// fallback via the same `note_welcome_load_failed` call both
+    /// paths use. Production code reaches this only through
+    /// `poll_welcome_load_failure` (which first consumes the engine
+    /// flag via `take_welcome_load_failure`).
+    #[cfg(test)]
+    pub(super) fn note_welcome_load_failed_from_engine(&mut self) {
+        if self.welcome.is_none() || self.welcome_failed {
+            return;
+        }
+        self.note_welcome_load_failed("welcome load failed");
+    }
+
     pub fn reconcile_engine(&mut self) {
         let (valid_tabs, active, panes) = self.reconcile_inputs();
         let active_ref = active.as_ref().map(|(id, url)| (*id, url.as_str()));
@@ -4044,9 +4048,15 @@ impl BrowserShell {
         // dedicated welcome browser owns the page rect. Request it
         // exactly once per rect; a refusal clears the request so a
         // later frame retries, and the GPUI overlay covers in the
-        // meantime. Requested BEFORE the tab reconcile so the
-        // welcome browser exists before any restored web tab loads
-        // (first-run: no surprising network on welcome).
+        // meantime. ORDER (fix round 1): the welcome create task is
+        // posted BEFORE engine.reconcile, so the welcome browser
+        // exists (created/visible state on the CEF UI thread queue)
+        // before any restored web tab reconcile could load a tab
+        // (first-run: no surprising network on welcome). While
+        // welcome is open, reconcile_inputs yields no active tab and
+        // no panes, so the tab reconcile itself hides all tab
+        // browsers — order matters only for the create-before-load
+        // guarantee, which this preserves.
         let welcome_rect = if self.welcome.is_some() && !self.welcome_failed {
             self.welcome_browser_request()
         } else {
@@ -4054,15 +4064,17 @@ impl BrowserShell {
         };
         let mut create_refused = false;
         if let Some(engine) = self.engine.as_mut() {
-            engine.sync_space_keys(&keys);
-            engine.reconcile(&valid_tabs, active_ref, &panes);
             if let Some(rect) = welcome_rect {
                 create_refused = !engine.create_welcome_browser(rect);
             }
+            engine.sync_space_keys(&keys);
+            engine.reconcile(&valid_tabs, active_ref, &panes);
         }
         if create_refused {
             // Creation refused (shutting down / queue failed): clear
             // the outstanding request and fall back to the overlay.
+            // (Runs after the borrow drops; the tab reconcile above
+            // already hid tab panes, so no web tab paints meanwhile.)
             self.note_welcome_browser_failed_create();
         }
     }
@@ -5112,7 +5124,9 @@ mod tests {
     fn welcome_first_run_requests_browser_once_before_reconcile() {
         // Task 4: with the first-run predicate true, the shell must
         // record the welcome-browser request (exactly once per rect)
-        // BEFORE any reconcile could load a restored web tab, and the
+        // before any reconcile could load a restored web tab —
+        // reconcile_engine posts the welcome create task BEFORE
+        // engine.reconcile (fix round 1 ordering) — and the
         // dedicated-pane predicate must hold while it is active.
         let mut shell = BrowserShell::new_for_test(Session::starter());
         shell.content_bounds = Some(Bounds {
@@ -5171,10 +5185,12 @@ mod tests {
     fn welcome_load_failure_wake_shows_gpui_overlay() {
         // Load-failure wake -> fallback flag set, GPUI overlay shown,
         // toast shown exactly once, welcome snapshot state preserved
-        // so Skip/Complete still work from the overlay.
+        // so Skip/Complete still work from the overlay. Drives the
+        // same latch the wake/poll paths use (note_welcome_load_failed
+        // via the engine-consume seam).
         let mut shell = BrowserShell::new_for_test(Session::starter());
         shell.open_welcome_rerun();
-        shell.note_welcome_load_failed("ERR_FAILED");
+        shell.note_welcome_load_failed_from_engine();
         assert!(shell.welcome_failed, "load failure sets the fallback flag");
         assert!(
             !shell.use_welcome_browser_pane(),
@@ -5187,13 +5203,26 @@ mod tests {
             .filter(|t| t.contains("Welcome page could not load"))
             .count();
         assert_eq!(failed_toasts, 1, "toast shown once: {:?}", shell.toasts);
-        shell.note_welcome_load_failed("ERR_FAILED");
+        shell.note_welcome_load_failed_from_engine();
         let failed_toasts = shell
             .toasts
             .iter()
             .filter(|t| t.contains("Welcome page could not load"))
             .count();
         assert_eq!(failed_toasts, 1, "repeated failure wakes stay silent");
+    }
+
+    #[test]
+    fn welcome_poll_without_engine_reports_no_failure() {
+        // The poll seam with no engine attached (test shell) must be
+        // a silent no-op: no fallback latch, no toast. The engine
+        // consume leg (take_welcome_load_failure) is covered by the
+        // engine-side unit tests; this pins the shell-side contract.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_welcome_rerun();
+        assert!(!shell.poll_welcome_load_failure());
+        assert!(!shell.welcome_failed);
+        assert!(shell.toasts.is_empty());
     }
 
     #[test]
@@ -5214,6 +5243,47 @@ mod tests {
             "actions after Skip in the same batch must not preview"
         );
         assert!(shell.welcome.is_none());
+    }
+
+    #[test]
+    fn welcome_drain_stops_after_complete_and_open_new_tab() {
+        // Ruling 3 (fix round 1): Complete and OpenNewTab are terminal
+        // too — a PreviewPreset queued after either must not run.
+        // No-store shell: Complete applies locally and closes welcome.
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_welcome_rerun();
+        shell.handle_welcome_actions(vec![
+            WelcomeAction::Complete,
+            WelcomeAction::PreviewPreset("calm".to_owned()),
+        ]);
+        assert!(
+            shell.settings.welcome_completed,
+            "Complete persisted locally"
+        );
+        assert!(shell.welcome.is_none(), "Complete closed welcome");
+        assert_ne!(
+            shell.settings.appearance.density,
+            Density::Compact,
+            "post-Complete preview must not run (Calm seed is Compact; default is Comfortable)"
+        );
+
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let tabs_before = shell.session.total_tabs();
+        shell.open_welcome_rerun();
+        shell.handle_welcome_actions(vec![
+            WelcomeAction::OpenNewTab,
+            WelcomeAction::PreviewPreset("calm".to_owned()),
+        ]);
+        assert_eq!(
+            shell.session.total_tabs(),
+            tabs_before + 1,
+            "OpenNewTab opened exactly one tab"
+        );
+        assert_ne!(
+            shell.settings.appearance.density,
+            Density::Compact,
+            "post-OpenNewTab preview must not run (Calm is Compact)"
+        );
     }
 
     #[test]

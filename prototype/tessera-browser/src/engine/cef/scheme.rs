@@ -758,19 +758,30 @@ mod tests {
         // Task 4 ruling: entering the preset step emits the checked
         // preset default so Finish-without-click persists the choice
         // the user actually saw (Balanced on first entry), not only
-        // the snapshot on a re-run.
+        // the snapshot on a re-run. The emit must carry the radio
+        // VALUE (`balanced`, as the click path's ev.target.value
+        // does) — the bridge validator rejects display names.
         let html = super::WELCOME_HTML;
         let anchor = html
             .find("step === 4")
             .expect("step machine must special-case the preset step");
-        let window = &html[anchor..(anchor + 220).min(html.len())];
+        let window = &html[anchor..(anchor + 320).min(html.len())];
         assert!(
             window.contains("preview_preset"),
             "preset-step entry must emit preview_preset near the step gate: {window}"
         );
         assert!(
-            window.contains("checkedName(\"preset\")"),
-            "the emitted preset must be the checked radio, not a constant: {window}"
+            window.contains("checkedInput(\"preset\")"),
+            "the emitted preset must come from the checked radio input: {window}"
+        );
+        assert!(
+            window.contains("pickedPreset.value")
+                || window.contains("checkedInput(\"preset\").value"),
+            "the emitted preset must be the radio value (id), not a display name: {window}"
+        );
+        assert!(
+            !window.contains("checkedName(\"preset\")"),
+            "display names are rejected by the bridge validator: {window}"
         );
     }
 

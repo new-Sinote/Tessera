@@ -770,9 +770,12 @@
     // Task 4 ruling 4: entering the preset step previews the checked
     // preset immediately, so Finish-without-click persists the choice
     // the user saw (the checked default) rather than only a click.
+    // Emit the radio VALUE (id like `balanced`, matching the click
+    // path's `ev.target.value`) — the bridge validator rejects
+    // display names.
     if (step === 4) {
-      var pickedPreset = checkedName("preset");
-      if (pickedPreset) notifyHost("preview_preset", { preset: pickedPreset });
+      var pickedPreset = checkedInput("preset");
+      if (pickedPreset) notifyHost("preview_preset", { preset: pickedPreset.value });
     }
     if (step === 7) renderSummary();
   }

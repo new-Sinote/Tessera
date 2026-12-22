@@ -362,8 +362,6 @@ struct CefTab {
 struct WelcomeEntry {
     created: bool,
     create_posted: bool,
-    bounds: Option<(i32, i32, i32, i32)>,
-    visible: bool,
 }
 
 /// What one `create_welcome_browser` call must do.
@@ -375,13 +373,10 @@ enum WelcomeCreateAction {
     Reposition,
 }
 
-/// Decide the create call for the current entry state at `bounds`.
-/// A failed attempt (`created=false`, `create_posted=false`) re-posts
-/// so a later create call never falsely reports success (ruling 6).
-fn welcome_create_action(
-    entry: Option<&WelcomeEntry>,
-    _bounds: (i32, i32, i32, i32),
-) -> WelcomeCreateAction {
+/// Decide the create call for the current entry state. A failed
+/// attempt (`created=false`, `create_posted=false`) re-posts so a
+/// later create call never falsely reports success (ruling 6).
+fn welcome_create_action(entry: Option<&WelcomeEntry>) -> WelcomeCreateAction {
     match entry {
         None => WelcomeCreateAction::PostCreate,
         Some(entry) if !entry.created && !entry.create_posted => WelcomeCreateAction::PostCreate,
@@ -584,11 +579,9 @@ impl CefEngine {
                 WelcomeEntry {
                     created: state.created,
                     create_posted: state.create_posted,
-                    bounds: state.bounds,
-                    visible: state.visible,
                 }
             };
-            match welcome_create_action(Some(&entry), bounds) {
+            match welcome_create_action(Some(&entry)) {
                 WelcomeCreateAction::Reposition => {
                     let (changed, created) = {
                         let mut state = lock_state(&welcome.shared);
@@ -599,7 +592,12 @@ impl CefEngine {
                         let created = state.created;
                         state.bounds = Some(bounds);
                         state.visible = true;
-                        state.error_suspended = false;
+                        // NOTE (fix round 1): error_suspended is NOT
+                        // cleared here. A load failure recorded before
+                        // this reposition must survive until the shell
+                        // consumes it via take_welcome_load_failure so
+                        // the GPUI fallback latches; clearing on a
+                        // no-op reposition left a blank pane.
                         (changed, created)
                     };
                     if changed && created {
@@ -621,6 +619,9 @@ impl CefEngine {
                     state.create_posted = true;
                     state.bounds = Some(bounds);
                     state.visible = true;
+                    // Genuine recreate (not a reposition): a stale
+                    // load failure from the dead attempt is superseded
+                    // by the new attempt, so clearing here is safe.
                     state.error_suspended = false;
                     drop(state);
                     let mut task = CreateTabTask::new(
@@ -850,8 +851,6 @@ impl CefEngine {
             WelcomeEntry {
                 created: state.created,
                 create_posted: state.create_posted,
-                bounds: state.bounds,
-                visible: state.visible,
             }
         });
         let do_close_base = self.state.lifecycle.do_close_count.load(Ordering::Acquire);
@@ -1956,21 +1955,15 @@ mod tests {
         use super::{
             welcome_create_action, welcome_shutdown_quota, WelcomeCreateAction, WelcomeEntry,
         };
-        let rect = (10, 20, 300, 200);
         // No entry yet: the caller must post creation (once).
-        assert_eq!(
-            welcome_create_action(None, rect),
-            WelcomeCreateAction::PostCreate
-        );
+        assert_eq!(welcome_create_action(None), WelcomeCreateAction::PostCreate);
         let fresh = WelcomeEntry {
             created: false,
             create_posted: true,
-            bounds: Some(rect),
-            visible: true,
         };
         // In-flight creation: reposition only, never a second create.
         assert_eq!(
-            welcome_create_action(Some(&fresh), rect),
+            welcome_create_action(Some(&fresh)),
             WelcomeCreateAction::Reposition
         );
         // Failed creation (create_posted cleared + error left behind):
@@ -1979,11 +1972,9 @@ mod tests {
         let failed = WelcomeEntry {
             created: false,
             create_posted: false,
-            bounds: Some(rect),
-            visible: true,
         };
         assert_eq!(
-            welcome_create_action(Some(&failed), rect),
+            welcome_create_action(Some(&failed)),
             WelcomeCreateAction::PostCreate
         );
         let live = WelcomeEntry {
@@ -1991,7 +1982,7 @@ mod tests {
             ..fresh
         };
         assert_eq!(
-            welcome_create_action(Some(&live), (0, 0, 1, 1)),
+            welcome_create_action(Some(&live)),
             WelcomeCreateAction::Reposition
         );
         // Shutdown quota counts only browsers CEF actually created:
