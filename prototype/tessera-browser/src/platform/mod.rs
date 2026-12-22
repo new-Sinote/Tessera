@@ -3,6 +3,7 @@
 
 pub mod accessibility;
 pub mod browser_detect;
+pub mod browser_import;
 pub mod dll_hardening;
 pub mod job_object;
 pub mod profile_acl;

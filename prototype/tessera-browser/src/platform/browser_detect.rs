@@ -10,6 +10,16 @@ use std::path::{Path, PathBuf};
 
 use crate::core::settings::BrowserOrigin;
 
+/// Profile storage family for a detected browser (static spec tag,
+/// not evidence): selects which snapshot readers the importer uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserKind {
+    /// Chrome / Edge / Brave / Vivaldi (`Bookmarks` JSON + `History`).
+    Chromium,
+    /// Firefox / Floorp / Zen (`places.sqlite`).
+    Firefox,
+}
+
 /// One detected browser (existence evidence only).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedBrowser {
@@ -18,6 +28,8 @@ pub struct DetectedBrowser {
     pub exe_found: bool,
     /// Existence-checked path only; never read here.
     pub profile_dir: Option<PathBuf>,
+    /// Static profile family for this browser (importer dispatch).
+    pub kind: BrowserKind,
 }
 
 fn existing(candidate: &Path) -> Option<PathBuf> {
@@ -53,28 +65,38 @@ pub fn detect_installed_browsers(
     app_data: &Path,
     program_files: &Path,
 ) -> Vec<DetectedBrowser> {
-    let specs: &[(&'static str, BrowserOrigin, Vec<PathBuf>, PathBuf)] = &[
+    let specs: &[(
+        &'static str,
+        BrowserOrigin,
+        BrowserKind,
+        Vec<PathBuf>,
+        PathBuf,
+    )] = &[
         (
             "Zen Browser",
             BrowserOrigin::ArcZen,
+            BrowserKind::Firefox,
             exe_candidates(program_files, r"Zen Browser\zen.exe"),
             app_data.join("zen"),
         ),
         (
             "Google Chrome",
             BrowserOrigin::ChromeEdge,
+            BrowserKind::Chromium,
             exe_candidates(program_files, r"Google\Chrome\Application\chrome.exe"),
             local_app_data.join(r"Google\Chrome\User Data"),
         ),
         (
             "Microsoft Edge",
             BrowserOrigin::ChromeEdge,
+            BrowserKind::Chromium,
             exe_candidates(program_files, r"Microsoft\Edge\Application\msedge.exe"),
             local_app_data.join(r"Microsoft\Edge\User Data"),
         ),
         (
             "Brave",
             BrowserOrigin::BravePrivacy,
+            BrowserKind::Chromium,
             exe_candidates(
                 program_files,
                 r"BraveSoftware\Brave-Browser\Application\brave.exe",
@@ -84,18 +106,21 @@ pub fn detect_installed_browsers(
         (
             "Firefox",
             BrowserOrigin::FirefoxFloorp,
+            BrowserKind::Firefox,
             exe_candidates(program_files, r"Mozilla Firefox\firefox.exe"),
             app_data.join(r"Mozilla\Firefox"),
         ),
         (
             "Floorp",
             BrowserOrigin::FirefoxFloorp,
+            BrowserKind::Firefox,
             exe_candidates(program_files, r"Floorp\floorp.exe"),
             app_data.join("Floorp"),
         ),
         (
             "Vivaldi",
             BrowserOrigin::Vivaldi,
+            BrowserKind::Chromium,
             {
                 let mut candidates =
                     exe_candidates(program_files, r"Vivaldi\Application\vivaldi.exe");
@@ -108,7 +133,7 @@ pub fn detect_installed_browsers(
 
     specs
         .iter()
-        .filter_map(|(name, origin, exe_paths, profile)| {
+        .filter_map(|(name, origin, kind, exe_paths, profile)| {
             let exe = first_existing(exe_paths);
             let profile_dir = existing(profile);
             if exe.is_some() || profile_dir.is_some() {
@@ -117,6 +142,7 @@ pub fn detect_installed_browsers(
                     display_name: name,
                     exe_found: exe.is_some(),
                     profile_dir,
+                    kind: *kind,
                 })
             } else {
                 None
