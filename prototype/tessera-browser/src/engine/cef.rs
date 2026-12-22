@@ -91,9 +91,9 @@ use self::request::{
 };
 use self::tasks::{
     ClearSiteDataTask, CloseDevToolsTask, CloseTabTask, ContextMenuAnswerTask, CreateTabTask,
-    DownloadActionTask, EvalJsCdpTask, FindTask, JsDialogAnswerTask, NavigateTask,
-    PermissionAnswerTask, PrintTask, QueryDevToolsTask, ReloadTask, SetAudioMutedTask,
-    ShowDevToolsTask, StopFindTask, ZoomTask,
+    DownloadActionTask, EvalJsCdpTask, FetchWelcomeFaviconTask, FindTask, JsDialogAnswerTask,
+    NavigateTask, PermissionAnswerTask, PrintTask, QueryDevToolsTask, ReloadTask,
+    SetAudioMutedTask, ShowDevToolsTask, StopFindTask, ZoomTask,
 };
 
 const CEF_DISPLAY_VERSION: &str = "158.1.1";
@@ -1238,6 +1238,24 @@ impl CefEngine {
     pub fn take_welcome_actions(&self) -> Vec<crate::core::welcome_action::WelcomeAction> {
         let mut queue = super::cef_state::lock(&self.state.welcome_actions);
         queue.drain(..).collect()
+    }
+
+    /// Request a host-fetched favicon for a welcome Essential: the
+    /// host is validated + normalized against the scheme favicon
+    /// rules first (invalid or overlong input never reaches a fetch
+    /// URL or a script string), then a UI-thread task downloads
+    /// `https://<host>/favicon.ico` via CEF `download_image` on the
+    /// welcome browser. No-op when shutting down or the task cannot
+    /// be queued (the tile keeps its letter fallback).
+    pub fn fetch_welcome_favicon(&self, host: &str) {
+        if self.shutting_down {
+            return;
+        }
+        let Some(host) = self::scheme::normalized_favicon_host(host) else {
+            return;
+        };
+        let mut task = FetchWelcomeFaviconTask::new(host, Arc::clone(&self.state));
+        let _ = post_task(ThreadId::UI, Some(&mut task));
     }
 
     pub fn active_downloads(&self) -> Vec<ActiveDownload> {

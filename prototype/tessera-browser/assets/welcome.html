@@ -9,9 +9,12 @@
      GPUI sidebar sits beside this page in the app.
      Fonts: subset SF Pro WOFF2 via @font-face (Display/Text Regular+Medium,
      Mono Regular+Medium); system-font fallback until subsets are bundled.
-     Favicons: bundled starter bytes at /favicon/<host>; custom hosts are
-     host-fetched by the engine, never by a third-party API. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src tessera:; base-uri 'none'; form-action 'none'" />
+     Favicons: bundled starter bytes are served locally at
+     /favicon/<host>; custom hosts are fetched by the host via CEF from
+     the site itself and served locally at the same route (never a
+     third-party favicon API); if no favicon arrives, the tile keeps
+     its letter fallback. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: https://*/favicon.ico; font-src 'self' data:; connect-src tessera:; base-uri 'none'; form-action 'none'" />
 <title>Welcome to Tessera</title>
 <style>
   @font-face {
@@ -428,7 +431,7 @@
               <legend>Starter Essentials</legend>
               <div class="tiles" id="essentialTiles"></div>
               <div class="add-row">
-                <input id="essentialInput" type="text" placeholder="Add a site, e.g. example.com" aria-label="Site to add as an Essential" autocomplete="off" spellcheck="false" />
+                <input id="essentialInput" type="text" maxlength="253" placeholder="Add a site, e.g. example.com" aria-label="Site to add as an Essential" autocomplete="off" spellcheck="false" />
                 <button type="button" class="btn btn--ghost" id="addEssentialBtn">Add</button>
               </div>
               <p class="effect-note" id="addHint" aria-live="polite"></p>
@@ -549,6 +552,16 @@
     label.appendChild(span);
     return label;
   }
+  function faviconImg(host) {
+    var img = document.createElement("img");
+    img.src = "favicon/" + host;
+    img.alt = "";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("load", function () { img.classList.add("on"); });
+    img.addEventListener("error", function () { img.remove(); });
+    return img;
+  }
   function tile(site, checkedFlag) {
     var label = document.createElement("label");
     label.className = "row";
@@ -567,16 +580,23 @@
     label.querySelector(".avatar-letter").textContent = site.name.charAt(0);
     label.querySelector(".name").textContent = site.name;
     label.querySelector(".desc").textContent = site.domain;
-    var img = document.createElement("img");
-    img.src = "favicon/" + site.domain;
-    img.alt = "";
-    img.loading = "lazy";
-    img.referrerPolicy = "no-referrer";
-    img.addEventListener("load", function () { img.classList.add("on"); });
-    img.addEventListener("error", function () { img.remove(); });
-    label.querySelector(".avatar").appendChild(img);
+    label.querySelector(".avatar").appendChild(faviconImg(site.domain));
     return label;
   }
+  /* Host push (engine -> page): the host fetched this custom host's
+     favicon via CEF download_image and now serves it locally at
+     favicon/<host>; swap the letter tile to the real icon. The host
+     string was validated + normalized engine-side before it was
+     interpolated into the calling script. */
+  window.__tesseraFavicon = function (host) {
+    document.querySelectorAll('input[name="essential"]').forEach(function (input) {
+      if (input.dataset.host !== host) return;
+      var label = input.closest("label");
+      var avatar = label ? label.querySelector(".avatar") : null;
+      if (!avatar || avatar.querySelector("img")) return;
+      avatar.appendChild(faviconImg(host));
+    });
+  };
 
   function checkedInput(group) {
     return document.querySelector('input[name="' + group + '"]:checked');

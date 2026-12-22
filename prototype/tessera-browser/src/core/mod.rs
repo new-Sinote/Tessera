@@ -1142,6 +1142,34 @@ impl Session {
         Some(tab.pinned)
     }
 
+    /// Pinned tab id for a bare host (welcome Essentials): any area,
+    /// pinned only, matched on `host_of(url)` (so a `www.` spelling
+    /// resolves to the same pin). `None` when no pinned tab serves it.
+    pub fn pinned_tab_id_for_host(&self, host: &str) -> Option<u64> {
+        self.default_tabs
+            .iter()
+            .chain(self.spaces.iter().flat_map(|space| &space.tabs))
+            .find(|tab| tab.pinned && host_of(&tab.url) == host)
+            .map(|tab| tab.id)
+    }
+
+    /// Creates a pinned, discarded (unloaded) tab for an Essential
+    /// host in the active area, without selecting it: the tab loads
+    /// only when opened. Returns the new id, or `None` when a pinned
+    /// tab for the host already exists (never a duplicate).
+    pub fn open_pinned_essential_tab(&mut self, host: &str) -> Option<u64> {
+        if self.pinned_tab_id_for_host(host).is_some() {
+            return None;
+        }
+        let id = allocate_tab_id();
+        let engine_name = self.engine_name;
+        let mut tab = Tab::new(id, format!("https://{host}/"), engine_name);
+        tab.pinned = true;
+        tab.discarded = true;
+        self.active_area_tabs_mut().push(tab);
+        Some(id)
+    }
+
     /// All tabs with their lifecycle inputs + ids (arg names kept
     /// explicit so the shell's policy pass stays pure and testable).
     pub fn lifecycle_snapshot(&self) -> Vec<(u64, TabLifecycle)> {
@@ -2744,6 +2772,49 @@ mod tests {
         assert!(!tab.discarded);
         assert_eq!(session.toggle_pinned(id), Some(true));
         assert_eq!(session.toggle_pinned(id), Some(false));
+    }
+
+    #[test]
+    fn open_pinned_essential_tab_creates_one_discarded_pin_without_selecting() {
+        let mut session = Session::starter();
+        let active_before = session.active_tab().expect("starter active").id;
+        let id = session
+            .open_pinned_essential_tab("news.ycombinator.com")
+            .expect("creates");
+        let tab = session.tab_by_id(id).expect("created tab");
+        assert!(tab.pinned);
+        assert!(
+            tab.discarded,
+            "pinned essential stays unloaded until opened"
+        );
+        assert_eq!(tab.url, "https://news.ycombinator.com/");
+        assert_eq!(
+            session.active_tab().expect("active").id,
+            active_before,
+            "creating an essential must not steal selection"
+        );
+        assert_eq!(
+            session.pinned_tab_id_for_host("news.ycombinator.com"),
+            Some(id)
+        );
+        // Exactly one: a second open for the same host creates nothing.
+        assert_eq!(
+            session.open_pinned_essential_tab("news.ycombinator.com"),
+            None
+        );
+        let count = session
+            .default_tabs
+            .iter()
+            .chain(session.spaces.iter().flat_map(|space| &space.tabs))
+            .filter(|tab| tab.pinned && host_of(&tab.url) == "news.ycombinator.com")
+            .count();
+        assert_eq!(count, 1);
+        // A `www.` spelling of the same host resolves to the same pin.
+        let mut session2 = Session::starter();
+        let other = session2.new_tab_with_url("https://www.example.com/path".to_owned(), false);
+        assert_eq!(session2.toggle_pinned(other), Some(true));
+        assert_eq!(session2.pinned_tab_id_for_host("example.com"), Some(other));
+        assert_eq!(session2.pinned_tab_id_for_host("other.example.com"), None);
     }
 
     #[test]

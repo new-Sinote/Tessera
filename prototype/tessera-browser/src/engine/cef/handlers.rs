@@ -5,20 +5,20 @@ use cef::{
     wrap_app, wrap_audio_handler, wrap_browser_process_handler, wrap_client,
     wrap_context_menu_handler, wrap_dialog_handler, wrap_display_handler,
     wrap_download_image_callback, wrap_drag_handler, wrap_find_handler, wrap_focus_handler,
-    wrap_keyboard_handler, wrap_load_handler, wrap_print_handler, App, AudioHandler,
-    AudioParameters, Browser, BrowserProcessHandler, CefString, CefStringList, Client, CommandLine,
-    ContextMenuHandler, ContextMenuParams, DialogHandler, DisplayHandler, DownloadHandler,
-    DownloadImageCallback, DragData, DragHandler, DragOperationsMask, Errorcode, EventFlags,
-    FileDialogCallback, FileDialogMode, FindHandler, FocusHandler, Frame, Image, ImplApp,
-    ImplAudioHandler, ImplBinaryValue, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler,
-    ImplClient, ImplCommandLine, ImplContextMenuHandler, ImplContextMenuParams, ImplDialogHandler,
-    ImplDisplayHandler, ImplDownloadImageCallback, ImplDragData, ImplDragHandler, ImplFindHandler,
-    ImplFocusHandler, ImplFrame, ImplImage, ImplKeyboardHandler, ImplLoadHandler,
-    ImplMediaAccessCallback, ImplMenuModel, ImplPrintHandler, ImplRunContextMenuCallback,
-    ImplSchemeRegistrar, JsdialogHandler, KeyEvent, KeyEventType, KeyboardHandler, LifeSpanHandler,
-    LoadHandler, MenuModel, PermissionHandler, PrintHandler, Rect, RequestHandler,
-    RunContextMenuCallback, SchemeOptions, SchemeRegistrar, TransitionType, WrapApp,
-    WrapAudioHandler, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
+    wrap_keyboard_handler, wrap_load_handler, wrap_print_handler, AlphaType, App, AudioHandler,
+    AudioParameters, Browser, BrowserProcessHandler, CefString, CefStringList, Client, ColorType,
+    CommandLine, ContextMenuHandler, ContextMenuParams, DialogHandler, DisplayHandler,
+    DownloadHandler, DownloadImageCallback, DragData, DragHandler, DragOperationsMask, Errorcode,
+    EventFlags, FileDialogCallback, FileDialogMode, FindHandler, FocusHandler, Frame, Image,
+    ImplApp, ImplAudioHandler, ImplBinaryValue, ImplBrowser, ImplBrowserHost,
+    ImplBrowserProcessHandler, ImplClient, ImplCommandLine, ImplContextMenuHandler,
+    ImplContextMenuParams, ImplDialogHandler, ImplDisplayHandler, ImplDownloadImageCallback,
+    ImplDragData, ImplDragHandler, ImplFindHandler, ImplFocusHandler, ImplFrame, ImplImage,
+    ImplKeyboardHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPrintHandler,
+    ImplRunContextMenuCallback, ImplSchemeRegistrar, JsdialogHandler, KeyEvent, KeyEventType,
+    KeyboardHandler, LifeSpanHandler, LoadHandler, MenuModel, PermissionHandler, PrintHandler,
+    Rect, RequestHandler, RunContextMenuCallback, SchemeOptions, SchemeRegistrar, TransitionType,
+    WrapApp, WrapAudioHandler, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
     WrapDialogHandler, WrapDisplayHandler, WrapDownloadImageCallback, WrapDragHandler,
     WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
 };
@@ -35,8 +35,202 @@ use super::permission::{refresh_tab_suspension, CefPermissionHandler, Permission
 use super::request::{tab_url_matches, CefRequestHandler};
 use super::{
     classify_load_error, favicon_url_admissible, icon_png_within_cap, lock_state, SharedState,
-    UiWaker,
+    UiWaker, BROWSERS, WELCOME_TAB_ID,
 };
+
+/// CRC-32 (IEEE) for PNG chunks, table-free. `png` encodes one
+/// favicon; chunk count is tiny so speed is irrelevant.
+fn png_crc(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&png_crc(&crc_data).to_be_bytes());
+}
+
+/// Encode RGBA8888 pixels as a PNG (stored/uncompressed DEFLATE
+/// blocks in zlib framing: valid PNG, no compression dependency for
+/// a <=64px icon). Returns `None` for empty/oversized dimensions.
+pub(crate) fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > 256 || height > 256 {
+        return None;
+    }
+    let row_len = (width as usize).checked_mul(4)?;
+    if rgba.len() != row_len.checked_mul(height as usize)? {
+        return None;
+    }
+    // Raw scanlines: filter byte 0 per row.
+    let mut raw = Vec::with_capacity((row_len + 1) * (height as usize));
+    for row in rgba.chunks(row_len) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    // zlib: header 0x78 0x01 (no/lowest compression), stored blocks
+    // (<= 65535 bytes each), Adler-32 trailer.
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.extend([0x78, 0x01]);
+    let mut offset = 0usize;
+    loop {
+        let take = (raw.len() - offset).min(65535);
+        let last = offset + take >= raw.len();
+        zlib.push(u8::from(last));
+        let len = take as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + take]);
+        offset += take;
+        if last {
+            break;
+        }
+    }
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut png = Vec::with_capacity(zlib.len() + 57);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, filter, no interlace
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    Some(png)
+}
+
+/// PNG bytes for a downloaded favicon `Image` (Task 5 fallback):
+/// prefers CEF `as_png`, then `as_bitmap` (RGBA, possibly
+/// post-multiplied alpha) re-encoded. Returns `None` when neither
+/// yields usable pixels.
+fn favicon_png_bytes(image: &mut Image, probe: bool, host: &str) -> Option<Vec<u8>> {
+    let (mut actual, mut pw, mut ph) = (0.0f32, 0i32, 0i32);
+    let _ = image.representation_info(1.0, Some(&mut actual), Some(&mut pw), Some(&mut ph));
+    let mut scales = vec![1.0f32, actual];
+    scales.extend([2.0, 1.5, 3.0]);
+    scales.retain(|scale| *scale > 0.0);
+    scales.dedup();
+    for scale in &scales {
+        if let Some(binary) = image.as_png(*scale, 1, None, None) {
+            // The safe wrapper passes NULL for an empty Vec, so size
+            // the buffer from `size()` before reading (live-probed:
+            // empty-Vec reads returned 0).
+            let mut bytes = vec![0u8; binary.size()];
+            if binary.data(Some(&mut bytes), 0) != 0 && icon_png_within_cap(&bytes) {
+                return Some(bytes);
+            }
+        }
+    }
+    // Bitmap fallback (live-probed: as_png returned None at every
+    // scale for the HN icon despite a valid representation).
+    for scale in &scales {
+        let (mut ow, mut oh) = (0i32, 0i32);
+        let Some(binary) = image.as_bitmap(
+            *scale,
+            ColorType::RGBA_8888,
+            AlphaType::POSTMULTIPLIED,
+            Some(&mut ow),
+            Some(&mut oh),
+        ) else {
+            continue;
+        };
+        let mut rgba = vec![0u8; binary.size()];
+        let read = binary.data(Some(&mut rgba), 0);
+        if probe {
+            eprintln!(
+                "SCHEME_PROBE welcome favicon bitmap host={host} scale={scale} read={read} ow={ow} oh={oh} len={}",
+                rgba.len()
+            );
+        }
+        if read == 0 || ow <= 0 || oh <= 0 {
+            continue;
+        }
+        // Post-multiplied -> straight alpha (guard zero alpha).
+        let mut at = 0usize;
+        while at + 4 <= rgba.len() {
+            let (r, g, b, a) = (rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]);
+            if a == 0 {
+                rgba[at..at + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else if a != 255 {
+                let un = |c: u8| -> u8 {
+                    ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+                };
+                rgba[at] = un(r);
+                rgba[at + 1] = un(g);
+                rgba[at + 2] = un(b);
+            }
+            at += 4;
+        }
+        let Some(png) = encode_png_rgba(ow as u32, oh as u32, &rgba) else {
+            continue;
+        };
+        if icon_png_within_cap(&png) {
+            return Some(png);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_png_rgba, png_crc};
+
+    #[test]
+    fn png_encoder_emits_valid_signature_and_chunks() {
+        // 2x1 RGBA: red opaque, transparent.
+        let rgba = [255u8, 0, 0, 255, 0, 0, 0, 0];
+        let png = encode_png_rgba(2, 1, &rgba).expect("encodes");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        // Walk chunks: CRC must match, IDAT present, ends with IEND.
+        let mut at = 8usize;
+        let mut saw_idat = false;
+        loop {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().expect("len")) as usize;
+            let kind = &png[at + 4..at + 8];
+            let data = &png[at + 8..at + 8 + len];
+            let crc = u32::from_be_bytes(png[at + 8 + len..at + 12 + len].try_into().expect("crc"));
+            let mut crc_data = kind.to_vec();
+            crc_data.extend_from_slice(data);
+            assert_eq!(crc, png_crc(&crc_data), "chunk {kind:?} crc");
+            if kind == b"IHDR" {
+                assert_eq!(data.len(), 13);
+                assert_eq!(&data[8..13], &[8, 6, 0, 0, 0]);
+            }
+            if kind == b"IDAT" {
+                saw_idat = true;
+                // zlib stored framing over one raw row (9 bytes).
+                assert_eq!(&data[..2], &[0x78, 0x01]);
+                assert!(data.contains(&255u8), "pixel bytes present");
+            }
+            at += 12 + len;
+            if kind == b"IEND" {
+                break;
+            }
+        }
+        assert!(saw_idat);
+        assert_eq!(at, png.len(), "walk consumed the whole file");
+        // Guards: zero/oversized dims and length mismatch refuse.
+        assert_eq!(encode_png_rgba(0, 1, &[]), None);
+        assert_eq!(encode_png_rgba(300, 1, &[0u8; 1200]), None);
+        assert_eq!(encode_png_rgba(2, 1, &[0u8; 4]), None);
+    }
+}
 
 // File chooser policy (probed): CEF's default implementation shows the
 // native Windows picker, selection and cancel both behaved correctly in
@@ -174,7 +368,8 @@ wrap_download_image_callback! {
             let Some(binary) = image.as_png(1.0, 1, None, None) else {
                 return;
             };
-            let mut bytes = Vec::new();
+            // Size first: the wrapper passes NULL for an empty Vec.
+            let mut bytes = vec![0u8; binary.size()];
             if binary.data(Some(&mut bytes), 0) == 0 || bytes.is_empty() {
                 return;
             }
@@ -192,6 +387,75 @@ wrap_download_image_callback! {
                 drop(state);
                 self.waker.engine_wake();
             }
+        }
+    }
+}
+
+// Welcome Essentials favicon arrival (Task 5): cache the PNG for
+// the scheme route, then push-notify the welcome page so the
+// letter tile swaps to the real icon. Runs on CEF's UI thread
+// (same callback contract as `CefFaviconCallback`).
+wrap_download_image_callback! {
+    pub(super) struct CefWelcomeFaviconCallback {
+        host: String,
+        state: Arc<CefState>,
+    }
+
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            http_status_code: ::std::os::raw::c_int,
+            image: Option<&mut Image>,
+        ) {
+            let probe = super::scheme::scheme_probe_enabled();
+            if probe {
+                eprintln!(
+                    "SCHEME_PROBE welcome favicon finished host={} status={http_status_code} has_image={}",
+                    self.host,
+                    image.is_some()
+                );
+            }
+            let mut cached = false;
+            if http_status_code == 200 {
+                if let Some(image) = image {
+                    if let Some(bytes) = favicon_png_bytes(image, probe, &self.host) {
+                        let len = bytes.len();
+                        cached = self.state.cache_welcome_favicon(&self.host, bytes);
+                        if probe {
+                            eprintln!(
+                                "SCHEME_PROBE welcome favicon cached host={} len={len} stored={cached}",
+                                self.host
+                            );
+                        }
+                    }
+                }
+            }
+            if cached {
+                // Only the validated+normalized host may be
+                // interpolated (ruling 3); re-validate here so the
+                // callback can never script-inject from page input.
+                if let Some(script) = super::scheme::welcome_favicon_script(&self.host) {
+                    let browser = BROWSERS.with(|browsers| {
+                        browsers.borrow().get(&WELCOME_TAB_ID).cloned()
+                    });
+                    if let Some(frame) =
+                        browser.and_then(|browser| browser.main_frame())
+                    {
+                        let frame_url = userfree_to_string(&frame.url());
+                        if crate::core::welcome_action::is_welcome_document_url(
+                            &frame_url,
+                        ) {
+                            frame.execute_java_script(
+                                Some(&CefString::from(script.as_str())),
+                                None,
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+            self.state.finish_welcome_favicon_fetch(&self.host);
         }
     }
 }

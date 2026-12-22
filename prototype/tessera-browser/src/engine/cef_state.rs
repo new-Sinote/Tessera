@@ -223,6 +223,13 @@ pub(crate) struct CefState {
     /// the scheme factory; the guard is dropped before the wake.
     pub(crate) welcome_actions:
         Mutex<std::collections::VecDeque<crate::core::welcome_action::WelcomeAction>>,
+    /// Host-fetched welcome Essentials favicons (PNG bytes by
+    /// normalized host), served at `/favicon/<host>` after bundled
+    /// starters. Memory-only, capped at [`MAX_WELCOME_FAVICONS`].
+    pub(crate) welcome_favicons: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    /// Hosts with a CEF `download_image` fetch currently in flight
+    /// (dedupes repeated adds; cleared by the fetch callback).
+    pub(crate) welcome_favicon_inflight: Mutex<std::collections::HashSet<String>>,
     /// Shell waker published by the engine at construction (before CEF
     /// init registers the scheme factory), so factory-created actions
     /// can wake the shell. `None` only in preflight helper states that
@@ -246,6 +253,8 @@ impl Default for CefState {
             next_request_id: AtomicU64::new(1),
             welcome_browser_id: AtomicI32::new(0),
             welcome_actions: Mutex::new(std::collections::VecDeque::new()),
+            welcome_favicons: Mutex::new(std::collections::HashMap::new()),
+            welcome_favicon_inflight: Mutex::new(std::collections::HashSet::new()),
             waker: Mutex::new(None),
         }
     }
@@ -257,6 +266,12 @@ impl Default for CefState {
 /// wedged and dropping the newest action beats growing memory without
 /// bound on the CEF UI thread.
 pub(crate) const WELCOME_ACTION_QUEUE_CAP: usize = 64;
+
+/// Cap on cached host-fetched welcome favicons. Each entry is already
+/// bounded by the PNG size cap (`MAX_ICON_PNG_BYTES`); this caps the
+/// host count so a long welcome session cannot grow the cache without
+/// bound. New hosts past the cap are refused (letter fallback).
+pub(crate) const MAX_WELCOME_FAVICONS: usize = 64;
 
 impl CefState {
     /// Queue one validated welcome action for the shell. Returns
@@ -287,6 +302,43 @@ impl CefState {
         self.welcome_browser_id
             .compare_exchange(closing_id, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    /// Cached host-fetched favicon bytes for `host`, if any.
+    pub(crate) fn welcome_favicon(&self, host: &str) -> Option<Vec<u8>> {
+        lock(&self.welcome_favicons).get(host).cloned()
+    }
+
+    /// Store fetched favicon bytes. Returns `false` (nothing stored)
+    /// when the cache is at [`MAX_WELCOME_FAVICONS`] and `host` is new;
+    /// refreshing an existing host always succeeds.
+    pub(crate) fn cache_welcome_favicon(&self, host: &str, bytes: Vec<u8>) -> bool {
+        let mut cache = lock(&self.welcome_favicons);
+        if !cache.contains_key(host) && cache.len() >= MAX_WELCOME_FAVICONS {
+            return false;
+        }
+        cache.insert(host.to_owned(), bytes);
+        true
+    }
+
+    /// Claim the in-flight slot for `host`. Returns `false` when the
+    /// host is already cached or a fetch is already running for it.
+    pub(crate) fn begin_welcome_favicon_fetch(&self, host: &str) -> bool {
+        if self.welcome_favicon(host).is_some() {
+            return false;
+        }
+        let mut inflight = lock(&self.welcome_favicon_inflight);
+        if inflight.contains(host) {
+            return false;
+        }
+        inflight.insert(host.to_owned());
+        true
+    }
+
+    /// Release the in-flight slot for `host` (fetch finished or failed,
+    /// so a later add may retry).
+    pub(crate) fn finish_welcome_favicon_fetch(&self, host: &str) {
+        lock(&self.welcome_favicon_inflight).remove(host);
     }
 }
 
@@ -326,6 +378,37 @@ mod tests {
             !state.clear_welcome_browser_id(7),
             "clearing an already-empty id is a no-op"
         );
+    }
+
+    #[test]
+    fn welcome_favicon_cache_bounds_and_inflight_dedup() {
+        let state = CefState::default();
+        assert!(state.begin_welcome_favicon_fetch("news.ycombinator.com"));
+        assert!(
+            !state.begin_welcome_favicon_fetch("news.ycombinator.com"),
+            "second fetch while in flight is deduped"
+        );
+        assert!(state.cache_welcome_favicon("news.ycombinator.com", vec![1, 2, 3]));
+        state.finish_welcome_favicon_fetch("news.ycombinator.com");
+        assert_eq!(
+            state.welcome_favicon("news.ycombinator.com"),
+            Some(vec![1, 2, 3])
+        );
+        assert!(
+            !state.begin_welcome_favicon_fetch("news.ycombinator.com"),
+            "cached host needs no fetch"
+        );
+        // Bound: past the cap new hosts are refused; existing may refresh.
+        let state = CefState::default();
+        for i in 0..MAX_WELCOME_FAVICONS {
+            assert!(state.cache_welcome_favicon(&format!("h{i}.example.com"), vec![1]));
+        }
+        assert!(!state.cache_welcome_favicon("overflow.example.com", vec![1]));
+        assert!(
+            state.cache_welcome_favicon("h0.example.com", vec![2]),
+            "existing host may refresh its bytes"
+        );
+        assert_eq!(state.welcome_favicon("h0.example.com"), Some(vec![2]));
     }
 
     #[test]

@@ -609,6 +609,15 @@ impl Engine {
         self.inner.take_welcome_actions()
     }
 
+    /// Fetch a welcome Essential's favicon from the host itself via
+    /// CEF `download_image` on the welcome browser (never a
+    /// third-party favicon API); bytes are cached engine-side and
+    /// served at `/favicon/<host>`, then pushed to the page. Invalid
+    /// hosts are refused before any fetch.
+    pub fn fetch_welcome_favicon(&self, host: &str) {
+        self.inner.fetch_welcome_favicon(host)
+    }
+
     pub fn find_active(&mut self, text: &str, forward: bool, find_next: bool) {
         self.inner.find_active(text, forward, find_next);
     }

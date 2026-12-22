@@ -15,7 +15,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 use crate::engine::cef_state::CefState;
 
 use super::permission::{refresh_tab_suspension, PermissionCallback};
-use super::{apply_tab_window, create_browser, lock_state, SharedState, UiWaker, BROWSERS};
+use super::{
+    apply_tab_window, create_browser, lock_state, SharedState, UiWaker, BROWSERS, WELCOME_TAB_ID,
+};
 
 wrap_task! {
     pub(super) struct CreateTabTask {
@@ -74,6 +76,62 @@ wrap_task! {
                     host.set_audio_muted(i32::from(self.muted));
                 }
             }
+        }
+    }
+}
+
+wrap_task! {
+    // Welcome Essentials (Task 5): fetch a custom host's own
+    // /favicon.ico through CEF's image downloader on the welcome
+    // browser (its request context), never a third-party favicon API.
+    // `host` was validated + normalized by
+    // `CefEngine::fetch_welcome_favicon` before this task was posted.
+    pub(super) struct FetchWelcomeFaviconTask {
+        host: String,
+        state: Arc<CefState>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let probe = super::scheme::scheme_probe_enabled();
+            if super::scheme::starter_favicon(&self.host).is_some() {
+                if probe {
+                    eprintln!("SCHEME_PROBE welcome favicon starter host={}", self.host);
+                }
+                return;
+            }
+            if !self.state.begin_welcome_favicon_fetch(&self.host) {
+                if probe {
+                    eprintln!("SCHEME_PROBE welcome favicon deduped host={}", self.host);
+                }
+                return;
+            }
+            let browser = BROWSERS.with(|browsers| {
+                browsers.borrow().get(&WELCOME_TAB_ID).cloned()
+            });
+            let Some(browser_host) = browser.and_then(|browser| browser.host()) else {
+                if probe {
+                    eprintln!("SCHEME_PROBE welcome favicon no-welcome-browser host={}", self.host);
+                }
+                self.state.finish_welcome_favicon_fetch(&self.host);
+                return;
+            };
+            let url = format!("https://{}/favicon.ico", self.host);
+            let mut callback =
+                super::handlers::CefWelcomeFaviconCallback::new(
+                    self.host.clone(),
+                    Arc::clone(&self.state),
+                );
+            if probe {
+                eprintln!("SCHEME_PROBE welcome favicon download host={} url={url}", self.host);
+            }
+            browser_host.download_image(
+                Some(&CefString::from(url.as_str())),
+                1,
+                64,
+                0,
+                Some(&mut callback),
+            );
         }
     }
 }

@@ -52,10 +52,14 @@ const WELCOME_HTML: &str = include_str!("../../../assets/welcome.html");
 
 /// Strict CSP sent as a response header (the page meta tag carries the
 /// same policy): nothing loads except this origin's fonts/images and the
-/// same-scheme action endpoint.
+/// same-scheme action endpoint. The one cross-origin image allowance
+/// is `https://*/favicon.ico`: CEF `download_image` fetches through
+/// this page's renderer, so the renderer-side fetch of a custom
+/// Essential's own favicon must pass img-src (Task 5 live check:
+/// without it the download completes with status 0).
 const WELCOME_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; \
-script-src 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; \
-connect-src tessera:; base-uri 'none'; form-action 'none'";
+script-src 'unsafe-inline'; img-src 'self' data: https://*/favicon.ico; \
+font-src 'self' data:; connect-src tessera:; base-uri 'none'; form-action 'none'";
 
 /// Allowlisted subset font file names (Task 9 lands the bytes; until then
 /// the handler answers 404 and the page falls back to system fonts).
@@ -133,15 +137,57 @@ pub(super) fn route_for_path(path: &str) -> SchemeRoute {
     }
 }
 
+/// Per-label favicon host rules (the host-fetch boundary): ASCII,
+/// at most 253 bytes overall, at least two labels, each label
+/// 1..=63 bytes of `[a-zA-Z0-9-]` starting with a letter (never a
+/// digit or hyphen) and never ending with a hyphen; the final label
+/// (TLD) is alphabetic and at least 2 bytes. Empty labels (`a..b`)
+/// fail the length check.
 fn valid_favicon_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && !host.starts_with(['.', '-'])
-        && !host.ends_with(['.', '-'])
-        && host.contains('.')
-        && host
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return false;
+    }
+    let mut count = 0usize;
+    let mut last_len = 0usize;
+    let mut last_alpha = true;
+    for label in host.split('.') {
+        count += 1;
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() || label.ends_with('-') {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        {
+            return false;
+        }
+        last_len = label.len();
+        last_alpha = bytes.iter().all(|byte| byte.is_ascii_alphabetic());
+    }
+    count >= 2 && last_len >= 2 && last_alpha
+}
+
+/// Lowercase-normalized favicon host, iff [`valid_favicon_host`]
+/// accepts it. This normalized form is the only string ever
+/// interpolated into a host-to-page script or a fetch URL.
+pub(super) fn normalized_favicon_host(host: &str) -> Option<String> {
+    let lowered = host.to_ascii_lowercase();
+    valid_favicon_host(&lowered).then_some(lowered)
+}
+
+/// Host-to-page push script for an arrived favicon. Returns `None`
+/// for any host the validator rejects, so raw page input can never
+/// reach the script string (Task 5 ruling 3).
+pub(super) fn welcome_favicon_script(host: &str) -> Option<String> {
+    let host = normalized_favicon_host(host)?;
+    Some(format!("window.__tesseraFavicon?.({host:?});"))
 }
 
 fn is_welcome_document_url(url: &str) -> bool {
@@ -224,9 +270,10 @@ pub(super) fn request_method_allowed(method: &str) -> bool {
     method.eq_ignore_ascii_case("GET")
 }
 
-/// Bundled starter favicon bytes for a host (Task 4 adds host-fetched
-/// cache entries here). `None` → 404 and the page shows a letter tile.
-fn starter_favicon(host: &str) -> Option<(&'static [u8], &'static str)> {
+/// Bundled starter favicon bytes for a host, served locally.
+/// `None` → fall through to the host-fetched cache, else 404 and the
+/// page shows a letter tile.
+pub(super) fn starter_favicon(host: &str) -> Option<(&'static [u8], &'static str)> {
     match host {
         "github.com" => Some((
             include_bytes!("../../../assets/favicons/favicon-github.ico"),
@@ -285,6 +332,13 @@ fn not_found() -> Served {
 /// includes); the action endpoint answers 204 after the factory has
 /// validated and queued the action (invalid actions never reach here).
 fn serve_route(route: &SchemeRoute) -> Served {
+    serve_route_with_cache(route, None)
+}
+
+/// [`serve_route`] with the host-fetched favicon cache consulted for
+/// the favicon route (bundled starters first, then cached bytes,
+/// else 404). The factory looks up at most the one requested host.
+fn serve_route_with_cache(route: &SchemeRoute, cached_favicon: Option<&[u8]>) -> Served {
     match route {
         SchemeRoute::Index => Served {
             status: 200,
@@ -314,7 +368,17 @@ fn serve_route(route: &SchemeRoute) -> Served {
                 headers: vec![("Cache-Control".to_owned(), "no-store".to_owned())],
                 body: Arc::new(bytes.to_vec()),
             },
-            None => not_found(),
+            None => match cached_favicon {
+                Some(bytes) => Served {
+                    status: 200,
+                    status_text: "OK",
+                    // Host-fetched bytes are CEF-decoded PNG.
+                    mime: "image/png",
+                    headers: vec![("Cache-Control".to_owned(), "no-store".to_owned())],
+                    body: Arc::new(bytes.to_vec()),
+                },
+                None => not_found(),
+            },
         },
         SchemeRoute::Action { .. } => Served {
             status: 204,
@@ -507,7 +571,11 @@ wrap_scheme_handler_factory! {
                     Err(_) => not_found(),
                 }
             } else {
-                serve_route(&route)
+                let cached_favicon = match &route {
+                    SchemeRoute::Favicon(host) => self.state.welcome_favicon(host),
+                    _ => None,
+                };
+                serve_route_with_cache(&route, cached_favicon.as_deref())
             };
             Some(WelcomeResourceHandler::new(
                 served.status,
@@ -782,6 +850,141 @@ mod tests {
         assert!(
             !window.contains("checkedName(\"preset\")"),
             "display names are rejected by the bridge validator: {window}"
+        );
+    }
+
+    #[test]
+    fn starter_favicon_serves_bundled_bytes_and_unknown_host_404s() {
+        use super::{serve_route, starter_favicon};
+        let (bytes, mime) = starter_favicon("github.com").expect("starter bundled");
+        let served = serve_route(&SchemeRoute::Favicon("github.com".to_owned()));
+        assert_eq!(served.status, 200);
+        assert_eq!(served.mime, mime);
+        assert_eq!(served.body.as_slice(), bytes);
+        let served = serve_route(&SchemeRoute::Favicon("unknown.example.com".to_owned()));
+        assert_eq!(served.status, 404, "unknown host without cache 404s");
+    }
+
+    #[test]
+    fn cached_favicon_serves_when_no_starter_matches() {
+        use super::serve_route_with_cache;
+        let cached = vec![0x89, b'P', b'N', b'G'];
+        let served = serve_route_with_cache(
+            &SchemeRoute::Favicon("news.ycombinator.com".to_owned()),
+            Some(&cached),
+        );
+        assert_eq!(served.status, 200);
+        assert_eq!(served.mime, "image/png");
+        assert_eq!(served.body.as_slice(), cached.as_slice());
+        // Bundled starters win over the cache (brief order).
+        let served = serve_route_with_cache(
+            &SchemeRoute::Favicon("github.com".to_owned()),
+            Some(&cached),
+        );
+        assert_eq!(served.mime, "image/x-icon");
+        assert_ne!(served.body.as_slice(), cached.as_slice());
+    }
+
+    #[test]
+    fn favicon_route_rejects_malformed_hosts_per_label() {
+        for path in [
+            "/favicon/a..b.com",
+            "/favicon/-example.com",
+            "/favicon/example-.com",
+            "/favicon/example.-com",
+            "/favicon/1example.com",
+            "/favicon/example.c",
+            "/favicon/example.123",
+            "/favicon/localhost",
+        ] {
+            assert_eq!(route_for_path(path), SchemeRoute::NotFound, "{path}");
+        }
+        let long_label = format!("/favicon/{}.com", "a".repeat(64));
+        assert_eq!(route_for_path(&long_label), SchemeRoute::NotFound);
+        let total_254 = format!(
+            "/favicon/{}.{}.{}.{}.co",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(59)
+        );
+        assert_eq!(route_for_path(&total_254), SchemeRoute::NotFound);
+        assert_eq!(
+            route_for_path("/favicon/News.YCombinator.COM"),
+            SchemeRoute::Favicon("news.ycombinator.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn welcome_favicon_script_validates_before_interpolation() {
+        use super::welcome_favicon_script;
+        assert_eq!(
+            welcome_favicon_script("news.ycombinator.com").as_deref(),
+            Some("window.__tesseraFavicon?.(\"news.ycombinator.com\");")
+        );
+        for bad in [
+            "exa\"mple.com",
+            "münchen.de",
+            "-example.com",
+            "a..b.com",
+            "1example.com",
+        ] {
+            assert_eq!(welcome_favicon_script(bad), None, "{bad}");
+        }
+        let overlong = format!("{}.com", "a".repeat(250));
+        assert_eq!(welcome_favicon_script(&overlong), None);
+        assert_eq!(
+            welcome_favicon_script("EXAMPLE.COM").as_deref(),
+            Some("window.__tesseraFavicon?.(\"example.com\");"),
+            "case normalizes before interpolation"
+        );
+    }
+
+    #[test]
+    fn welcome_csp_allows_only_favicon_paths_cross_origin() {
+        // CEF download_image fetches through the welcome renderer, so
+        // img-src must admit exactly https://<host>/favicon.ico
+        // (header + meta in agreement), and no broader https image
+        // allowance may creep in.
+        assert!(
+            super::WELCOME_CSP.contains("img-src 'self' data: https://*/favicon.ico;"),
+            "header CSP favicon allowance: {}",
+            super::WELCOME_CSP
+        );
+        assert!(
+            super::WELCOME_HTML.contains("img-src 'self' data: https://*/favicon.ico;"),
+            "page meta CSP must mirror the header allowance"
+        );
+        assert!(
+            !super::WELCOME_CSP.contains("img-src 'self' data: https:;")
+                && !super::WELCOME_CSP.contains("img-src https:"),
+            "no bare https: image allowance: {}",
+            super::WELCOME_CSP
+        );
+    }
+
+    #[test]
+    fn shipped_page_has_favicon_push_callback_and_accurate_comment() {
+        let html = super::WELCOME_HTML;
+        assert!(
+            html.contains("window.__tesseraFavicon"),
+            "page must define the host favicon push callback"
+        );
+        assert!(
+            html.contains("served locally"),
+            "head comment must say bundled/custom favicons are served locally"
+        );
+        assert!(
+            html.contains("fetched by the host via CEF"),
+            "head comment must say custom hosts are fetched by the host via CEF"
+        );
+        assert!(
+            html.contains("letter fallback"),
+            "head comment must keep the letter-fallback truth for unfetched hosts"
+        );
+        assert!(
+            html.contains("maxlength=\"253\""),
+            "essential host input must cap overlong input like the server validator"
         );
     }
 

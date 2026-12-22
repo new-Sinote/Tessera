@@ -101,8 +101,8 @@ impl BrowserShell {
         self.reconcile_engine();
     }
 
-    /// Removes tabs created during live preview (Essentials pinning;
-    /// empty until Task 5) and sheds their cached icons.
+    /// Removes tabs created during live preview (Essentials pinning)
+    /// and sheds their cached icons.
     fn remove_preview_created_tabs(&mut self, ids: Vec<u64>) {
         for id in ids {
             self.session.close_tab_by_id(id);
@@ -195,11 +195,68 @@ impl BrowserShell {
         Ok("Welcome choice applied".to_owned())
     }
 
+    /// Pins one Essential host live: creates a pinned, unloaded
+    /// session tab (tracked in `created_tab_ids` so Skip/Reset can
+    /// remove it) unless a pinned tab for the host already exists —
+    /// pre-existing pins are never duplicated or tracked. Always
+    /// requests the host favicon (engine dedupes starter/cached/
+    /// in-flight hosts). Memory-only: persistence rides the normal
+    /// session save on Complete.
+    pub(super) fn pin_welcome_essential(&mut self, host: &str) {
+        if self.session.pinned_tab_id_for_host(host).is_none() {
+            if let Some(id) = self.session.open_pinned_essential_tab(host) {
+                if let Some(preview) = &mut self.welcome_preview {
+                    if !preview.created_tab_ids.contains(&id) {
+                        preview.created_tab_ids.push(id);
+                    }
+                }
+            }
+        }
+        self.request_welcome_favicon(host);
+    }
+
+    /// Reconciles preview Essentials to the page's checked-host set
+    /// (`toggle_essential`): pins every listed host, removes
+    /// preview-created tabs the page unchecked. Pre-existing pins
+    /// are untouched (they are not tracked).
+    pub(super) fn set_welcome_essentials(&mut self, hosts: &[String]) {
+        for host in hosts {
+            self.pin_welcome_essential(host);
+        }
+        let stale: Vec<u64> = match &self.welcome_preview {
+            Some(preview) => preview
+                .created_tab_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.session.tab_by_id(*id).is_none_or(|tab| {
+                        !hosts
+                            .iter()
+                            .any(|host| host == &tessera_browser::core::host_of(&tab.url))
+                    })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        if let Some(preview) = &mut self.welcome_preview {
+            preview.created_tab_ids.retain(|id| !stale.contains(id));
+        }
+        self.remove_preview_created_tabs(stale);
+    }
+
+    /// Asks the engine to fetch+serve one host's favicon (no-op
+    /// without an engine, e.g. tests; invalid hosts are refused
+    /// engine-side before any fetch or script interpolation).
+    fn request_welcome_favicon(&self, host: &str) {
+        if let Some(engine) = &self.engine {
+            engine.fetch_welcome_favicon(host);
+        }
+    }
+
     /// Routes validated welcome-bridge actions (Task 2 queue) to
     /// their live-preview effects. Preview/select/essential actions
     /// are silent; terminal failures (complete/open_new_tab persist
-    /// errors) toast and keep the welcome open. Essential pinning
-    /// itself is Task 5 — those actions arrive validated but inert.
+    /// errors) toast and keep the welcome open.
     pub(super) fn handle_welcome_actions(&mut self, actions: Vec<WelcomeAction>) {
         for action in actions {
             match action {
@@ -221,7 +278,12 @@ impl BrowserShell {
                         self.apply_welcome_preview(PreviewChoice::Custom { density, saver });
                     }
                 }
-                WelcomeAction::ToggleEssential(_) | WelcomeAction::AddEssential(_) => {}
+                WelcomeAction::ToggleEssential(hosts) => {
+                    self.set_welcome_essentials(&hosts);
+                }
+                WelcomeAction::AddEssential(host) => {
+                    self.pin_welcome_essential(&host);
+                }
                 WelcomeAction::Complete => {
                     if let Err(err) = self.complete_welcome_preview() {
                         self.show_toast(format!("Welcome choice not saved: {err}"));

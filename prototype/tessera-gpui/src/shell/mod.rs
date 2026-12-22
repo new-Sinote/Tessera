@@ -4961,6 +4961,17 @@ mod tests {
         Ok((shell, path))
     }
 
+    fn pinned_essentials_for(shell: &BrowserShell, host: &str) -> Vec<u64> {
+        shell
+            .session
+            .default_tabs
+            .iter()
+            .chain(shell.session.spaces.iter().flat_map(|space| &space.tabs))
+            .filter(|tab| tab.pinned && tessera_browser::core::host_of(&tab.url) == host)
+            .map(|tab| tab.id)
+            .collect()
+    }
+
     #[expect(
         clippy::permissions_set_readonly_false,
         reason = "test cleanup restores write access to the temp settings file so it can be deleted"
@@ -5283,6 +5294,125 @@ mod tests {
             shell.settings.appearance.density,
             Density::Compact,
             "post-OpenNewTab preview must not run (Calm is Compact)"
+        );
+    }
+
+    #[test]
+    fn welcome_toggle_essential_creates_one_pinned_tab_and_tracks_it() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let active_before = active_id(&shell);
+        shell.open_welcome_rerun();
+        shell.handle_welcome_actions(vec![WelcomeAction::ToggleEssential(vec![
+            "github.com".to_owned()
+        ])]);
+        let pinned = pinned_essentials_for(&shell, "github.com");
+        assert_eq!(pinned.len(), 1, "toggle on creates exactly one pinned tab");
+        assert_eq!(
+            shell
+                .welcome_preview
+                .as_ref()
+                .expect("preview open")
+                .created_tab_ids,
+            pinned,
+            "created id is tracked for skip/reset removal"
+        );
+        let tab = shell.session.tab_by_id(pinned[0]).expect("pinned tab");
+        assert!(
+            tab.pinned && tab.discarded,
+            "essential stays unloaded until opened"
+        );
+        assert_eq!(
+            active_id(&shell),
+            active_before,
+            "pinning must not select it"
+        );
+        // Toggle off (empty checked list) removes exactly the created tab.
+        shell.handle_welcome_actions(vec![WelcomeAction::ToggleEssential(Vec::new())]);
+        assert!(pinned_essentials_for(&shell, "github.com").is_empty());
+        assert!(shell
+            .welcome_preview
+            .as_ref()
+            .expect("preview still open")
+            .created_tab_ids
+            .is_empty());
+    }
+
+    #[test]
+    fn welcome_add_essential_idempotent_and_skip_removes_created_only() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        // Pre-existing pin (before welcome opens): never tracked.
+        let pre = shell
+            .session
+            .open_pinned_essential_tab("example.com")
+            .expect("pre-existing pin");
+        shell.open_welcome_rerun();
+        shell.handle_welcome_actions(vec![
+            WelcomeAction::AddEssential("news.ycombinator.com".to_owned()),
+            WelcomeAction::AddEssential("news.ycombinator.com".to_owned()),
+            WelcomeAction::ToggleEssential(vec![
+                "example.com".to_owned(),
+                "news.ycombinator.com".to_owned(),
+            ]),
+        ]);
+        assert_eq!(
+            pinned_essentials_for(&shell, "news.ycombinator.com").len(),
+            1,
+            "repeated add/toggle creates no duplicate"
+        );
+        assert_eq!(
+            pinned_essentials_for(&shell, "example.com"),
+            vec![pre],
+            "pre-existing pin is not duplicated by toggle-on"
+        );
+        assert_eq!(
+            shell
+                .welcome_preview
+                .as_ref()
+                .expect("preview open")
+                .created_tab_ids
+                .len(),
+            1,
+            "only the welcome-created tab is tracked"
+        );
+        // Restart-preview removes created tabs live, keeps pre-existing.
+        shell.handle_welcome_actions(vec![WelcomeAction::ResetPreview]);
+        assert!(pinned_essentials_for(&shell, "news.ycombinator.com").is_empty());
+        assert_eq!(pinned_essentials_for(&shell, "example.com"), vec![pre]);
+        assert!(shell.welcome_preview.is_some(), "reset keeps welcome open");
+        // Re-add, then Skip (abandon): created gone, pre-existing untouched.
+        shell.handle_welcome_actions(vec![WelcomeAction::AddEssential(
+            "news.ycombinator.com".to_owned(),
+        )]);
+        assert_eq!(
+            pinned_essentials_for(&shell, "news.ycombinator.com").len(),
+            1
+        );
+        shell.handle_welcome_actions(vec![WelcomeAction::Skip]);
+        assert!(
+            pinned_essentials_for(&shell, "news.ycombinator.com").is_empty(),
+            "abandon removes all created essentials"
+        );
+        assert_eq!(
+            pinned_essentials_for(&shell, "example.com"),
+            vec![pre],
+            "abandon leaves pre-existing pins untouched"
+        );
+        assert!(shell.welcome_preview.is_none());
+    }
+
+    #[test]
+    fn welcome_complete_keeps_created_essentials_pinned() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.open_welcome_rerun();
+        shell.handle_welcome_actions(vec![
+            WelcomeAction::ToggleEssential(vec!["github.com".to_owned()]),
+            WelcomeAction::Complete,
+        ]);
+        assert!(shell.welcome_preview.is_none(), "complete closes preview");
+        assert_eq!(
+            pinned_essentials_for(&shell, "github.com").len(),
+            1,
+            "completed essentials persist as pinned tabs"
         );
     }
 
@@ -5937,10 +6067,26 @@ mod tests {
         );
         assert_eq!(
             shell.session.total_tabs(),
-            tabs_before,
-            "essential pinning is Task 5, not Task 3"
+            tabs_before + 1,
+            "toggle+add of the same host pin exactly one essential (Task 5)"
+        );
+        assert_eq!(pinned_essentials_for(&shell, "example.com").len(), 1);
+        assert_eq!(
+            shell
+                .welcome_preview
+                .as_ref()
+                .expect("preview open")
+                .created_tab_ids
+                .len(),
+            1
         );
         shell.handle_welcome_actions(vec![WelcomeAction::Skip]);
+        assert_eq!(
+            shell.session.total_tabs(),
+            tabs_before,
+            "skip removes the preview-created essential"
+        );
+        assert!(pinned_essentials_for(&shell, "example.com").is_empty());
         assert_eq!(shell.settings, snapshot, "skip restores the snapshot");
         assert!(shell.welcome.is_none() && shell.welcome_preview.is_none());
         assert!(
