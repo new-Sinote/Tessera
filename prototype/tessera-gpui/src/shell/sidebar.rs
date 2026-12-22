@@ -809,6 +809,9 @@ impl BrowserShell {
                     .rounded(px(crate::theme::RADIUS_ROW))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.sidebar_accent))
+                    .drag_over::<DraggedTab>(move |style, _dragged, _window, _cx| {
+                        style.bg(gpui_kit::rgba(crate::theme::SURFACE_TAB_ACTIVE))
+                    })
                     .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
                         this.file_tab_by_drag(dragged.tab_id, 0, window, cx);
                     }))
@@ -845,6 +848,9 @@ impl BrowserShell {
                     .rounded(px(crate::theme::RADIUS_ROW))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.sidebar_accent))
+                    .drag_over::<DraggedTab>(move |style, _dragged, _window, _cx| {
+                        style.bg(gpui_kit::rgba(crate::theme::SURFACE_TAB_ACTIVE))
+                    })
                     .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
                         this.file_tab_by_drag(dragged.tab_id, area, window, cx);
                     }))
