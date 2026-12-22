@@ -251,6 +251,31 @@ impl Default for CefState {
     }
 }
 
+/// Cap on validated welcome actions awaiting shell drain. The page
+/// sends discrete preview events (radio changes) and the shell drains
+/// on every wake, so 64 is a wide margin; beyond that the shell is
+/// wedged and dropping the newest action beats growing memory without
+/// bound on the CEF UI thread.
+pub(crate) const WELCOME_ACTION_QUEUE_CAP: usize = 64;
+
+impl CefState {
+    /// Queue one validated welcome action for the shell. Returns
+    /// `false` (action dropped, queue unchanged) when the queue is
+    /// already at [`WELCOME_ACTION_QUEUE_CAP`] — drop-newest, so the
+    /// oldest pending action (often the terminal one) still lands.
+    pub(crate) fn push_welcome_action(
+        &self,
+        action: crate::core::welcome_action::WelcomeAction,
+    ) -> bool {
+        let mut queue = lock(&self.welcome_actions);
+        if queue.len() >= WELCOME_ACTION_QUEUE_CAP {
+            return false;
+        }
+        queue.push_back(action);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +291,32 @@ mod tests {
         assert_eq!(first.next_request_id.fetch_add(1, Ordering::Relaxed), 1);
         assert_eq!(first.next_request_id.fetch_add(1, Ordering::Relaxed), 2);
         assert_eq!(second.next_request_id.fetch_add(1, Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn welcome_action_queue_caps_and_drops_newest() {
+        use crate::core::welcome_action::WelcomeAction;
+        let state = CefState::default();
+        for i in 0..WELCOME_ACTION_QUEUE_CAP {
+            assert!(
+                state.push_welcome_action(WelcomeAction::PreviewPreset(format!("p{i}"))),
+                "push {i} fits"
+            );
+        }
+        assert!(
+            !state.push_welcome_action(WelcomeAction::Skip),
+            "overflow push is dropped (newest), never queued"
+        );
+        let queue = lock(&state.welcome_actions);
+        assert_eq!(queue.len(), WELCOME_ACTION_QUEUE_CAP);
+        assert_eq!(
+            queue.front(),
+            Some(&WelcomeAction::PreviewPreset("p0".to_owned())),
+            "oldest retained"
+        );
+        assert!(
+            queue.iter().all(|action| *action != WelcomeAction::Skip),
+            "the dropped newest action is absent"
+        );
     }
 }

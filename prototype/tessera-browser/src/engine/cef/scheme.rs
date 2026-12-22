@@ -44,9 +44,9 @@ pub(super) fn scheme_probe_enabled() -> bool {
 }
 
 /// The exact welcome document URLs (standard schemes normalize the empty
-/// path to `/`, so both spellings name the same document).
-pub(super) const WELCOME_URL: &str = "tessera://welcome";
-pub(super) const WELCOME_URL_SLASH: &str = "tessera://welcome/";
+/// path to `/`, so both spellings name the same document). Alias of
+/// the shared core literal — one definition for every gate.
+pub(super) const WELCOME_URL_SLASH: &str = crate::core::welcome_action::WELCOME_DOCUMENT_URL_SLASH;
 
 const WELCOME_HTML: &str = include_str!("../../../assets/welcome.html");
 
@@ -119,7 +119,7 @@ pub(super) fn route_for_path(path: &str) -> SchemeRoute {
                 SchemeRoute::NotFound
             }
         }
-        "action" => {
+        head if head == crate::core::welcome_action::WELCOME_ACTION_SEGMENT => {
             if !tail.is_empty() && tail.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_') {
                 SchemeRoute::Action {
                     event: tail.to_owned(),
@@ -145,7 +145,25 @@ fn valid_favicon_host(host: &str) -> bool {
 }
 
 fn is_welcome_document_url(url: &str) -> bool {
-    url == WELCOME_URL || url == WELCOME_URL_SLASH
+    crate::core::welcome_action::is_welcome_document_url(url)
+}
+
+/// Probe-log target for one factory request: action paths are
+/// redacted wholesale (queries may carry Essential hosts) whenever
+/// the URL path starts with the action prefix — classified or not —
+/// and as a belt-and-braces measure for classified action routes.
+/// Everything else logs in full. Pure; unit-tested.
+pub(super) fn probe_log_target(url: &str, route: &SchemeRoute) -> String {
+    let path = url::Url::parse(url)
+        .map(|parsed| parsed.path().to_owned())
+        .unwrap_or_default();
+    if crate::core::welcome_action::welcome_action_path(&path)
+        || matches!(route, SchemeRoute::Action { .. })
+    {
+        "<redacted welcome action>".to_owned()
+    } else {
+        url.to_owned()
+    }
 }
 
 /// May this navigation to `url` proceed as the welcome document? Only the
@@ -447,16 +465,12 @@ wrap_scheme_handler_factory! {
             };
             let allowed = scheme_factory_allowed(browser_id, welcome_id, frame_is_main, &frame_url);
             if scheme_probe_enabled() {
-                // Action queries may carry hosts: log the event name
-                // only, never the full query string.
-                match &route {
-                    SchemeRoute::Action { event, .. } => eprintln!(
-                        "SCHEME_PROBE create browser_id={browser_id} welcome_id={welcome_id} main={frame_is_main} frame_url={frame_url} action_event={event} method={method} allowed={allowed}"
-                    ),
-                    _ => eprintln!(
-                        "SCHEME_PROBE create browser_id={browser_id} welcome_id={welcome_id} main={frame_is_main} frame_url={frame_url} url={url} method={method} allowed={allowed}"
-                    ),
-                }
+                // Action queries may carry hosts: any action-shaped
+                // path is redacted wholesale (see `probe_log_target`).
+                eprintln!(
+                    "SCHEME_PROBE create browser_id={browser_id} welcome_id={welcome_id} main={frame_is_main} frame_url={frame_url} url={} method={method} allowed={allowed}",
+                    probe_log_target(&url, &route)
+                );
             }
             if !allowed {
                 // Not the welcome browser's welcome main frame: CEF sees
@@ -474,14 +488,14 @@ wrap_scheme_handler_factory! {
                 }
                 match crate::core::welcome_action::parse_welcome_action(event, query) {
                     Ok(action) => {
-                        {
-                            let mut queue =
-                                crate::engine::cef_state::lock(&self.state.welcome_actions);
-                            queue.push_back(action);
-                        }
-                        let waker = crate::engine::cef_state::lock(&self.state.waker).clone();
-                        if let Some(waker) = waker {
-                            waker.engine_wake();
+                        // Bounded queue: `false` means drop-newest at
+                        // cap (no state change, so no wake needed).
+                        if self.state.push_welcome_action(action) {
+                            let waker =
+                                crate::engine::cef_state::lock(&self.state.waker).clone();
+                            if let Some(waker) = waker {
+                                waker.engine_wake();
+                            }
                         }
                         serve_route(&route)
                     }
@@ -642,6 +656,75 @@ mod tests {
         assert!(!request_method_allowed(""));
         assert!(!request_method_allowed("POST"));
         assert!(!request_method_allowed("HEAD"));
+    }
+
+    #[test]
+    fn shipped_page_has_no_page_side_escape_handler() {
+        // Single-owner Esc: the shell owns Escape (CloseFindAction
+        // priority); the shipped page must not swallow it.
+        assert!(
+            !super::WELCOME_HTML.contains("Escape"),
+            "page must not handle Escape; the shell owns it"
+        );
+        // The Skip button still sends the skip action via skip().
+        assert!(
+            super::WELCOME_HTML.contains("notifyHost(\"skip\")"),
+            "Skip button must still notify the host"
+        );
+    }
+
+    #[test]
+    fn shipped_page_host_validation_mirrors_server_bounds() {
+        // Page-side Essential validation mirrors the server rules so a
+        // bad host cannot be pinned locally then 404 at the bridge.
+        assert!(
+            super::WELCOME_HTML.contains("validEssentialHost"),
+            "page needs the shared host validator"
+        );
+        assert!(
+            super::WELCOME_HTML.contains("host.length > 253"),
+            "page must enforce the 253-byte total cap"
+        );
+        assert!(
+            super::WELCOME_HTML.contains("label.length > 63"),
+            "page must enforce the 63-byte label cap"
+        );
+    }
+
+    #[test]
+    fn probe_log_target_redacts_action_paths() {
+        use super::probe_log_target;
+        // Ordinary requests log in full.
+        assert_eq!(
+            probe_log_target("tessera://welcome/", &SchemeRoute::Index),
+            "tessera://welcome/"
+        );
+        assert_eq!(
+            probe_log_target(
+                "tessera://welcome/favicon/github.com",
+                &SchemeRoute::Favicon("github.com".to_owned())
+            ),
+            "tessera://welcome/favicon/github.com"
+        );
+        // Classified actions redact the query (hosts live there).
+        let redacted = probe_log_target(
+            "tessera://welcome/action/add_essential?host=secret.example.com",
+            &SchemeRoute::Action {
+                event: "add_essential".to_owned(),
+                query: "host=secret.example.com".to_owned(),
+            },
+        );
+        assert!(!redacted.contains("secret"), "query leaked: {redacted}");
+        // Action-shaped paths that did NOT classify (e.g. multi-segment
+        // remainder -> NotFound) redact too: the path prefix decides.
+        let unclassified = probe_log_target(
+            "tessera://welcome/action/preview_preset/extra?host=secret.example.com",
+            &SchemeRoute::NotFound,
+        );
+        assert!(
+            !unclassified.contains("secret"),
+            "unclassified action path leaked: {unclassified}"
+        );
     }
 
     #[test]

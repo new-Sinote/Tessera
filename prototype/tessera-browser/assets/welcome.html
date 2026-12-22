@@ -501,11 +501,12 @@
   function el(id) { return document.getElementById(id); }
   /* Host bridge: same-origin GET to the engine scheme handler
      (tessera://welcome/action/<event>?<params>). Validated actions queue
-     engine-side and surface as a GPUI toast — that toast is the only
-     feedback, so the page shows nothing extra. Preview events are
-     superseded by the next change and drop quietly on failure; terminal
-     events (skip/complete/open_new_tab) retry once so a transient
-     failure cannot silently lose them. */
+     engine-side; the shell applies preview/complete/skip effects live
+     beside this page (a GPUI toast appears only if persisting the
+     finished choice fails). Preview events are superseded by the next
+     change and drop quietly on failure; terminal events
+     (skip/complete/open_new_tab) retry once so a transient failure
+     cannot silently lose them. */
   function notifyHost(event, params) {
     var qs = params ? "?" + new URLSearchParams(params).toString() : "";
     var url = "tessera://welcome/action/" + event + qs;
@@ -704,12 +705,29 @@
     });
     updateEssentialCount();
   }
+  /* Mirror of the server host rules (core welcome_action): total
+     length <= 253, labels of 1-63 [a-z0-9-] with no leading/trailing
+     hyphen or empty labels, alphabetic TLD of 2+. The server stays
+     authoritative and re-validates whatever reaches the bridge. */
+  function validEssentialHost(host) {
+    if (!host || host.length > 253) return false;
+    var labels = host.split(".");
+    if (labels.length < 2) return false;
+    for (var i = 0; i < labels.length; i++) {
+      var label = labels[i];
+      if (label.length === 0 || label.length > 63) return false;
+      if (label.charAt(0) === "-" || label.charAt(label.length - 1) === "-") return false;
+      if (!/^[a-z0-9-]+$/.test(label)) return false;
+    }
+    var tld = labels[labels.length - 1];
+    return tld.length >= 2 && /^[a-z]+$/.test(tld);
+  }
   function renderAddEssential() {
     var input = el("essentialInput");
     var hint = el("addHint");
     function add() {
-      var host = input.value.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0].split("?")[0].replace(/^www\./, "");
-      if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(host)) { hint.textContent = "Enter a site like example.com"; return; }
+      var host = input.value.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0].split("?")[0].replace(/^www\./, "").replace(/\.$/, "");
+      if (!validEssentialHost(host)) { hint.textContent = "Enter a site like example.com"; return; }
       if (document.querySelector('input[name="essential"][data-host="' + host + '"]')) { hint.textContent = host + " is already in your list"; return; }
       var first = host.split(".")[0];
       var name = first.charAt(0).toUpperCase() + first.slice(1);
@@ -845,9 +863,8 @@
     syncBrowserCopy();
     show(0, false);
   });
-  document.addEventListener("keydown", function (ev) {
-    if (ev.key === "Escape" && step < 7) { ev.preventDefault(); skip(); }
-  });
+  /* The Esc key is single-owned by the shell: the page never handles
+     it. The Skip button above sends the skip action via skip(). */
 
   renderDetected();
   renderBrowsers();

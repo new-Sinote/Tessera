@@ -137,16 +137,6 @@ fn shields_override_for(
     guard.get(&key).copied().unwrap_or_default()
 }
 
-/// Is this URL a welcome bridge action request (`tessera://welcome/action/…`)?
-/// Pure classification for the layer-2 resource gate; unit-tested.
-fn is_welcome_action_url(url: &str) -> bool {
-    url::Url::parse(url).is_ok_and(|parsed| {
-        parsed.scheme() == "tessera"
-            && parsed.host_str() == Some("welcome")
-            && parsed.path().starts_with("/action/")
-    })
-}
-
 /// F4: strict referrer trimming for cross-origin requests (unless
 /// the site allows the full referrer): https->http drops entirely,
 /// cross-origin keeps origin only, same-origin keeps full.
@@ -498,7 +488,7 @@ wrap_resource_request_handler! {
                 if !self.is_welcome {
                     return ReturnValue::CANCEL;
                 }
-                if is_welcome_action_url(&url) {
+                if crate::core::welcome_action::is_welcome_action_url(&url) {
                     let frame_ok = frame.as_ref().is_some_and(|frame| {
                         frame.is_main() != 0
                             && crate::core::welcome_action::welcome_action_allowed(
@@ -631,7 +621,7 @@ mod tests {
 
     #[test]
     fn welcome_action_url_classification() {
-        use super::is_welcome_action_url;
+        use crate::core::welcome_action::is_welcome_action_url;
         assert!(is_welcome_action_url("tessera://welcome/action/skip"));
         assert!(is_welcome_action_url(
             "tessera://welcome/action/preview_preset?preset=calm"

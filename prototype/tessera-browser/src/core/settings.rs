@@ -763,6 +763,42 @@ pub fn welcome_origin_settings(current: &Settings, origin: BrowserOrigin) -> Set
     next
 }
 
+/// Live-preview choice from the welcome page (spec §Live preview
+/// semantics). A preview candidate is always computed over the
+/// pre-welcome snapshot, never over the previous preview, so choices
+/// supersede cleanly and skip/reset restore by re-cloning the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewChoice {
+    Preset(FeaturePreset),
+    Origin(BrowserOrigin),
+    Custom {
+        density: Density,
+        saver: MemorySaverMode,
+    },
+}
+
+/// Candidate Settings for a live welcome preview: delegates to the
+/// existing welcome helpers for preset/origin and writes the two
+/// fields directly for custom, then strips the completion flag back
+/// to the snapshot's value. Previewing never completes welcome and
+/// (being pure) never persists — the shell assigns the result in
+/// memory only and persists on completion.
+pub fn preview_settings(snapshot: &Settings, choice: PreviewChoice) -> Settings {
+    let mut next = match choice {
+        PreviewChoice::Preset(preset) => welcome_preset_settings(snapshot, preset),
+        PreviewChoice::Origin(origin) => welcome_origin_settings(snapshot, origin),
+        PreviewChoice::Custom { density, saver } => {
+            let mut next = snapshot.clone();
+            next.appearance.density = density;
+            next.performance.memory_saver = saver;
+            next.sanitize();
+            next
+        }
+    };
+    next.welcome_completed = snapshot.welcome_completed;
+    next
+}
+
 /// Step 5: which v2 preset (if any) these settings match, ignoring
 /// the welcome flag so completing welcome never flips the pill.
 /// NOTE: `Balanced` and `PrivacyFirst` currently produce identical
@@ -1794,6 +1830,65 @@ mod tests {
                 "{origin:?} non-bool untouched"
             );
         }
+    }
+
+    #[test]
+    fn preview_settings_preset_keeps_snapshot_flag_and_user_fields() {
+        let snapshot = user_owned_settings();
+        assert!(!snapshot.welcome_completed);
+        let next = preview_settings(&snapshot, PreviewChoice::Preset(FeaturePreset::Calm));
+        assert_eq!(
+            next.welcome_completed, snapshot.welcome_completed,
+            "preview never completes welcome"
+        );
+        assert_eq!(
+            next.appearance.density,
+            Density::Compact,
+            "Calm seed density"
+        );
+        assert_eq!(next.appearance.language, "de", "language kept");
+        assert_eq!(next.appearance.ui_zoom, 1.25, "zoom kept");
+        assert_eq!(
+            next.privacy.history_retention,
+            HistoryRetention::Days7,
+            "retention kept"
+        );
+        assert!(next.privacy.crash_reporting, "crash flag kept");
+        // Snapshot already completed (re-run): flag stays true.
+        let mut done = snapshot.clone();
+        done.welcome_completed = true;
+        let next_done = preview_settings(&done, PreviewChoice::Preset(FeaturePreset::Calm));
+        assert!(next_done.welcome_completed, "re-run preview keeps flag");
+    }
+
+    #[test]
+    fn preview_settings_origin_delegates_and_strips_completion() {
+        let snapshot = user_owned_settings();
+        let next = preview_settings(
+            &snapshot,
+            PreviewChoice::Origin(BrowserOrigin::BravePrivacy),
+        );
+        let mut expected = welcome_origin_settings(&snapshot, BrowserOrigin::BravePrivacy);
+        expected.welcome_completed = snapshot.welcome_completed;
+        assert_eq!(next, expected);
+        assert!(!next.welcome_completed);
+    }
+
+    #[test]
+    fn preview_settings_custom_changes_only_density_and_saver() {
+        let mut snapshot = user_owned_settings();
+        snapshot.welcome_completed = true;
+        let next = preview_settings(
+            &snapshot,
+            PreviewChoice::Custom {
+                density: Density::Compact,
+                saver: MemorySaverMode::Aggressive,
+            },
+        );
+        let mut expected = snapshot.clone();
+        expected.appearance.density = Density::Compact;
+        expected.performance.memory_saver = MemorySaverMode::Aggressive;
+        assert_eq!(next, expected);
     }
 
     #[test]

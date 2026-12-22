@@ -8,6 +8,43 @@
 /// any parsing.
 pub const MAX_QUERY_BYTES: usize = 512;
 
+/// Shared `tessera://welcome` literals. The scheme handler, the
+/// resource-request gate, and the frame gate all classify through
+/// these constants/predicates so the bridge surface has exactly one
+/// definition (no duplicated string matching across engine modules).
+pub const WELCOME_SCHEME: &str = "tessera";
+/// Welcome document host segment (`tessera://welcome`).
+pub const WELCOME_HOST: &str = "welcome";
+/// Exact welcome document URL.
+pub const WELCOME_DOCUMENT_URL: &str = "tessera://welcome";
+/// Welcome document URL with the slash standard schemes normalize to.
+pub const WELCOME_DOCUMENT_URL_SLASH: &str = "tessera://welcome/";
+/// Path prefix of bridge action requests (`/action/<event>`).
+pub const WELCOME_ACTION_PATH_PREFIX: &str = "/action/";
+/// First path segment of bridge action requests.
+pub const WELCOME_ACTION_SEGMENT: &str = "action";
+
+/// Is this URL the exact welcome document (either slash spelling)?
+pub fn is_welcome_document_url(url: &str) -> bool {
+    url == WELCOME_DOCUMENT_URL || url == WELCOME_DOCUMENT_URL_SLASH
+}
+
+/// Does this URL path name a bridge action request?
+pub fn welcome_action_path(path: &str) -> bool {
+    path.starts_with(WELCOME_ACTION_PATH_PREFIX)
+}
+
+/// Is this URL a welcome bridge action request
+/// (`tessera://welcome/action/…`)? Pure classification shared by the
+/// scheme factory and the resource-request gate.
+pub fn is_welcome_action_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == WELCOME_SCHEME
+            && parsed.host_str() == Some(WELCOME_HOST)
+            && welcome_action_path(parsed.path())
+    })
+}
+
 /// One validated action from the welcome page bridge. Produced only by
 /// [`parse_welcome_action`]; the shell drains these from the engine
 /// queue and applies effects (Task 3 owns the effects).
@@ -30,7 +67,7 @@ pub enum WelcomeAction {
 /// scheme factory and the resource request handler enforce the
 /// main-frame half; this is the URL+browser half they share.
 pub fn welcome_action_allowed(frame_url: &str, browser_is_welcome: bool) -> bool {
-    browser_is_welcome && (frame_url == "tessera://welcome" || frame_url == "tessera://welcome/")
+    browser_is_welcome && is_welcome_document_url(frame_url)
 }
 
 const BROWSER_IDS: [&str; 6] = [
@@ -113,11 +150,34 @@ pub fn parse_welcome_action(event: &str, query: &str) -> Result<WelcomeAction, S
                 &params, "host",
             )?)?))
         }
-        "complete" => Ok(WelcomeAction::Complete),
-        "open_new_tab" => Ok(WelcomeAction::OpenNewTab),
-        "skip" => Ok(WelcomeAction::Skip),
-        "reset_preview" => Ok(WelcomeAction::ResetPreview),
+        "complete" => {
+            reject_query(query)?;
+            Ok(WelcomeAction::Complete)
+        }
+        "open_new_tab" => {
+            reject_query(query)?;
+            Ok(WelcomeAction::OpenNewTab)
+        }
+        "skip" => {
+            reject_query(query)?;
+            Ok(WelcomeAction::Skip)
+        }
+        "reset_preview" => {
+            reject_query(query)?;
+            Ok(WelcomeAction::ResetPreview)
+        }
         _ => Err("unknown welcome action event".to_owned()),
+    }
+}
+
+/// No-parameter events refuse any query at all, even a well-formed
+/// one: a stray parameter means the request is not the page's plain
+/// terminal signal.
+fn reject_query(query: &str) -> Result<(), String> {
+    if query.is_empty() {
+        Ok(())
+    } else {
+        Err("welcome action takes no parameters".to_owned())
     }
 }
 
@@ -220,7 +280,7 @@ fn normalize_host(raw: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_welcome_action, welcome_action_allowed, WelcomeAction};
+    use super::{parse_welcome_action, welcome_action_allowed, WelcomeAction, MAX_QUERY_BYTES};
 
     #[test]
     fn valid_preview_preset() {
@@ -387,6 +447,109 @@ mod tests {
         // Empty hosts entries are refused (only a wholly empty list is ok).
         assert!(parse_welcome_action("toggle_essential", "hosts=example.com,").is_err());
         assert!(parse_welcome_action("toggle_essential", "hosts=,example.com").is_err());
+    }
+
+    #[test]
+    fn no_param_events_reject_any_query() {
+        // complete/skip/open_new_tab/reset_preview take no parameters:
+        // any query at all is refused, even a well-formed one.
+        for event in ["complete", "open_new_tab", "skip", "reset_preview"] {
+            assert!(
+                parse_welcome_action(event, "preset=calm").is_err(),
+                "{event} must reject a query"
+            );
+            assert!(
+                parse_welcome_action(event, "x=1").is_err(),
+                "{event} must reject a query"
+            );
+        }
+    }
+
+    #[test]
+    fn query_cap_boundary_with_otherwise_valid_request() {
+        // Exactly 512 bytes of an otherwise-valid toggle list passes;
+        // one byte more (513) is refused by the cap alone.
+        let make_query = |first_label: usize| {
+            let mut hosts = vec![format!("{}.co", "a".repeat(first_label))];
+            hosts.extend(std::iter::repeat_n("a.co", 90).map(ToOwned::to_owned));
+            format!("hosts={}", hosts.join(","))
+        };
+        let at_cap = make_query(53);
+        assert_eq!(at_cap.len(), MAX_QUERY_BYTES, "fixture sits on the cap");
+        assert!(
+            parse_welcome_action("toggle_essential", &at_cap).is_ok(),
+            "512-byte otherwise-valid request passes"
+        );
+        let over_cap = make_query(54);
+        assert_eq!(over_cap.len(), MAX_QUERY_BYTES + 1);
+        assert!(
+            parse_welcome_action("toggle_essential", &over_cap).is_err(),
+            "513-byte request refused by the cap"
+        );
+    }
+
+    #[test]
+    fn host_over_253_bytes_with_otherwise_valid_labels() {
+        // 254 bytes total, every label within 63 and the TLD alphabetic:
+        // only the total-length rule can refuse this host.
+        let host254 = format!(
+            "{}.{}.{}.{}.co",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(59)
+        );
+        assert_eq!(host254.len(), 254);
+        assert!(
+            parse_welcome_action("add_essential", &format!("host={host254}")).is_err(),
+            "254-byte host refused"
+        );
+        // The 253-byte twin is accepted (labels still valid).
+        let host253 = format!(
+            "{}.{}.{}.{}.co",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(58)
+        );
+        assert_eq!(host253.len(), 253);
+        assert_eq!(
+            parse_welcome_action("add_essential", &format!("host={host253}")),
+            Ok(WelcomeAction::AddEssential(host253))
+        );
+    }
+
+    #[test]
+    fn preview_origin_rejects_fresh() {
+        // `fresh` is a select_browser id only, never an origin pack.
+        assert!(parse_welcome_action("preview_origin", "origin=fresh").is_err());
+    }
+
+    #[test]
+    fn welcome_url_predicates() {
+        use super::{is_welcome_action_url, is_welcome_document_url, welcome_action_path};
+        assert!(is_welcome_document_url("tessera://welcome"));
+        assert!(is_welcome_document_url("tessera://welcome/"));
+        assert!(!is_welcome_document_url("tessera://welcome/action/skip"));
+        assert!(!is_welcome_document_url("tessera://settings"));
+        assert!(welcome_action_path("/action/skip"));
+        assert!(welcome_action_path("/action/preview_preset"));
+        assert!(!welcome_action_path("/action"));
+        assert!(!welcome_action_path("/favicon/github.com"));
+        assert!(!welcome_action_path("/"));
+        assert!(is_welcome_action_url("tessera://welcome/action/skip"));
+        assert!(is_welcome_action_url(
+            "tessera://welcome/action/preview_preset?preset=calm"
+        ));
+        assert!(!is_welcome_action_url("tessera://welcome/"));
+        assert!(!is_welcome_action_url(
+            "tessera://welcome/favicon/github.com"
+        ));
+        assert!(!is_welcome_action_url(
+            "tessera://welcome.evil.com/action/skip"
+        ));
+        assert!(!is_welcome_action_url("https://example.com/action/skip"));
+        assert!(!is_welcome_action_url("not a url"));
     }
 
     #[test]

@@ -15,9 +15,10 @@ use gpui_kit::{
     Styled,
 };
 use tessera_browser::core::settings::{
-    enabled_feature_titles, welcome_origin_settings, welcome_preset_settings, BrowserOrigin,
-    FeaturePreset,
+    enabled_feature_titles, preview_settings, welcome_origin_settings, welcome_preset_settings,
+    BrowserOrigin, Density, FeaturePreset, MemorySaverMode, PreviewChoice, Settings,
 };
+use tessera_browser::core::welcome_action::WelcomeAction;
 use tessera_browser::platform::browser_detect::DetectedBrowser;
 
 use super::{now_ms, BrowserShell};
@@ -65,6 +66,26 @@ impl WelcomeState {
     }
 }
 
+/// Live-preview state (spec §Live preview semantics): the settings
+/// snapshot taken when welcome opens, plus any session tabs created
+/// during preview (Essentials pinning, Task 5). Preview candidates
+/// are computed over `snapshot`, applied in memory only, restored
+/// on skip/reset, and persisted only on complete.
+#[derive(Clone, Debug)]
+pub(super) struct WelcomePreview {
+    pub(super) snapshot: Settings,
+    pub(super) created_tab_ids: Vec<u64>,
+}
+
+impl WelcomePreview {
+    pub(super) fn new(snapshot: Settings) -> Self {
+        Self {
+            snapshot,
+            created_tab_ids: Vec::new(),
+        }
+    }
+}
+
 impl BrowserShell {
     /// Opens the welcome overlay as a manual re-run (Settings →
     /// Features). Pure state change: no settings/session writes.
@@ -72,16 +93,143 @@ impl BrowserShell {
     /// Re-run Welcome click handler).
     pub(super) fn open_welcome_rerun(&mut self) {
         self.welcome = Some(WelcomeState::new());
+        self.welcome_preview = Some(WelcomePreview::new(self.settings.clone()));
+    }
+
+    /// Removes tabs created during live preview (Essentials pinning;
+    /// empty until Task 5) and sheds their cached icons.
+    fn remove_preview_created_tabs(&mut self, ids: Vec<u64>) {
+        for id in ids {
+            self.session.close_tab_by_id(id);
+            self.tab_icons.remove(&id);
+            self.tab_icon_pngs.remove(&id);
+        }
     }
 
     /// Dismisses welcome without persisting anything (Skip/Esc).
-    /// A first-run skip reappears next launch by design. Restores
-    /// the CEF seam (panes were hidden while open) and reasserts
-    /// host focus so the restored page receives keyboard input.
+    /// Restores the pre-welcome settings snapshot in memory and
+    /// re-syncs the engine privacy switches, so a previewed density
+    /// or flag never leaks past the skip. A first-run skip
+    /// reappears next launch by design. Restores the CEF seam
+    /// (panes were hidden while open) and reasserts host focus so
+    /// the restored page receives keyboard input.
     pub(super) fn abandon_welcome(&mut self) {
+        if let Some(preview) = self.welcome_preview.take() {
+            self.settings = preview.snapshot;
+            self.remove_preview_created_tabs(preview.created_tab_ids);
+        }
         self.welcome = None;
+        self.sync_engine_privacy_switches();
         self.reconcile_engine();
         self.sync_engine_host_focus();
+    }
+
+    /// Restart-preview: restores the snapshot live while welcome
+    /// stays open (the page resets its own form state likewise).
+    pub(super) fn reset_welcome_preview(&mut self) {
+        let (snapshot, created) = match &mut self.welcome_preview {
+            Some(preview) => (
+                preview.snapshot.clone(),
+                std::mem::take(&mut preview.created_tab_ids),
+            ),
+            None => return,
+        };
+        self.settings = snapshot;
+        self.remove_preview_created_tabs(created);
+        self.sync_engine_privacy_switches();
+    }
+
+    /// Applies one live-preview candidate: computed over the
+    /// snapshot (choices supersede, never stack), assigned in
+    /// memory, sanitized, and pushed to the engine privacy switches
+    /// so density/flags change beside the page immediately. Never
+    /// persists and never logs.
+    pub(super) fn apply_welcome_preview(&mut self, choice: PreviewChoice) {
+        let Some(preview) = &self.welcome_preview else {
+            return;
+        };
+        self.settings = preview_settings(&preview.snapshot, choice);
+        self.settings.sanitize();
+        self.sync_engine_privacy_switches();
+    }
+
+    /// Persists the current (previewed) candidate through the sealed
+    /// single writer with the completion flag set. On persist
+    /// failure the welcome stays open (state and preview untouched,
+    /// disk unchanged — `apply_and_persist` guarantees it) so the
+    /// caller can toast and the user can retry or skip. On success:
+    /// clear welcome + snapshot, re-assert engine switches, mark
+    /// session dirty, reconcile panes. Idempotent: a second call
+    /// with no preview open re-persists the same completed settings.
+    pub(super) fn complete_welcome_preview(&mut self) -> Result<String, String> {
+        let mut candidate = self.settings.clone();
+        candidate.welcome_completed = true;
+        match &self.settings_store {
+            Some(store) => {
+                store.apply_and_persist(&mut self.settings, "welcome", |next| {
+                    *next = candidate.clone();
+                    String::new()
+                })?;
+            }
+            None => {
+                self.settings = candidate;
+                self.settings.sanitize();
+            }
+        }
+        self.welcome = None;
+        self.welcome_preview = None;
+        self.sync_engine_privacy_switches();
+        self.sync_engine_host_focus();
+        let now = now_ms();
+        self.mark_session_dirty(now);
+        self.reconcile_engine();
+        Ok("Welcome choice applied".to_owned())
+    }
+
+    /// Routes validated welcome-bridge actions (Task 2 queue) to
+    /// their live-preview effects. Preview/select/essential actions
+    /// are silent; terminal failures (complete/open_new_tab persist
+    /// errors) toast and keep the welcome open. Essential pinning
+    /// itself is Task 5 — those actions arrive validated but inert.
+    pub(super) fn handle_welcome_actions(&mut self, actions: Vec<WelcomeAction>) {
+        for action in actions {
+            match action {
+                WelcomeAction::SelectBrowser(_) => {}
+                WelcomeAction::PreviewPreset(id) => {
+                    if let Some(preset) = welcome_preset_id(&id) {
+                        self.apply_welcome_preview(PreviewChoice::Preset(preset));
+                    }
+                }
+                WelcomeAction::PreviewOrigin(id) => {
+                    if let Some(origin) = welcome_origin_id(&id) {
+                        self.apply_welcome_preview(PreviewChoice::Origin(origin));
+                    }
+                }
+                WelcomeAction::PreviewCustom { density, saver } => {
+                    if let (Some(density), Some(saver)) =
+                        (welcome_density_id(&density), welcome_saver_id(&saver))
+                    {
+                        self.apply_welcome_preview(PreviewChoice::Custom { density, saver });
+                    }
+                }
+                WelcomeAction::ToggleEssential(_) | WelcomeAction::AddEssential(_) => {}
+                WelcomeAction::Complete => {
+                    if let Err(err) = self.complete_welcome_preview() {
+                        self.show_toast(format!("Welcome choice not saved: {err}"));
+                    }
+                }
+                WelcomeAction::OpenNewTab => match self.complete_welcome_preview() {
+                    Ok(_) => {
+                        self.new_tab();
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("Welcome choice not saved: {err}"));
+                    }
+                },
+                WelcomeAction::Skip => self.abandon_welcome(),
+                WelcomeAction::ResetPreview => self.reset_welcome_preview(),
+            }
+        }
     }
 
     /// Expands/collapses one choice's detail list.
@@ -96,13 +244,19 @@ impl BrowserShell {
     }
 
     /// Candidate Settings for a welcome choice (core helpers, pure).
+    /// Computed over the preview snapshot while one is open, so a
+    /// live-previewed density never becomes the next candidate's base.
     pub(super) fn welcome_candidate(
         &self,
         choice: WelcomeChoice,
     ) -> tessera_browser::core::settings::Settings {
+        let base = match &self.welcome_preview {
+            Some(preview) => &preview.snapshot,
+            None => &self.settings,
+        };
         match choice {
-            WelcomeChoice::Preset(preset) => welcome_preset_settings(&self.settings, preset),
-            WelcomeChoice::Origin(origin) => welcome_origin_settings(&self.settings, origin),
+            WelcomeChoice::Preset(preset) => welcome_preset_settings(base, preset),
+            WelcomeChoice::Origin(origin) => welcome_origin_settings(base, origin),
         }
     }
 
@@ -126,6 +280,7 @@ impl BrowserShell {
             }
         }
         self.welcome = None;
+        self.welcome_preview = None;
         self.sync_engine_privacy_switches();
         self.sync_engine_host_focus();
         let now = now_ms();
@@ -315,6 +470,50 @@ impl BrowserShell {
                           Settings → Features.",
             ));
         body.into_any_element()
+    }
+}
+
+/// Page preset id (`preview_preset?preset=`) → preset. The bridge
+/// parser already allowlists values; unknown ids simply never preview.
+fn welcome_preset_id(id: &str) -> Option<FeaturePreset> {
+    match id {
+        "calm" => Some(FeaturePreset::Calm),
+        "balanced" => Some(FeaturePreset::Balanced),
+        "workspace" => Some(FeaturePreset::Workspace),
+        "privacy" => Some(FeaturePreset::PrivacyFirst),
+        "everything" => Some(FeaturePreset::Everything),
+        _ => None,
+    }
+}
+
+/// Page origin id (`preview_origin?origin=`) → browser origin pack.
+fn welcome_origin_id(id: &str) -> Option<BrowserOrigin> {
+    match id {
+        "arczen" => Some(BrowserOrigin::ArcZen),
+        "chromeedge" => Some(BrowserOrigin::ChromeEdge),
+        "firefoxfloorp" => Some(BrowserOrigin::FirefoxFloorp),
+        "vivaldi" => Some(BrowserOrigin::Vivaldi),
+        "braveprivacy" => Some(BrowserOrigin::BravePrivacy),
+        _ => None,
+    }
+}
+
+/// Page density id (`preview_custom?density=`) → density.
+fn welcome_density_id(id: &str) -> Option<Density> {
+    match id {
+        "comfortable" => Some(Density::Comfortable),
+        "compact" => Some(Density::Compact),
+        _ => None,
+    }
+}
+
+/// Page saver id (`preview_custom?saver=`) → memory saver mode.
+fn welcome_saver_id(id: &str) -> Option<MemorySaverMode> {
+    match id {
+        "relaxed" => Some(MemorySaverMode::Relaxed),
+        "balanced" => Some(MemorySaverMode::Balanced),
+        "aggressive" => Some(MemorySaverMode::Aggressive),
+        _ => None,
     }
 }
 

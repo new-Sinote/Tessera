@@ -981,6 +981,11 @@ pub struct BrowserShell {
     settings_section: SettingsSection,
     /// Step 5: first-run welcome overlay state (`None` = hidden).
     welcome: Option<welcome::WelcomeState>,
+    /// Task 3: live-preview snapshot taken when welcome opens
+    /// (`None` = welcome closed). Preview candidates apply over the
+    /// snapshot in memory only; restored on skip/reset, dropped on
+    /// complete.
+    welcome_preview: Option<welcome::WelcomePreview>,
     /// Step 5: Feature Catalog search query + input entity.
     catalog_query: String,
     catalog_input: Option<Entity<InputState>>,
@@ -1238,6 +1243,7 @@ impl BrowserShell {
             settings_store,
             settings_section: SettingsSection::Appearance,
             welcome: None,
+            welcome_preview: None,
             catalog_query: String::new(),
             catalog_input: Some(catalog_input.clone()),
             _catalog_subscription: Some(catalog_subscription),
@@ -1272,6 +1278,7 @@ impl BrowserShell {
             // hides panes instead of loading a restored web tab
             // behind the overlay (no surprising network on welcome).
             shell.welcome = Some(welcome::WelcomeState::new());
+            shell.welcome_preview = Some(welcome::WelcomePreview::new(shell.settings.clone()));
         }
         if let Err(err) = shell.create_engine(window, cx) {
             eprintln!("tessera-gpui-spike: {err}");
@@ -1314,6 +1321,7 @@ impl BrowserShell {
             settings_store: None,
             settings_section: SettingsSection::Appearance,
             welcome: None,
+            welcome_preview: None,
             catalog_query: String::new(),
             catalog_input: None,
             _catalog_subscription: None,
@@ -3665,25 +3673,16 @@ impl BrowserShell {
         printed
     }
 
-    /// Drains validated welcome-bridge actions queued engine-side and
-    /// notes each one. No engine (tests) is a no-op.
+    /// Drains validated welcome-bridge actions queued engine-side
+    /// and routes each to its live-preview effect (see
+    /// `handle_welcome_actions` in `shell/welcome.rs`). No engine
+    /// (tests) is a no-op.
     fn drain_welcome_actions(&mut self) {
         let actions = match &mut self.engine {
             Some(engine) => engine.take_welcome_actions(),
             None => Vec::new(),
         };
-        self.note_welcome_actions(actions);
-    }
-
-    /// Task 2 bridge surface: each validated action toasts its debug
-    /// label. Task 3 replaces these toasts with live-preview effects.
-    fn note_welcome_actions(
-        &mut self,
-        actions: Vec<tessera_browser::core::welcome_action::WelcomeAction>,
-    ) {
-        for action in actions {
-            self.show_toast(format!("Welcome action: {action:?}"));
-        }
+        self.handle_welcome_actions(actions);
     }
 
     /// Shows a toast strip (Orbit pattern). Toasts stack newest
@@ -4775,6 +4774,198 @@ mod tests {
         assert_eq!(shell.welcome.as_ref().expect("open").details, None);
     }
 
+    // ---- Task 3: live preview (snapshot / candidate / restore / persist) ----
+
+    use tessera_browser::core::settings::MemorySaverMode;
+    use tessera_browser::core::welcome_action::WelcomeAction;
+
+    fn welcome_temp_store(
+        name: &str,
+    ) -> Result<(SettingsStore, std::path::PathBuf), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tessera-welcome-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("settings.json");
+        Ok((SettingsStore::new(path.clone()), path))
+    }
+
+    fn welcome_preview_shell(
+        name: &str,
+        mut initial: Settings,
+    ) -> Result<(BrowserShell, std::path::PathBuf), Box<dyn std::error::Error>> {
+        let (store, path) = welcome_temp_store(name)?;
+        store.apply_and_persist(&mut initial, "preset", |_| String::new())?;
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.settings = initial;
+        shell.settings_store = Some(store);
+        shell.open_welcome_rerun();
+        Ok((shell, path))
+    }
+
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "test cleanup restores write access to the temp settings file so it can be deleted"
+    )]
+    fn cleanup_welcome_dir(path: &std::path::Path) {
+        if let Ok(mut perms) = std::fs::metadata(path).map(|m| m.permissions()) {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn welcome_preview_preset_changes_memory_not_disk_and_skip_restores(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut initial = Settings::default();
+        initial.appearance.language = "de".to_owned();
+        let (mut shell, path) = welcome_preview_shell("preview", initial.clone())?;
+        let disk_before = std::fs::read(&path)?;
+        assert!(
+            shell.welcome_preview.is_some(),
+            "opening welcome snapshots settings"
+        );
+
+        shell.handle_welcome_actions(vec![WelcomeAction::PreviewPreset("calm".to_owned())]);
+        assert_eq!(
+            shell.settings.appearance.density,
+            Density::Compact,
+            "Calm preview compacts the real sidebar density"
+        );
+        assert!(
+            !shell.settings.welcome_completed,
+            "preview does not complete welcome"
+        );
+        assert_eq!(shell.settings.appearance.language, "de");
+        assert_eq!(
+            std::fs::read(&path)?,
+            disk_before,
+            "preview is memory-only: settings file byte-identical"
+        );
+
+        shell.handle_welcome_actions(vec![WelcomeAction::Skip]);
+        assert_eq!(
+            shell.settings, initial,
+            "skip restores the snapshot exactly"
+        );
+        assert!(shell.welcome.is_none() && shell.welcome_preview.is_none());
+        assert_eq!(std::fs::read(&path)?, disk_before, "skip writes nothing");
+        cleanup_welcome_dir(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_preview_complete_persists_candidate_and_clears(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut shell, path) = welcome_preview_shell("complete", Settings::default())?;
+        shell.handle_welcome_actions(vec![WelcomeAction::PreviewPreset("calm".to_owned())]);
+        shell.handle_welcome_actions(vec![WelcomeAction::Complete]);
+        assert!(shell.settings.welcome_completed, "complete sets the flag");
+        assert_eq!(shell.settings.appearance.density, Density::Compact);
+        assert!(
+            shell.welcome.is_none() && shell.welcome_preview.is_none(),
+            "complete closes welcome and drops the snapshot"
+        );
+        let disk = shell
+            .settings_store
+            .as_ref()
+            .expect("store attached")
+            .load()
+            .settings;
+        assert_eq!(disk, shell.settings, "persisted candidate matches memory");
+        assert!(disk.welcome_completed);
+        assert!(
+            shell.toasts.is_empty(),
+            "successful bridge complete is silent: {:?}",
+            shell.toasts
+        );
+        cleanup_welcome_dir(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_preview_custom_reset_and_origin() -> Result<(), Box<dyn std::error::Error>> {
+        let initial = Settings {
+            welcome_completed: true, // re-run welcome
+            ..Settings::default()
+        };
+        let (mut shell, path) = welcome_preview_shell("custom", initial.clone())?;
+        shell.handle_welcome_actions(vec![WelcomeAction::PreviewCustom {
+            density: "compact".to_owned(),
+            saver: "aggressive".to_owned(),
+        }]);
+        assert_eq!(shell.settings.appearance.density, Density::Compact);
+        assert_eq!(
+            shell.settings.performance.memory_saver,
+            MemorySaverMode::Aggressive
+        );
+        assert!(shell.settings.welcome_completed, "snapshot flag preserved");
+
+        shell.handle_welcome_actions(vec![WelcomeAction::ResetPreview]);
+        assert_eq!(shell.settings, initial, "reset restores the snapshot live");
+        assert!(
+            shell.welcome.is_some() && shell.welcome_preview.is_some(),
+            "reset keeps welcome open"
+        );
+
+        shell.handle_welcome_actions(vec![WelcomeAction::PreviewOrigin(
+            "braveprivacy".to_owned(),
+        )]);
+        assert!(
+            shell.settings.privacy.block_ads_trackers,
+            "origin preview applies its pack in memory"
+        );
+        assert!(shell.settings.welcome_completed);
+        cleanup_welcome_dir(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_complete_against_read_only_file_stays_open_unchanged(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut shell, path) = welcome_preview_shell("readonly", Settings::default())?;
+        let disk_before = std::fs::read(&path)?;
+        let mut perms = std::fs::metadata(&path)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms)?;
+
+        shell.handle_welcome_actions(vec![WelcomeAction::PreviewPreset("calm".to_owned())]);
+        let previewed = shell.settings.clone();
+        shell.handle_welcome_actions(vec![WelcomeAction::Complete]);
+
+        assert!(
+            shell.welcome.is_some() && shell.welcome_preview.is_some(),
+            "persist failure leaves the welcome open"
+        );
+        assert_eq!(
+            shell.settings, previewed,
+            "persist failure leaves in-memory settings unchanged"
+        );
+        assert!(!shell.settings.welcome_completed);
+        assert_eq!(
+            std::fs::read(&path)?,
+            disk_before,
+            "settings file on disk unchanged"
+        );
+        assert!(
+            shell
+                .toasts
+                .iter()
+                .any(|t| t.contains("Welcome choice not saved")),
+            "failure is explained by toast: {:?}",
+            shell.toasts
+        );
+        cleanup_welcome_dir(&path);
+        Ok(())
+    }
+
     #[test]
     fn welcome_needed_predicate_table() {
         // (existed, notice, completed, store) -> visible at startup
@@ -5373,24 +5564,37 @@ mod tests {
     }
 
     #[test]
-    fn welcome_actions_toast_their_debug_labels() {
+    fn welcome_actions_drive_live_preview() {
         use tessera_browser::core::welcome_action::WelcomeAction;
         let mut shell = BrowserShell::new_for_test(Session::starter());
         // Engineless shell: draining is a no-op with no toasts.
         shell.drain_welcome_actions();
         assert!(shell.toasts.is_empty(), "no engine, no actions, no toasts");
-        shell.note_welcome_actions(vec![
+        let snapshot = shell.settings.clone();
+        let tabs_before = shell.session.total_tabs();
+        shell.open_welcome_rerun();
+        shell.handle_welcome_actions(vec![
             WelcomeAction::PreviewPreset("calm".to_owned()),
-            WelcomeAction::Skip,
+            WelcomeAction::ToggleEssential(vec!["example.com".to_owned()]),
+            WelcomeAction::AddEssential("example.com".to_owned()),
         ]);
-        let toasted: Vec<&str> = shell.toasts.iter().map(String::as_str).collect();
         assert_eq!(
-            toasted,
-            vec![
-                "Welcome action: PreviewPreset(\"calm\")",
-                "Welcome action: Skip"
-            ],
-            "each drained action surfaces as its debug label (Task 3 replaces effects)"
+            shell.settings.appearance.density,
+            Density::Compact,
+            "preview_preset applies live"
+        );
+        assert_eq!(
+            shell.session.total_tabs(),
+            tabs_before,
+            "essential pinning is Task 5, not Task 3"
+        );
+        shell.handle_welcome_actions(vec![WelcomeAction::Skip]);
+        assert_eq!(shell.settings, snapshot, "skip restores the snapshot");
+        assert!(shell.welcome.is_none() && shell.welcome_preview.is_none());
+        assert!(
+            shell.toasts.is_empty(),
+            "preview/skip actions are silent (no debug toasts): {:?}",
+            shell.toasts
         );
     }
 
