@@ -5,7 +5,10 @@
 //! so a running source browser cannot be locked; torn copies from a
 //! live-writing source are caught by `PRAGMA integrity_check` on the
 //! copy and degrade that category to an honest `Unavailable` label
-//! (best-effort snapshot, never a fabricated zero count).
+//! (best-effort snapshot, never a fabricated zero count). Apply
+//! writes bookmarks/history into a `ProfileStore` idempotently;
+//! cookies/passwords stay `Blocked` per the spike note on
+//! `CHROMIUM_BLOCKED_REASON` and are never read or decrypted here.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -15,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 
 use crate::core::settings::BrowserOrigin;
+use crate::core::storage::ProfileStore;
 use crate::platform::browser_detect::{BrowserKind, DetectedBrowser};
 
 /// How many newest history URLs the preview sample carries.
@@ -24,9 +28,25 @@ pub const HISTORY_SAMPLE_LIMIT: usize = 5;
 /// the offset to the Unix epoch in milliseconds.
 const CHROMIUM_EPOCH_OFFSET_MS: i64 = 11_644_473_600_000;
 
-/// Honest label for Chromium cookies/passwords until the decrypt
-/// spike (Task 7) proves what the user context can read.
-const CHROMIUM_BLOCKED_REASON: &str = "Chromium app-bound encryption (pending importer spike)";
+// Spike outcome (Task 7, timeboxed, fixture-only): a throwaway
+// DPAPI blob round-trips in user context, but Chrome v20
+// `encrypted_key` ("APPB" prefix) is a DPAPI-NG blob scoped to
+// Chrome's identity and unwrapped only by its elevated service; a
+// plain CryptUnprotectData attempt on an APPB-shaped fixture blob
+// fails. Fixture v20 cookie rows parse, yet AES-256-GCM decryption
+// needs that unwrapped key, and no AES crate is locked (BCrypt
+// would need new `unsafe` outside `engine/cef*`). Cookies and
+// passwords therefore stay Blocked; passwords would additionally
+// require the vault-unlock/Windows Hello gate, never bypassed here.
+/// Honest label for Chromium cookies/passwords after the spike.
+const CHROMIUM_BLOCKED_REASON: &str =
+    "Chromium app-bound encryption (v20): key unwrapping requires Chrome's elevated service";
+
+/// Report reason when the user did not select a category.
+pub const APPLY_NOT_SELECTED_REASON: &str = "not selected for import";
+
+/// Report reason when a selected category has no readable source.
+pub const APPLY_UNAVAILABLE_REASON: &str = "source category unavailable";
 
 /// Honest label for a snapshot copy whose `integrity_check` failed:
 /// the copy is torn or corrupt, so any count parsed from it would
@@ -143,6 +163,41 @@ pub struct ImportPreview {
     pub snapshot_at_ms: i64,
 }
 
+/// Per-category opt-in for [`apply_import`]. All-false (the default)
+/// writes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportChoices {
+    pub bookmarks: bool,
+    pub history: bool,
+    pub cookies: bool,
+    pub passwords: bool,
+}
+
+/// Outcome for one category of an apply. `skipped` never fabricates
+/// a count: blocked/unavailable categories report `0` skipped with
+/// the reason in `reason`; an applied category reports duplicate or
+/// guard-filtered rows as skipped with `reason: None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportCategoryReport {
+    /// Rows newly inserted into the profile store.
+    pub applied: usize,
+    /// Rows considered but not inserted (duplicates, guards, or a
+    /// not-selected/blocked category with a known count).
+    pub skipped: usize,
+    /// Why the whole category was skipped, when it was.
+    pub reason: Option<&'static str>,
+}
+
+/// Per-category import outcome. Carries counts and reasons only —
+/// never imported values, so reports are safe to log or display.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub bookmarks: ImportCategoryReport,
+    pub history: ImportCategoryReport,
+    pub cookies: ImportCategoryReport,
+    pub passwords: ImportCategoryReport,
+}
+
 /// Import snapshot failures. Per-category source problems (missing,
 /// locked, torn, or malformed files) degrade to honest
 /// `Unavailable`/`Blocked` labels inside [`build_import_preview`];
@@ -156,6 +211,8 @@ pub enum ImportError {
     Parse(String),
     /// A copied SQLite database could not be opened or queried.
     Database(String),
+    /// The target profile store rejected a write.
+    Storage(String),
 }
 
 impl fmt::Display for ImportError {
@@ -164,6 +221,7 @@ impl fmt::Display for ImportError {
             Self::Io(err) => write!(f, "import snapshot io error: {err}"),
             Self::Parse(msg) => write!(f, "import parse error: {msg}"),
             Self::Database(msg) => write!(f, "import database error: {msg}"),
+            Self::Storage(msg) => write!(f, "import profile store error: {msg}"),
         }
     }
 }
@@ -172,7 +230,7 @@ impl std::error::Error for ImportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Parse(_) | Self::Database(_) => None,
+            Self::Parse(_) | Self::Database(_) | Self::Storage(_) => None,
         }
     }
 }
@@ -934,10 +992,210 @@ pub fn build_import_preview(
     })
 }
 
+fn available_count(availability: &ImportAvailability) -> usize {
+    match availability {
+        ImportAvailability::Available(count) => *count,
+        ImportAvailability::Blocked(_) | ImportAvailability::Unavailable => 0,
+    }
+}
+
+fn skipped_report(skipped: usize, reason: &'static str) -> ImportCategoryReport {
+    ImportCategoryReport {
+        applied: 0,
+        skipped,
+        reason: Some(reason),
+    }
+}
+
+/// Cookies/passwords have no apply path after the spike (see
+/// `CHROMIUM_BLOCKED_REASON`): always skipped, never read, never
+/// decrypted, and never written anywhere — the vault Hello gate is
+/// not even reached.
+fn blocked_category_report(
+    selected: bool,
+    availability: &ImportAvailability,
+) -> ImportCategoryReport {
+    if !selected {
+        return skipped_report(available_count(availability), APPLY_NOT_SELECTED_REASON);
+    }
+    match availability {
+        ImportAvailability::Blocked(reason) => skipped_report(0, reason),
+        ImportAvailability::Unavailable => skipped_report(0, APPLY_UNAVAILABLE_REASON),
+        // Unreachable from today's previews; if a future preview ever
+        // claims Available, the spike outcome still blocks the apply.
+        ImportAvailability::Available(count) => skipped_report(*count, CHROMIUM_BLOCKED_REASON),
+    }
+}
+
+fn copy_failure_error(failure: CopyFailure) -> ImportError {
+    match failure {
+        CopyFailure::Missing => {
+            ImportError::Database("source file missing at apply time".to_owned())
+        }
+        CopyFailure::Failed => ImportError::Database(COPY_FAILED_REASON.to_owned()),
+    }
+}
+
+/// Re-snapshots history rows for apply (the preview retains only a
+/// count and sample). Same copy-then-parse discipline as the
+/// preview; copies are deleted when this returns.
+fn snapshot_history_entries(
+    source: &BrowserProfileSource,
+    temp_root: &Path,
+    cutoff_ms: Option<i64>,
+) -> std::result::Result<Vec<ImportHistoryEntry>, ImportError> {
+    let snapshot = SnapshotDir::create(temp_root)?;
+    match source.kind {
+        BrowserKind::Chromium => {
+            let profile = resolve_profile_dir(&source.profile_dir, &["Bookmarks", "History"]);
+            let copy = copy_snapshot_file(&profile.join("History"), &snapshot.path, "History")
+                .map_err(copy_failure_error)?;
+            parse_chromium_history(&copy, cutoff_ms)
+        }
+        BrowserKind::Firefox => {
+            let profile = resolve_profile_dir(&source.profile_dir, &["places.sqlite"]);
+            let copy = copy_snapshot_file(
+                &profile.join("places.sqlite"),
+                &snapshot.path,
+                "places.sqlite",
+            )
+            .map_err(copy_failure_error)?;
+            parse_firefox_places(&copy, cutoff_ms).map(|(_, history)| history)
+        }
+    }
+}
+
+/// Applies the selected categories of `preview` to `profile`.
+///
+/// Bookmarks come from the preview's retained rows and dedupe by
+/// URL; history is re-snapshotted from the source with the
+/// preview's retention cutoff and dedupes on `(url, visited_at_ms)`
+/// — re-applying is a no-op that reports duplicates as skipped.
+/// History is re-read before any write, so a source that vanished
+/// since the preview fails the apply with nothing written.
+/// Blocked/unavailable/unselected categories write nothing and
+/// report their reason. Cookies/passwords are never read or
+/// decrypted (spike-blocked; see `CHROMIUM_BLOCKED_REASON`).
+///
+/// # Errors
+///
+/// Returns [`ImportError`] when the history re-snapshot or a
+/// profile-store write fails. Snapshot copies under the system
+/// temp dir are deleted on every path.
+pub fn apply_import(
+    profile: &mut ProfileStore,
+    preview: &ImportPreview,
+    choices: &ImportChoices,
+) -> std::result::Result<ImportReport, ImportError> {
+    apply_import_with_temp_root(profile, preview, choices, &std::env::temp_dir())
+}
+
+fn apply_import_with_temp_root(
+    profile: &mut ProfileStore,
+    preview: &ImportPreview,
+    choices: &ImportChoices,
+    temp_root: &Path,
+) -> std::result::Result<ImportReport, ImportError> {
+    let history_entries = if choices.history
+        && matches!(
+            preview.history_availability,
+            ImportAvailability::Available(_)
+        ) {
+        Some(snapshot_history_entries(
+            &preview.source,
+            temp_root,
+            preview.history_cutoff_ms,
+        )?)
+    } else {
+        None
+    };
+
+    let bookmarks = if !choices.bookmarks {
+        skipped_report(
+            available_count(&preview.bookmarks_availability),
+            APPLY_NOT_SELECTED_REASON,
+        )
+    } else {
+        match &preview.bookmarks_availability {
+            ImportAvailability::Available(_) => {
+                let (mut applied, mut skipped) = (0, 0);
+                for bookmark in &preview.bookmarks {
+                    let inserted = profile
+                        .import_bookmark(
+                            &bookmark.url,
+                            &bookmark.title,
+                            preview.snapshot_at_ms,
+                            &bookmark.folder_path,
+                        )
+                        .map_err(|err| ImportError::Storage(err.to_string()))?;
+                    if inserted {
+                        applied += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                ImportCategoryReport {
+                    applied,
+                    skipped,
+                    reason: None,
+                }
+            }
+            ImportAvailability::Blocked(reason) => skipped_report(0, reason),
+            ImportAvailability::Unavailable => skipped_report(0, APPLY_UNAVAILABLE_REASON),
+        }
+    };
+
+    let history = match (
+        choices.history,
+        &preview.history_availability,
+        &history_entries,
+    ) {
+        (false, _, _) => skipped_report(
+            available_count(&preview.history_availability),
+            APPLY_NOT_SELECTED_REASON,
+        ),
+        (_, ImportAvailability::Blocked(reason), _) => skipped_report(0, reason),
+        (_, ImportAvailability::Unavailable, _) => skipped_report(0, APPLY_UNAVAILABLE_REASON),
+        (true, ImportAvailability::Available(_), Some(entries)) => {
+            let (mut applied, mut skipped) = (0, 0);
+            // Entries are newest-first; insert oldest-first so visit
+            // ids stay chronological (`recent_visits` orders by id).
+            for entry in entries.iter().rev() {
+                let inserted = profile
+                    .record_imported_visit(&entry.url, &entry.title, entry.visited_at_ms)
+                    .map_err(|err| ImportError::Storage(err.to_string()))?;
+                if inserted {
+                    applied += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            ImportCategoryReport {
+                applied,
+                skipped,
+                reason: None,
+            }
+        }
+        // Selected + Available without entries cannot happen (the
+        // pre-read above ran); skip honestly rather than fabricate.
+        (true, ImportAvailability::Available(count), None) => {
+            skipped_report(*count, APPLY_UNAVAILABLE_REASON)
+        }
+    };
+
+    Ok(ImportReport {
+        bookmarks,
+        history,
+        cookies: blocked_category_report(choices.cookies, &preview.cookies),
+        passwords: blocked_category_report(choices.passwords, &preview.passwords),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::settings::BrowserOrigin;
+    use crate::core::storage::ProfileStore;
     use crate::platform::browser_detect::{BrowserKind, DetectedBrowser};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1512,5 +1770,293 @@ mod tests {
             ..detected
         };
         assert!(BrowserProfileSource::from_detected(&exe_only).is_none());
+    }
+
+    fn all_choices() -> ImportChoices {
+        ImportChoices {
+            bookmarks: true,
+            history: true,
+            cookies: true,
+            passwords: true,
+        }
+    }
+
+    fn write_chromium_profile(profile: &Path) {
+        std::fs::create_dir_all(profile).expect("profile dir");
+        std::fs::write(profile.join("Bookmarks"), CHROMIUM_BOOKMARKS_JSON).expect("bookmarks file");
+        write_chromium_history(
+            &profile.join("History"),
+            &[
+                ("https://old.example/", "Old", BASE_MS, 0),
+                ("https://mid.example/", "Mid", BASE_MS + 60_000, 0),
+                ("https://new.example/", "New", BASE_MS + 120_000, 0),
+            ],
+        );
+    }
+
+    #[test]
+    fn apply_bookmarks_and_history_land_once_in_profile_store() {
+        let temp = TempDir::new("apply-once");
+        let user_data = temp.join("User Data");
+        write_chromium_profile(&user_data.join("Default"));
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&chromium_source(user_data), &temp_root, None)
+            .expect("preview builds");
+
+        let mut store = ProfileStore::open_in_memory().expect("store opens");
+        let report = apply_import_with_temp_root(&mut store, &preview, &all_choices(), &temp_root)
+            .expect("apply succeeds");
+
+        assert_eq!(
+            report.bookmarks,
+            ImportCategoryReport {
+                applied: 3,
+                skipped: 0,
+                reason: None,
+            }
+        );
+        assert_eq!(
+            report.history,
+            ImportCategoryReport {
+                applied: 3,
+                skipped: 0,
+                reason: None,
+            }
+        );
+        let bookmarks = store.list_bookmarks().expect("bookmarks listed");
+        assert_eq!(bookmarks.len(), 3);
+        let folders = store.list_bookmark_folders().expect("folders listed");
+        let deep_folder = folders
+            .iter()
+            .find(|folder| folder.name == "Bookmarks bar/Deep")
+            .expect("nested source folder lands as a flat folder");
+        let deep = bookmarks
+            .iter()
+            .find(|bookmark| bookmark.url == "https://deep.example/page")
+            .expect("deep bookmark landed");
+        assert_eq!(deep.folder_id, Some(deep_folder.id));
+        assert_eq!(store.recent_visits(10).expect("visits").len(), 3);
+        assert!(
+            store.list_credentials().expect("credentials").is_empty(),
+            "blocked passwords write no credentials"
+        );
+        assert_temp_root_empty(&temp_root);
+
+        // The public wrapper (system-temp snapshot root) also applies;
+        // with nothing selected it must write nothing.
+        let idle = apply_import(&mut store, &preview, &ImportChoices::default())
+            .expect("public apply wrapper runs");
+        assert_eq!(idle.bookmarks.applied, 0);
+        assert_eq!(store.list_bookmarks().expect("bookmarks").len(), 3);
+    }
+
+    #[test]
+    fn apply_reapply_dedupes_bookmarks_and_history() {
+        let temp = TempDir::new("apply-dedupe");
+        let user_data = temp.join("User Data");
+        write_chromium_profile(&user_data.join("Default"));
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&chromium_source(user_data), &temp_root, None)
+            .expect("preview builds");
+
+        let mut store = ProfileStore::open_in_memory().expect("store opens");
+        apply_import_with_temp_root(&mut store, &preview, &all_choices(), &temp_root)
+            .expect("first apply");
+        let second = apply_import_with_temp_root(&mut store, &preview, &all_choices(), &temp_root)
+            .expect("re-apply succeeds");
+
+        assert_eq!(
+            second.bookmarks,
+            ImportCategoryReport {
+                applied: 0,
+                skipped: 3,
+                reason: None,
+            },
+            "re-apply dedupes bookmarks by URL"
+        );
+        assert_eq!(
+            second.history,
+            ImportCategoryReport {
+                applied: 0,
+                skipped: 3,
+                reason: None,
+            },
+            "re-apply dedupes history rows"
+        );
+        assert_eq!(store.list_bookmarks().expect("bookmarks").len(), 3);
+        assert_eq!(store.recent_visits(10).expect("visits").len(), 3);
+    }
+
+    #[test]
+    fn apply_history_respects_preview_retention_cutoff() {
+        let temp = TempDir::new("apply-cutoff");
+        let user_data = temp.join("User Data");
+        write_chromium_profile(&user_data.join("Default"));
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(
+            &chromium_source(user_data),
+            &temp_root,
+            Some(BASE_MS + 60_000),
+        )
+        .expect("cutoff preview builds");
+
+        let mut store = ProfileStore::open_in_memory().expect("store opens");
+        let report = apply_import_with_temp_root(&mut store, &preview, &all_choices(), &temp_root)
+            .expect("apply succeeds");
+
+        assert_eq!(report.history.applied, 2, "old row is before the cutoff");
+        assert_eq!(
+            report.bookmarks.applied, 3,
+            "cutoff never filters bookmarks"
+        );
+        let urls: Vec<String> = store
+            .recent_visits(10)
+            .expect("visits")
+            .into_iter()
+            .map(|visit| visit.url)
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://new.example/", "https://mid.example/"],
+            "only at-or-after-cutoff visits land, newest first"
+        );
+    }
+
+    #[test]
+    fn apply_blocked_cookies_passwords_write_nothing_and_report_reason() {
+        let temp = TempDir::new("apply-blocked");
+        let user_data = temp.join("User Data");
+        write_chromium_profile(&user_data.join("Default"));
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&chromium_source(user_data), &temp_root, None)
+            .expect("preview builds");
+        assert!(matches!(preview.cookies, ImportAvailability::Blocked(_)));
+
+        let mut store = ProfileStore::open_in_memory().expect("store opens");
+        let report = apply_import_with_temp_root(&mut store, &preview, &all_choices(), &temp_root)
+            .expect("apply succeeds despite blocked categories");
+
+        assert_eq!(
+            report.cookies,
+            ImportCategoryReport {
+                applied: 0,
+                skipped: 0,
+                reason: Some(CHROMIUM_BLOCKED_REASON),
+            }
+        );
+        assert_eq!(
+            report.passwords,
+            ImportCategoryReport {
+                applied: 0,
+                skipped: 0,
+                reason: Some(CHROMIUM_BLOCKED_REASON),
+            }
+        );
+        assert_eq!(report.bookmarks.applied, 3);
+        assert_eq!(report.history.applied, 3);
+        assert!(
+            store.list_credentials().expect("credentials").is_empty(),
+            "no gate pass and no decrypt path: zero credentials written"
+        );
+    }
+
+    #[test]
+    fn apply_unavailable_categories_report_reason_and_write_nothing() {
+        let temp = TempDir::new("apply-unavailable");
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&firefox_source(temp.join("empty")), &temp_root, None)
+            .expect("missing-source preview builds");
+        assert_eq!(preview.cookies, ImportAvailability::Unavailable);
+
+        let mut store = ProfileStore::open_in_memory().expect("store opens");
+        let report = apply_import_with_temp_root(&mut store, &preview, &all_choices(), &temp_root)
+            .expect("apply succeeds with every category unavailable");
+
+        for category in [
+            report.bookmarks,
+            report.history,
+            report.cookies,
+            report.passwords,
+        ] {
+            assert_eq!(
+                category,
+                ImportCategoryReport {
+                    applied: 0,
+                    skipped: 0,
+                    reason: Some(APPLY_UNAVAILABLE_REASON),
+                }
+            );
+        }
+        assert!(store.list_bookmarks().expect("bookmarks").is_empty());
+        assert!(store.recent_visits(10).expect("visits").is_empty());
+    }
+
+    #[test]
+    fn apply_not_selected_categories_skip_with_reason() {
+        let temp = TempDir::new("apply-unselected");
+        let user_data = temp.join("User Data");
+        write_chromium_profile(&user_data.join("Default"));
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&chromium_source(user_data), &temp_root, None)
+            .expect("preview builds");
+
+        let mut store = ProfileStore::open_in_memory().expect("store opens");
+        let report = apply_import_with_temp_root(
+            &mut store,
+            &preview,
+            &ImportChoices::default(),
+            &temp_root,
+        )
+        .expect("apply with nothing selected succeeds");
+
+        assert_eq!(
+            report.bookmarks,
+            ImportCategoryReport {
+                applied: 0,
+                skipped: 3,
+                reason: Some(APPLY_NOT_SELECTED_REASON),
+            }
+        );
+        assert_eq!(
+            report.history,
+            ImportCategoryReport {
+                applied: 0,
+                skipped: 3,
+                reason: Some(APPLY_NOT_SELECTED_REASON),
+            }
+        );
+        assert_eq!(report.cookies.reason, Some(APPLY_NOT_SELECTED_REASON));
+        assert_eq!(report.passwords.reason, Some(APPLY_NOT_SELECTED_REASON));
+        assert!(store.list_bookmarks().expect("bookmarks").is_empty());
+        assert!(store.recent_visits(10).expect("visits").is_empty());
+    }
+
+    #[test]
+    fn apply_history_reread_failure_writes_nothing() {
+        let temp = TempDir::new("apply-reread-fails");
+        let user_data = temp.join("User Data");
+        let profile = user_data.join("Default");
+        write_chromium_profile(&profile);
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&chromium_source(user_data), &temp_root, None)
+            .expect("preview builds");
+        std::fs::remove_file(profile.join("History")).expect("history removed");
+
+        let mut store = ProfileStore::open_in_memory().expect("store opens");
+        let result = apply_import_with_temp_root(&mut store, &preview, &all_choices(), &temp_root);
+        assert!(result.is_err(), "deleted history source fails the apply");
+        assert!(
+            store.list_bookmarks().expect("bookmarks").is_empty(),
+            "history is re-read before any write, so nothing lands"
+        );
+        assert!(store.recent_visits(10).expect("visits").is_empty());
+        assert_temp_root_empty(&temp_root);
     }
 }

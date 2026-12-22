@@ -786,21 +786,20 @@ impl ProfileStore {
         Ok(())
     }
 
-    /// Record one committed navigation. Internal pages and blank URLs
-    /// are not history and are skipped. F14: hosts on the
-    /// never-remember list are not recorded.
-    pub fn record_visit(&mut self, url: &str, title: &str, visited_at_ms: i64) -> Result<()> {
+    /// Shared guard for visit inserts: internal pages, blank URLs,
+    /// and never-remember hosts (F14) are not history.
+    fn visit_is_recordable(&self, url: &str) -> bool {
         if url.is_empty() || url.starts_with("tessera://") || url == "about:blank" {
-            return Ok(());
+            return false;
         }
-        // F14: never-remember hosts are not recorded.
         let host = url::Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(ToOwned::to_owned))
             .unwrap_or_default();
-        if !host.is_empty() && self.is_never_remembered(&host) {
-            return Ok(());
-        }
+        host.is_empty() || !self.is_never_remembered(&host)
+    }
+
+    fn insert_visit_row(&mut self, url: &str, title: &str, visited_at_ms: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO visits (url, title, visited_at_ms) VALUES (?1, ?2, ?3)",
@@ -813,6 +812,41 @@ impl ProfileStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Record one committed navigation. Internal pages and blank URLs
+    /// are not history and are skipped. F14: hosts on the
+    /// never-remember list are not recorded.
+    pub fn record_visit(&mut self, url: &str, title: &str, visited_at_ms: i64) -> Result<()> {
+        if self.visit_is_recordable(url) {
+            self.insert_visit_row(url, title, visited_at_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Importer insert for one historical visit: same guards as
+    /// [`Self::record_visit`], plus dedupe on `(url, visited_at_ms)`
+    /// so re-applying an import never duplicates rows. Returns true
+    /// when a row was inserted.
+    pub fn record_imported_visit(
+        &mut self,
+        url: &str,
+        title: &str,
+        visited_at_ms: i64,
+    ) -> Result<bool> {
+        if !self.visit_is_recordable(url) {
+            return Ok(false);
+        }
+        let existing: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM visits WHERE url = ?1 AND visited_at_ms = ?2",
+            params![url, visited_at_ms],
+            |row| row.get(0),
+        )?;
+        if existing > 0 {
+            return Ok(false);
+        }
+        self.insert_visit_row(url, title, visited_at_ms)?;
+        Ok(true)
     }
 
     /// Most recent visits, newest first.
@@ -875,6 +909,41 @@ impl ProfileStore {
             params![url, title, created_at_ms],
         )?;
         Ok(())
+    }
+
+    /// Importer insert for one bookmark: dedupes by URL without
+    /// clobbering an existing title or folder, and files a new row
+    /// into a flat folder named by the full source `folder_path`
+    /// (the schema has no nested folders). Returns true when a row
+    /// was inserted.
+    pub fn import_bookmark(
+        &mut self,
+        url: &str,
+        title: &str,
+        created_at_ms: i64,
+        folder_path: &str,
+    ) -> Result<bool> {
+        if url.is_empty() {
+            return Ok(false);
+        }
+        let existing: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE url = ?1",
+            params![url],
+            |row| row.get(0),
+        )?;
+        if existing > 0 {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO bookmarks (url, title, created_at_ms) VALUES (?1, ?2, ?3)",
+            params![url, title, created_at_ms],
+        )?;
+        let folder_path = folder_path.trim();
+        if !folder_path.is_empty() {
+            let folder_id = self.create_bookmark_folder(folder_path)?;
+            self.set_bookmark_folder(url, Some(folder_id))?;
+        }
+        Ok(true)
     }
 
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>> {
