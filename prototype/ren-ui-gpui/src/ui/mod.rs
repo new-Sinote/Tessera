@@ -572,7 +572,7 @@ fn mouse_down_handler(
         state.advance_clock();
         let now = state.time;
         dispatch_pointer_down(&mut state, window, button, x, y, click_count, now);
-        window.request_animation_frame();
+        window.refresh();
     }
 }
 
@@ -583,7 +583,7 @@ fn mouse_up_handler(
     move |event: &MouseUpEvent, window: &mut Window, _cx: &mut App| {
         let (x, y) = pointer_position(&event.position);
         state.borrow_mut().mouse_up(button, x, y);
-        window.request_animation_frame();
+        window.refresh();
     }
 }
 
@@ -696,7 +696,7 @@ impl Render for RenApp {
                     let now = state.time;
                     let press = key_press_from_gpui(event);
                     state.key(&press, now);
-                    window.request_animation_frame();
+                    window.refresh();
                 }
             })
             .on_mouse_down(
@@ -729,7 +729,7 @@ impl Render for RenApp {
                     let (x, y) = pointer_position(&event.position);
                     let left_down = event.dragging();
                     state.borrow_mut().mouse_move(x, y, left_down);
-                    window.request_animation_frame();
+                    window.refresh();
                 }
             })
             .on_scroll({
@@ -740,7 +740,7 @@ impl Render for RenApp {
                     let dy = delta.y.as_f32();
                     if dy != 0.0 {
                         state.borrow_mut().scroll(x, y, dy);
-                        window.request_animation_frame();
+                        window.refresh();
                     }
                 }
             });
