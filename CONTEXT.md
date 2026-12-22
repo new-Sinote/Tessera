@@ -11,11 +11,11 @@ disagree, current code and Git win.
 - Working branch: `agent/overnight-2026-12-20`.
 - `main` is at `2354711` (unchanged). The agent branch carries the
   overnight queue slices A–D committed and pushed.
-- Last full Rust gate: browser 212/212, GPUI 102/102 (Slices A–G +
-  final-audit fixes, 2026-12-22), fmt/clippy clean, plain + sandbox
-  release builds and bundle assembly passed; in-repo E2E harness
-  21/21 live. Rerun the gate before citing counts after the next
-  code change.
+- Last full Rust gate: browser 213/213, GPUI 102/102 (Slices A–G +
+  final-audit fixes + profile override, 2026-12-22), fmt/clippy
+  clean, plain + sandbox release builds and bundle assembly passed;
+  in-repo E2E harness 21/21 live on an isolated profile. Rerun the
+  gate before citing counts after the next code change.
 - Two untracked research files may exist locally
   (`docs/research/GUI_FRAMEWORK_COMPARISON.md`,
   `docs/research/PAINT_PATH_COMPARISON.md`); they are not part of the
@@ -266,17 +266,11 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
   clipping, snap-popup behavior, and mica/mica-alt contrast need live
   checks; bundle exe icon remains CEF bootstrap's.
 - Drag-to-file has no drag-over dot highlight yet (drop still files).
-  Fresh-profile first paint is unit-proven but was not screenshot-verified:
-  the profile DB path resolves via KnownFolder (`BaseDirs`), which ignores
-  `APPDATA` overrides, so env-isolated live launches still open the real
-  profile DB (CEF cache isolation via `LOCALAPPDATA` does apply).
-- Cookie/storage contexts are Space-separated, but permission rows are not
-  yet fully Space-scoped in production paths.
-- Shields has persistence and parameter-stripping enforcement only; no UI
-  and no other layer enforcement yet.
-- Letterbox helper, tested copy-link seam, and Glance/peek are not
-  user-wired/implemented.
-- `tessera://engine` diagnostics remain incomplete.
+  Isolated live checks use `TESSERA_PROFILE_DIR` (DB + CEF cache under
+  one temp dir); fresh-profile first paint is screenshot-verified.
+- Cosmetic filtering has no selector engine (Shields layer honestly
+  reported as not implemented; no toggle).
+- Glance/peek is not implemented.
 - Developer tools are environment-gated and the live DevTools window is
   unproven because the CEF distribution lacks `devtools_resources.pak`;
   there is no CDP test client.
