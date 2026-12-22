@@ -2,7 +2,10 @@
 //! only. Source profile files are copied to a temp snapshot dir,
 //! parsers read the copies only, and copies are deleted when the
 //! preview build returns. Live databases are never opened in place,
-//! so a running source browser cannot be locked or half-read.
+//! so a running source browser cannot be locked; torn copies from a
+//! live-writing source are caught by `PRAGMA integrity_check` on the
+//! copy and degrade that category to an honest `Unavailable` label
+//! (best-effort snapshot, never a fabricated zero count).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -24,6 +27,16 @@ const CHROMIUM_EPOCH_OFFSET_MS: i64 = 11_644_473_600_000;
 /// Honest label for Chromium cookies/passwords until the decrypt
 /// spike (Task 7) proves what the user context can read.
 const CHROMIUM_BLOCKED_REASON: &str = "Chromium app-bound encryption (pending importer spike)";
+
+/// Honest label for a snapshot copy whose `integrity_check` failed:
+/// the copy is torn or corrupt, so any count parsed from it would
+/// be fabrication.
+const INTEGRITY_FAILED_REASON: &str = "snapshot copy failed integrity check (torn or corrupt)";
+
+/// Honest label for a snapshot copy that could not be made (source
+/// missing or locked). Missing-file categories use plain
+/// `Unavailable`; copy failures explain themselves here.
+const COPY_FAILED_REASON: &str = "snapshot copy failed (source missing, locked, or unreadable)";
 
 /// Busy timeout for snapshot-copy connections: a copied DB must
 /// never hang the preview on a transient lock.
@@ -94,21 +107,34 @@ pub enum ImportAvailability {
     Unavailable,
 }
 
-/// Preview model built from snapshot copies only. `history` holds
-/// the full newest-first rows for the later apply step;
-/// `history_count`/`history_sample` are its display projection.
+/// Preview model built from snapshot copies only. History is
+/// **bounded**: full rows are never retained — `history_count` is a
+/// `COUNT(*)` over the cutoff-filtered set and `history_sample` is
+/// the newest [`HISTORY_SAMPLE_LIMIT`] URLs. Task 7's apply step
+/// re-snapshots with the same cutoff rather than consuming retained
+/// rows. Every category carries an honest [`ImportAvailability`]:
+/// a locked/corrupt/missing read never presents as a fabricated
+/// zero count. Invariants: `history_count == 0` and an empty
+/// `history_sample` are meaningful only when
+/// `history == Available(0)`; when `history` is not `Available`,
+/// the preview shows the label, not a count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportPreview {
     /// Source this preview was snapshotted from.
     pub source: BrowserProfileSource,
-    /// Flattened bookmarks (empty when unavailable/unreadable).
+    /// Flattened bookmarks (empty unless `bookmarks` is `Available`).
     pub bookmarks: Vec<ImportBookmark>,
-    /// Full newest-first history rows (`history.len()`).
-    pub history: Vec<ImportHistoryEntry>,
-    /// `history.len()`, kept as the display count.
+    /// Bookmark category availability (honest label, see variants).
+    pub bookmarks_availability: ImportAvailability,
+    /// History entries matching the cutoff (0 unless `Available`).
     pub history_count: usize,
     /// Newest history URLs, capped at [`HISTORY_SAMPLE_LIMIT`].
     pub history_sample: Vec<String>,
+    /// History category availability (honest label, see variants).
+    pub history_availability: ImportAvailability,
+    /// Retention cutoff applied to history (Unix ms, inclusive;
+    /// `None` = keep everything).
+    pub history_cutoff_ms: Option<i64>,
     /// Cookie category availability (honest label, see variants).
     pub cookies: ImportAvailability,
     /// Password category availability (honest label, see variants).
@@ -118,9 +144,10 @@ pub struct ImportPreview {
 }
 
 /// Import snapshot failures. Per-category source problems (missing,
-/// locked, or malformed files) degrade to empty categories inside
-/// [`build_import_preview`]; this error is reserved for snapshot
-/// setup failures and direct parser calls.
+/// locked, torn, or malformed files) degrade to honest
+/// `Unavailable`/`Blocked` labels inside [`build_import_preview`];
+/// this error is reserved for snapshot setup failures (temp dir)
+/// and direct parser calls.
 #[derive(Debug)]
 pub enum ImportError {
     /// Temp snapshot directory could not be created/copied into.
@@ -194,26 +221,45 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Copies one source file (plus its `-wal` sidecar for SQLite) into
-/// the snapshot dir. Returns `None` — category unavailable, never a
-/// hang — when the source is missing or cannot be copied (e.g. a
-/// running browser holds it locked). A present `-wal` that fails to
-/// copy also yields `None`: reading the main file alone could be a
-/// half-read snapshot.
-fn copy_snapshot_file(source: &Path, snapshot_dir: &Path, file_name: &str) -> Option<PathBuf> {
+/// Why a snapshot copy could not be made. Distinguishes a genuinely
+/// absent source file (plain `Unavailable`) from a present file
+/// that failed to copy (`Blocked` with a reason) so the preview
+/// never misreports a locked browser as "0 entries".
+enum CopyFailure {
+    /// Source file does not exist.
+    Missing,
+    /// Source exists but could not be copied (locked/unreadable),
+    /// or a present `-wal`/`-journal` sidecar failed to copy.
+    Failed,
+}
+
+/// Copies one source file (plus its `-wal` and `-journal` sidecars
+/// for SQLite) into the snapshot dir. Best-effort snapshot of a
+/// possibly live-writing database: the copy is sequential and
+/// non-atomic, so a sidecar failure aborts the copy (`Failed`) and
+/// callers gate parsing on `PRAGMA integrity_check` (see
+/// [`open_snapshot_db`]) rather than trusting torn bytes.
+fn copy_snapshot_file(
+    source: &Path,
+    snapshot_dir: &Path,
+    file_name: &str,
+) -> std::result::Result<PathBuf, CopyFailure> {
     if !source.is_file() {
-        return None;
+        return Err(CopyFailure::Missing);
     }
     let dest = snapshot_dir.join(file_name);
-    std::fs::copy(source, &dest).ok()?;
-    let wal_source = sibling_with_suffix(source, "-wal");
-    if wal_source.is_file()
-        && std::fs::copy(&wal_source, sibling_with_suffix(&dest, "-wal")).is_err()
-    {
-        let _ = std::fs::remove_file(&dest);
-        return None;
+    std::fs::copy(source, &dest).map_err(|_| CopyFailure::Failed)?;
+    for suffix in ["-wal", "-journal"] {
+        let sidecar_source = sibling_with_suffix(source, suffix);
+        if sidecar_source.is_file()
+            && std::fs::copy(&sidecar_source, sibling_with_suffix(&dest, suffix)).is_err()
+        {
+            let _ = std::fs::remove_file(&dest);
+            let _ = std::fs::remove_file(sibling_with_suffix(&dest, suffix));
+            return Err(CopyFailure::Failed);
+        }
     }
-    Some(dest)
+    Ok(dest)
 }
 
 fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -261,6 +307,20 @@ fn open_snapshot_db(path: &Path) -> std::result::Result<Connection, ImportError>
         .map_err(|err| ImportError::Database(format!("open snapshot db: {err}")))?;
     conn.busy_timeout(SNAPSHOT_BUSY_TIMEOUT)
         .map_err(|err| ImportError::Database(format!("snapshot db busy timeout: {err}")))?;
+    // The copy of a live-writing DB is non-atomic and may be torn
+    // (main file and sidecars copied at different instants).
+    // Refuse to parse any bytes SQLite does not vouch for: a
+    // failed check yields `Database`, which the preview maps to an
+    // honest `Blocked(INTEGRITY_FAILED_REASON)` label instead of
+    // silently reporting whatever rows survived the tear.
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check(100)", [], |row| row.get(0))
+        .map_err(|err| ImportError::Database(format!("integrity check: {err}")))?;
+    if integrity != "ok" {
+        return Err(ImportError::Database(format!(
+            "integrity check failed: {integrity}"
+        )));
+    }
     Ok(conn)
 }
 
@@ -339,9 +399,82 @@ fn walk_chromium_node(
     }
 }
 
+/// Bounded history projection for the preview: a `COUNT(*)` plus
+/// the newest sample URLs. Full rows are never materialized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryPreview {
+    /// Entries matching the cutoff (hidden rows excluded).
+    pub count: usize,
+    /// Newest URLs, capped at [`HISTORY_SAMPLE_LIMIT`].
+    pub sample: Vec<String>,
+}
+
+/// Chromium cutoff predicate in WebKit-µs units: the SQL-side
+/// equivalent of `chromium_unix_ms(t) >= cutoff_ms`, computed as
+/// `t >= (cutoff_ms + epoch offset) * 1000` (saturating, so an
+/// extreme cutoff cannot overflow into false matches).
+fn chromium_cutoff_webkit_us(cutoff_ms: Option<i64>) -> Option<i64> {
+    cutoff_ms.map(|cutoff| {
+        cutoff
+            .saturating_add(CHROMIUM_EPOCH_OFFSET_MS)
+            .saturating_mul(1000)
+    })
+}
+
+/// Counts and samples a copied Chromium `History` database with
+/// the retention cutoff applied **in SQL**. Never materializes the
+/// full table. Hidden rows are excluded. Samples are newest-first.
+pub fn preview_chromium_history(
+    db_path: &Path,
+    cutoff_ms: Option<i64>,
+) -> std::result::Result<HistoryPreview, ImportError> {
+    let conn = open_snapshot_db(db_path)?;
+    let min_us = chromium_cutoff_webkit_us(cutoff_ms);
+    let count_sql = match min_us {
+        Some(_) => {
+            "SELECT COUNT(*) FROM urls \
+             WHERE COALESCE(hidden, 0) = 0 AND last_visit_time >= ?1"
+        }
+        None => "SELECT COUNT(*) FROM urls WHERE COALESCE(hidden, 0) = 0",
+    };
+    let count: i64 = match min_us {
+        Some(min_us) => conn
+            .query_row(count_sql, rusqlite::params![min_us], |row| row.get(0))
+            .map_err(|err| ImportError::Database(format!("chromium history count: {err}")))?,
+        None => conn
+            .query_row(count_sql, [], |row| row.get(0))
+            .map_err(|err| ImportError::Database(format!("chromium history count: {err}")))?,
+    };
+    let sample_sql = "SELECT url FROM urls \
+         WHERE COALESCE(hidden, 0) = 0 AND last_visit_time >= ?1 \
+         ORDER BY last_visit_time DESC LIMIT ?2";
+    let mut stmt = conn
+        .prepare(sample_sql)
+        .map_err(|err| ImportError::Database(format!("chromium history schema: {err}")))?;
+    let limit = i64::try_from(HISTORY_SAMPLE_LIMIT).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(
+            rusqlite::params![min_us.unwrap_or(i64::MIN), limit],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|err| ImportError::Database(format!("chromium history sample: {err}")))?;
+    let mut sample = Vec::new();
+    for row in rows {
+        sample.push(
+            row.map_err(|err| ImportError::Database(format!("chromium history row: {err}")))?,
+        );
+    }
+    Ok(HistoryPreview {
+        count: usize::try_from(count).unwrap_or(0),
+        sample,
+    })
+}
+
 /// Reads newest-first history rows from a copied Chromium `History`
 /// database, honouring an inclusive Unix-ms retention cutoff
-/// (`None` keeps everything). Hidden rows are excluded.
+/// (`None` keeps everything). Hidden rows are excluded. Apply-time
+/// reader (Task 7 re-snapshots); the preview path uses
+/// [`preview_chromium_history`] and never retains full rows.
 pub fn parse_chromium_history(
     db_path: &Path,
     cutoff_ms: Option<i64>,
@@ -379,10 +512,132 @@ pub fn parse_chromium_history(
     Ok(out)
 }
 
+/// Counts and samples a copied Firefox `places.sqlite` with the
+/// retention cutoff applied **in SQL**. Never materializes the
+/// full table. Bookmark-only places (`visit_count = 0`) excluded.
+pub fn preview_firefox_history(
+    db_path: &Path,
+    cutoff_ms: Option<i64>,
+) -> std::result::Result<HistoryPreview, ImportError> {
+    let conn = open_snapshot_db(db_path)?;
+    let min_us = cutoff_ms.map(|cutoff| cutoff.saturating_mul(1000));
+    let count_sql = match min_us {
+        Some(_) => {
+            "SELECT COUNT(*) FROM moz_places \
+             WHERE visit_count > 0 AND last_visit_date IS NOT NULL \
+             AND last_visit_date >= ?1"
+        }
+        None => {
+            "SELECT COUNT(*) FROM moz_places \
+             WHERE visit_count > 0 AND last_visit_date IS NOT NULL"
+        }
+    };
+    let count: i64 = match min_us {
+        Some(min_us) => conn
+            .query_row(count_sql, rusqlite::params![min_us], |row| row.get(0))
+            .map_err(|err| ImportError::Database(format!("firefox history count: {err}")))?,
+        None => conn
+            .query_row(count_sql, [], |row| row.get(0))
+            .map_err(|err| ImportError::Database(format!("firefox history count: {err}")))?,
+    };
+    let sample_sql = "SELECT url FROM moz_places \
+         WHERE visit_count > 0 AND last_visit_date IS NOT NULL \
+         AND last_visit_date >= ?1 \
+         ORDER BY last_visit_date DESC LIMIT ?2";
+    let mut stmt = conn
+        .prepare(sample_sql)
+        .map_err(|err| ImportError::Database(format!("firefox history schema: {err}")))?;
+    let limit = i64::try_from(HISTORY_SAMPLE_LIMIT).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(
+            rusqlite::params![min_us.unwrap_or(i64::MIN), limit],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|err| ImportError::Database(format!("firefox history sample: {err}")))?;
+    let mut sample = Vec::new();
+    for row in rows {
+        sample
+            .push(row.map_err(|err| ImportError::Database(format!("firefox history row: {err}")))?);
+    }
+    Ok(HistoryPreview {
+        count: usize::try_from(count).unwrap_or(0),
+        sample,
+    })
+}
+
+/// Reads Firefox bookmarks (folder paths reconstructed) from a
+/// copied `places.sqlite`. History is intentionally not read here:
+/// the preview path uses [`preview_firefox_history`] (bounded).
+pub fn parse_firefox_bookmarks(
+    db_path: &Path,
+) -> std::result::Result<Vec<ImportBookmark>, ImportError> {
+    let conn = open_snapshot_db(db_path)?;
+    // Folder id -> (title, parent, type) for path reconstruction.
+    let mut folders: HashMap<i64, (String, i64, i64)> = HashMap::new();
+    {
+        let mut folder_stmt = conn
+            .prepare("SELECT id, title, parent, type FROM moz_bookmarks")
+            .map_err(|err| ImportError::Database(format!("firefox bookmarks schema: {err}")))?;
+        let folder_rows = folder_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|err| ImportError::Database(format!("firefox folders query: {err}")))?;
+        for row in folder_rows {
+            let (id, title, parent, kind) =
+                row.map_err(|err| ImportError::Database(format!("firefox folder row: {err}")))?;
+            folders.insert(id, (title.unwrap_or_default(), parent, kind));
+        }
+    }
+
+    let mut bookmark_stmt = conn
+        .prepare(
+            "SELECT b.parent, b.title, p.title, p.url FROM moz_bookmarks b \
+             JOIN moz_places p ON p.id = b.fk WHERE b.type = 1 \
+             ORDER BY b.dateAdded ASC, b.id ASC",
+        )
+        .map_err(|err| ImportError::Database(format!("firefox bookmarks query: {err}")))?;
+    let bookmark_rows = bookmark_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|err| ImportError::Database(format!("firefox bookmarks query: {err}")))?;
+    let mut bookmarks = Vec::new();
+    for row in bookmark_rows {
+        let (parent, bookmark_title, place_title, url) =
+            row.map_err(|err| ImportError::Database(format!("firefox bookmark row: {err}")))?;
+        if url.is_empty() {
+            continue;
+        }
+        let title = bookmark_title
+            .filter(|t| !t.is_empty())
+            .or(place_title)
+            .unwrap_or_default();
+        bookmarks.push(ImportBookmark {
+            title: if title.is_empty() { url.clone() } else { title },
+            url,
+            folder_path: firefox_folder_path(parent, &folders),
+        });
+    }
+    Ok(bookmarks)
+}
+
 /// Reads bookmarks + history from a copied Firefox `places.sqlite`.
 /// Bookmarks keep their folder path reconstructed from the
 /// `moz_bookmarks` parent chain; history is `moz_places` rows with
 /// visits, newest first, honouring the inclusive retention cutoff.
+/// Apply-time reader (Task 7 re-snapshots); the preview path uses
+/// [`preview_firefox_history`] and never retains full rows.
 pub fn parse_firefox_places(
     db_path: &Path,
     cutoff_ms: Option<i64>,
@@ -500,77 +755,179 @@ fn firefox_folder_path(parent: i64, folders: &HashMap<i64, (String, i64, i64)>) 
     segments.join("/")
 }
 
+/// Per-category preview parts: data plus its honest availability.
+/// Invariant: data is non-empty only when availability is
+/// `Available(n)` with `n == data.len()` (for history, `n` is the
+/// cutoff-filtered `COUNT(*)`; the retained sample stays bounded).
+type PreviewParts = (
+    Vec<ImportBookmark>,
+    ImportAvailability,
+    HistoryPreview,
+    ImportAvailability,
+);
+
+fn categorize_copy<T>(
+    copy: std::result::Result<PathBuf, CopyFailure>,
+    parse: impl FnOnce(&Path) -> std::result::Result<T, ImportError>,
+) -> (Option<T>, ImportAvailability) {
+    match copy {
+        Err(CopyFailure::Missing) => (None, ImportAvailability::Unavailable),
+        Err(CopyFailure::Failed) => (None, ImportAvailability::Blocked(COPY_FAILED_REASON)),
+        Ok(path) => match parse(&path) {
+            Ok(value) => (Some(value), ImportAvailability::Available(0)),
+            Err(ImportError::Database(msg)) if msg.contains("integrity check") => {
+                (None, ImportAvailability::Blocked(INTEGRITY_FAILED_REASON))
+            }
+            Err(_) => (None, ImportAvailability::Unavailable),
+        },
+    }
+}
+
 fn chromium_preview_parts(
     source: &BrowserProfileSource,
     snapshot_dir: &Path,
-) -> (Vec<ImportBookmark>, Vec<ImportHistoryEntry>) {
+    cutoff_ms: Option<i64>,
+) -> PreviewParts {
     let profile = resolve_profile_dir(&source.profile_dir, &["Bookmarks", "History"]);
-    let bookmarks = copy_snapshot_file(&profile.join("Bookmarks"), snapshot_dir, "Bookmarks")
-        .and_then(|copy| std::fs::read(&copy).ok())
-        .and_then(|bytes| parse_chromium_bookmarks(&bytes).ok())
-        .unwrap_or_default();
-    let history = copy_snapshot_file(&profile.join("History"), snapshot_dir, "History")
-        .and_then(|copy| parse_chromium_history(&copy, None).ok())
-        .unwrap_or_default();
-    (bookmarks, history)
+
+    let (bookmarks, bookmarks_availability) = categorize_copy(
+        copy_snapshot_file(&profile.join("Bookmarks"), snapshot_dir, "Bookmarks"),
+        |copy| {
+            let bytes = std::fs::read(copy)
+                .map_err(|err| ImportError::Parse(format!("bookmarks read: {err}")))?;
+            parse_chromium_bookmarks(&bytes)
+        },
+    );
+    let bookmarks = bookmarks.unwrap_or_default();
+    let bookmarks_availability = match bookmarks_availability {
+        ImportAvailability::Available(_) => ImportAvailability::Available(bookmarks.len()),
+        other => other,
+    };
+
+    let (history, history_availability) = categorize_copy(
+        copy_snapshot_file(&profile.join("History"), snapshot_dir, "History"),
+        |copy| preview_chromium_history(copy, cutoff_ms),
+    );
+    let (history, history_availability) = match history {
+        Some(preview) => {
+            let availability = ImportAvailability::Available(preview.count);
+            (preview, availability)
+        }
+        None => (
+            HistoryPreview {
+                count: 0,
+                sample: Vec::new(),
+            },
+            history_availability,
+        ),
+    };
+    (
+        bookmarks,
+        bookmarks_availability,
+        history,
+        history_availability,
+    )
 }
 
 fn firefox_preview_parts(
     source: &BrowserProfileSource,
     snapshot_dir: &Path,
-) -> (Vec<ImportBookmark>, Vec<ImportHistoryEntry>) {
+    cutoff_ms: Option<i64>,
+) -> PreviewParts {
     let profile = resolve_profile_dir(&source.profile_dir, &["places.sqlite"]);
-    copy_snapshot_file(
+    let copy = copy_snapshot_file(
         &profile.join("places.sqlite"),
         snapshot_dir,
         "places.sqlite",
+    );
+
+    let (bookmarks, bookmarks_availability) = categorize_copy(copy, parse_firefox_bookmarks);
+    let bookmarks = bookmarks.unwrap_or_default();
+    let bookmarks_availability = match bookmarks_availability {
+        ImportAvailability::Available(_) => ImportAvailability::Available(bookmarks.len()),
+        other => other,
+    };
+
+    // Second reader over the same snapshot copy (same temp dir).
+    let history_copy = copy_snapshot_file(
+        &profile.join("places.sqlite"),
+        snapshot_dir,
+        "places.sqlite",
+    );
+    let (history, history_availability) = categorize_copy(history_copy, |copy| {
+        preview_firefox_history(copy, cutoff_ms)
+    });
+    let (history, history_availability) = match history {
+        Some(preview) => {
+            let availability = ImportAvailability::Available(preview.count);
+            (preview, availability)
+        }
+        None => (
+            HistoryPreview {
+                count: 0,
+                sample: Vec::new(),
+            },
+            history_availability,
+        ),
+    };
+    (
+        bookmarks,
+        bookmarks_availability,
+        history,
+        history_availability,
     )
-    .and_then(|copy| parse_firefox_places(&copy, None).ok())
-    .unwrap_or_default()
 }
 
 /// Builds an import preview from temp snapshot copies of the
 /// source profile files. Copies are deleted before this returns
 /// (also on error); the source profile is never opened in place.
-/// Missing, locked, or malformed per-category files degrade to
-/// empty categories with honest availability labels instead of
-/// failing the whole preview.
+/// History is bounded: the retention cutoff is applied in SQL,
+/// the count comes from `COUNT(*)`, and only the newest sample is
+/// retained — Task 7's apply re-snapshots with the same cutoff.
+/// Every category carries an honest availability label: missing
+/// files are `Unavailable`, copy/integrity failures are `Blocked`
+/// with a reason, so a locked browser never reads as "0 entries".
 pub fn build_import_preview(
     source: &BrowserProfileSource,
     temp_root: &Path,
+    cutoff_ms: Option<i64>,
 ) -> std::result::Result<ImportPreview, ImportError> {
     let snapshot = SnapshotDir::create(temp_root)?;
-    let (bookmarks, history, cookies, passwords) = match source.kind {
-        BrowserKind::Chromium => {
-            let (bookmarks, history) = chromium_preview_parts(source, &snapshot.path);
-            (
-                bookmarks,
-                history,
-                ImportAvailability::Blocked(CHROMIUM_BLOCKED_REASON),
-                ImportAvailability::Blocked(CHROMIUM_BLOCKED_REASON),
-            )
-        }
-        BrowserKind::Firefox => {
-            let (bookmarks, history) = firefox_preview_parts(source, &snapshot.path);
-            (
-                bookmarks,
-                history,
-                ImportAvailability::Unavailable,
-                ImportAvailability::Unavailable,
-            )
-        }
-    };
-    let history_sample: Vec<String> = history
-        .iter()
-        .take(HISTORY_SAMPLE_LIMIT)
-        .map(|entry| entry.url.clone())
-        .collect();
+    let (bookmarks, bookmarks_availability, history, history_availability, cookies, passwords) =
+        match source.kind {
+            BrowserKind::Chromium => {
+                let (bookmarks, bookmarks_availability, history, history_availability) =
+                    chromium_preview_parts(source, &snapshot.path, cutoff_ms);
+                (
+                    bookmarks,
+                    bookmarks_availability,
+                    history,
+                    history_availability,
+                    ImportAvailability::Blocked(CHROMIUM_BLOCKED_REASON),
+                    ImportAvailability::Blocked(CHROMIUM_BLOCKED_REASON),
+                )
+            }
+            BrowserKind::Firefox => {
+                let (bookmarks, bookmarks_availability, history, history_availability) =
+                    firefox_preview_parts(source, &snapshot.path, cutoff_ms);
+                (
+                    bookmarks,
+                    bookmarks_availability,
+                    history,
+                    history_availability,
+                    ImportAvailability::Unavailable,
+                    ImportAvailability::Unavailable,
+                )
+            }
+        };
     Ok(ImportPreview {
         source: source.clone(),
         bookmarks,
-        history_count: history.len(),
-        history_sample,
-        history,
+        bookmarks_availability,
+        history_count: history.count,
+        history_sample: history.sample,
+        history_availability,
+        history_cutoff_ms: cutoff_ms,
         cookies,
         passwords,
         snapshot_at_ms: now_unix_ms(),
@@ -865,10 +1222,19 @@ mod tests {
 
         let temp_root = temp.join("snapshots");
         std::fs::create_dir_all(&temp_root).expect("temp root");
-        let preview =
-            build_import_preview(&chromium_source(user_data), &temp_root).expect("preview builds");
+        let preview = build_import_preview(&chromium_source(user_data), &temp_root, None)
+            .expect("preview builds");
 
         assert_eq!(preview.bookmarks.len(), 3);
+        assert_eq!(
+            preview.bookmarks_availability,
+            ImportAvailability::Available(3)
+        );
+        assert_eq!(
+            preview.history_availability,
+            ImportAvailability::Available(2)
+        );
+        assert_eq!(preview.history_cutoff_ms, None);
         assert_eq!(preview.history_count, 2);
         assert_eq!(
             preview.history_sample,
@@ -901,10 +1267,18 @@ mod tests {
 
         let temp_root = temp.join("snapshots");
         std::fs::create_dir_all(&temp_root).expect("temp root");
-        let preview = build_import_preview(&firefox_source(profiles_root), &temp_root)
+        let preview = build_import_preview(&firefox_source(profiles_root), &temp_root, None)
             .expect("preview builds");
 
         assert_eq!(preview.bookmarks.len(), 1);
+        assert_eq!(
+            preview.bookmarks_availability,
+            ImportAvailability::Available(1)
+        );
+        assert_eq!(
+            preview.history_availability,
+            ImportAvailability::Available(2)
+        );
         assert_eq!(
             preview.bookmarks[0].folder_path,
             "Bookmarks Toolbar/Reading"
@@ -930,17 +1304,41 @@ mod tests {
         let temp_root = temp.join("snapshots");
         std::fs::create_dir_all(&temp_root).expect("temp root");
 
-        let chromium =
-            build_import_preview(&chromium_source(temp.join("empty-chromium")), &temp_root)
-                .expect("missing chromium files still preview");
+        let chromium = build_import_preview(
+            &chromium_source(temp.join("empty-chromium")),
+            &temp_root,
+            None,
+        )
+        .expect("missing chromium files still preview");
         assert!(chromium.bookmarks.is_empty());
+        assert_eq!(
+            chromium.bookmarks_availability,
+            ImportAvailability::Unavailable,
+            "missing Bookmarks file labels Unavailable, not a fabricated Available(0)"
+        );
+        assert_eq!(
+            chromium.history_availability,
+            ImportAvailability::Unavailable
+        );
         assert_eq!(chromium.history_count, 0);
         assert!(chromium.history_sample.is_empty());
         assert!(matches!(chromium.cookies, ImportAvailability::Blocked(_)));
 
-        let firefox = build_import_preview(&firefox_source(temp.join("empty-firefox")), &temp_root)
-            .expect("missing firefox files still preview");
+        let firefox = build_import_preview(
+            &firefox_source(temp.join("empty-firefox")),
+            &temp_root,
+            None,
+        )
+        .expect("missing firefox files still preview");
         assert!(firefox.bookmarks.is_empty());
+        assert_eq!(
+            firefox.bookmarks_availability,
+            ImportAvailability::Unavailable
+        );
+        assert_eq!(
+            firefox.history_availability,
+            ImportAvailability::Unavailable
+        );
         assert_eq!(firefox.history_count, 0);
         assert_eq!(firefox.cookies, ImportAvailability::Unavailable);
         assert_eq!(firefox.passwords, ImportAvailability::Unavailable);
@@ -956,9 +1354,142 @@ mod tests {
 
         let temp_root = temp.join("snapshots");
         std::fs::create_dir_all(&temp_root).expect("temp root");
-        let preview = build_import_preview(&chromium_source(profile), &temp_root)
+        let preview = build_import_preview(&chromium_source(profile), &temp_root, None)
             .expect("malformed source still previews the other categories");
         assert!(preview.bookmarks.is_empty());
+        assert_eq!(
+            preview.bookmarks_availability,
+            ImportAvailability::Unavailable,
+            "unparseable Bookmarks labels Unavailable, not a fabricated Available(0)"
+        );
+        assert_eq!(
+            preview.history_availability,
+            ImportAvailability::Unavailable
+        );
+        assert_temp_root_empty(&temp_root);
+    }
+
+    #[test]
+    fn build_preview_applies_retention_cutoff_in_sql() {
+        let temp = TempDir::new("preview-cutoff");
+        let profile = temp.join("profile");
+        std::fs::create_dir_all(&profile).expect("profile dir");
+        write_chromium_history(
+            &profile.join("History"),
+            &[
+                ("https://old.example/", "Old", BASE_MS, 0),
+                ("https://mid.example/", "Mid", BASE_MS + 60_000, 0),
+                ("https://new.example/", "New", BASE_MS + 120_000, 0),
+            ],
+        );
+
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let all = build_import_preview(&chromium_source(profile.clone()), &temp_root, None)
+            .expect("uncutoffed preview builds");
+        assert_eq!(all.history_availability, ImportAvailability::Available(3));
+        assert_eq!(all.history_count, 3);
+        assert_eq!(all.history_sample.len(), HISTORY_SAMPLE_LIMIT.min(3));
+        assert_eq!(all.history_cutoff_ms, None);
+
+        let kept = build_import_preview(
+            &chromium_source(profile),
+            &temp_root,
+            Some(BASE_MS + 60_000),
+        )
+        .expect("cutoff preview builds");
+        assert_eq!(
+            kept.history_availability,
+            ImportAvailability::Available(2),
+            "cutoff filters in SQL; count is the filtered COUNT(*)"
+        );
+        assert_eq!(kept.history_count, 2);
+        assert_eq!(
+            kept.history_sample,
+            ["https://new.example/", "https://mid.example/"]
+        );
+        assert_eq!(kept.history_cutoff_ms, Some(BASE_MS + 60_000));
+        assert_temp_root_empty(&temp_root);
+    }
+
+    #[test]
+    fn build_preview_wal_database_with_uncheckpointed_wal_previews() {
+        let temp = TempDir::new("preview-wal");
+        let profile = temp.join("profile");
+        std::fs::create_dir_all(&profile).expect("profile dir");
+        let history_path = profile.join("History");
+
+        // WAL-mode fixture: rows live only in the -wal sidecar
+        // until checkpoint; the connection stays open (no
+        // checkpoint) while the preview snapshots the files.
+        let conn = rusqlite::Connection::open(&history_path).expect("history db");
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .expect("wal mode");
+        conn.execute(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, \
+             visit_count INTEGER, hidden INTEGER, last_visit_time INTEGER)",
+            [],
+        )
+        .expect("urls table");
+        conn.execute(
+            "INSERT INTO urls (id, url, title, visit_count, hidden, last_visit_time) \
+             VALUES (1, 'https://wal.example/', 'WAL Page', 1, 0, ?1)",
+            rusqlite::params![chromium_webkit_us(BASE_MS + 60_000)],
+        )
+        .expect("url row");
+        assert!(
+            sibling_with_suffix(&history_path, "-wal").is_file(),
+            "fixture must hold uncheckpointed WAL rows"
+        );
+
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&chromium_source(profile), &temp_root, None)
+            .expect("wal preview builds");
+        assert_eq!(
+            preview.history_availability,
+            ImportAvailability::Available(1),
+            "uncheckpointed WAL rows are visible through the snapshot copy"
+        );
+        assert_eq!(preview.history_sample, ["https://wal.example/"]);
+        assert_temp_root_empty(&temp_root);
+        drop(conn);
+    }
+
+    #[test]
+    fn build_preview_torn_snapshot_copy_degrades_to_blocked_not_zero() {
+        let temp = TempDir::new("preview-torn");
+        let profile = temp.join("profile");
+        std::fs::create_dir_all(&profile).expect("profile dir");
+        let history_path = profile.join("History");
+        write_chromium_history(
+            &history_path,
+            &[("https://torn.example/", "Torn", BASE_MS, 0)],
+        );
+        // Simulate a torn copy: zero the DB header so the snapshot
+        // copy fails integrity_check. (Simulating a mid-copy
+        // fs::copy failure deterministically is not portable;
+        // header corruption exercises the same degradation.)
+        let mut bytes = std::fs::read(&history_path).expect("history bytes");
+        for byte in bytes.iter_mut().take(100) {
+            *byte = 0;
+        }
+        std::fs::write(&history_path, &bytes).expect("corrupt header");
+
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&chromium_source(profile), &temp_root, None)
+            .expect("torn copy still previews other categories");
+        assert_eq!(
+            preview.history_availability,
+            ImportAvailability::Blocked(INTEGRITY_FAILED_REASON),
+            "integrity failure labels Blocked, never a fabricated Available(0)"
+        );
+        assert_eq!(
+            preview.history_count, 0,
+            "count is display-only when not Available"
+        );
+        assert!(preview.history_sample.is_empty());
         assert_temp_root_empty(&temp_root);
     }
 
