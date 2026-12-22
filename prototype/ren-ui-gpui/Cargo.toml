@@ -1,0 +1,38 @@
+[package]
+name = "ren-ui-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "GPUI translation of Ren Browser's egui interface (standalone local UI prototype)"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "ren_ui_gpui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ren-ui-gpui"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "1.0.0"
+# Raw GPUI APIs (canvas, custom painting, text shaping) used by the
+# custom-drawn Ren interface; same gpui 0.3.0 that gpui-kit pulls.
+gpui = "0.3.0"
+
+# gpui_platform_web (wasm-only, pulled into resolution by gpui-kit's
+# gpui-pre feature) pins unicode-properties =0.1.3; the local registry
+# resolves against unicode-properties 0.1.5. The vendored stub has no
+# dependencies and is never compiled for the Windows target. Copied
+# from prototype/tessera-gpui/vendor (same resolution constraint).
+[patch.crates-io]
+gpui_platform_web = { path = "vendor/gpui-platform-web" }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

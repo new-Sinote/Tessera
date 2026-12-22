@@ -1,0 +1,11 @@
+[package]
+name = "gpui_platform_web"
+version = "0.3.0"
+edition = "2021"
+description = "Resolution stub for gpui_platform_web (Windows-native spike only)"
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = []
+multithreaded = []
