@@ -996,6 +996,10 @@ pub struct BrowserShell {
     /// Task 4: welcome browser load/creation failed; the GPUI
     /// overlay is the fallback surface. Set once per failure wake.
     welcome_failed: bool,
+    /// Task 8: worker-built import preview results awaiting the
+    /// main-thread poll (`poll_welcome_import_results`). Replaced
+    /// per request; stale generations are discarded there.
+    welcome_import_rx: Option<std::sync::mpsc::Receiver<welcome::ImportPreviewOutcome>>,
     /// Step 5: Feature Catalog search query + input entity.
     catalog_query: String,
     catalog_input: Option<Entity<InputState>>,
@@ -1256,6 +1260,7 @@ impl BrowserShell {
             welcome_preview: None,
             welcome_browser_requested: None,
             welcome_failed: false,
+            welcome_import_rx: None,
             catalog_query: String::new(),
             catalog_input: Some(catalog_input.clone()),
             _catalog_subscription: Some(catalog_subscription),
@@ -1336,6 +1341,7 @@ impl BrowserShell {
             welcome_preview: None,
             welcome_browser_requested: None,
             welcome_failed: false,
+            welcome_import_rx: None,
             catalog_query: String::new(),
             catalog_input: None,
             _catalog_subscription: None,
@@ -3698,6 +3704,10 @@ impl BrowserShell {
     /// `handle_welcome_actions` in `shell/welcome.rs`). No engine
     /// (tests) is a no-op.
     fn drain_welcome_actions(&mut self) {
+        // Task 8: worker preview builds wake via EngineWake, which
+        // lands here first — poll before draining bridge actions so
+        // a confirm in the same wake sees its preview.
+        self.poll_welcome_import_results();
         let actions = match &mut self.engine {
             Some(engine) => engine.take_welcome_actions(),
             None => Vec::new(),
@@ -5052,6 +5062,205 @@ mod tests {
             shell.toasts
         );
         cleanup_welcome_dir(&path);
+        Ok(())
+    }
+
+    /// Task 8 fixture: welcome open, a fake Chrome profile dir with
+    /// two bookmarks (no History DB — bookmarks-only preview), and
+    /// an in-memory profile store attached.
+    fn import_fixture_shell(
+        name: &str,
+    ) -> Result<(BrowserShell, std::path::PathBuf), Box<dyn std::error::Error>> {
+        let (mut shell, settings_path) = welcome_preview_shell(name, Settings::default())?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tessera-import-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let profile = root.join(r"User Data\Default");
+        std::fs::create_dir_all(&profile)?;
+        std::fs::write(
+            profile.join("Bookmarks"),
+            r#"{"roots":{"bookmark_bar":{"type":"folder","name":"Bookmarks bar","children":[
+                {"type":"url","name":"Work Site","url":"https://work.example/"},
+                {"type":"folder","name":"Deep","children":[
+                    {"type":"url","name":"Deep Page","url":"https://deep.example/page"}]}
+            ]},"other":{"type":"folder","name":"Other","children":[]},"synced":{"type":"folder","name":"Mobile","children":[]}},"version":1}"#,
+        )?;
+        if let Some(state) = &mut shell.welcome {
+            state.browsers = vec![tessera_browser::platform::browser_detect::DetectedBrowser {
+                origin: BrowserOrigin::ChromeEdge,
+                display_name: "Google Chrome",
+                exe_found: false,
+                profile_dir: Some(root.join("User Data")),
+                kind: tessera_browser::platform::browser_detect::BrowserKind::Chromium,
+            }];
+        }
+        shell.profile = Some(ProfileStore::open(&root.join("profile.db")).expect("store opens"));
+        cleanup_welcome_dir(&settings_path);
+        Ok((shell, root))
+    }
+
+    fn poll_until_import_preview(shell: &mut BrowserShell) {
+        for _ in 0..500 {
+            shell.poll_welcome_import_results();
+            if shell
+                .welcome_preview
+                .as_ref()
+                .is_some_and(|p| p.import_preview.is_some())
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("import preview never landed");
+    }
+
+    #[test]
+    fn welcome_import_confirm_without_preview_is_noop_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut shell, root) = import_fixture_shell("nopreview")?;
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportConfirm(vec![
+            "bookmarks".to_owned()
+        ])]);
+        assert!(
+            shell.toasts.iter().any(|t| t.contains("not built")),
+            "confirm without a preview explains itself: {:?}",
+            shell.toasts
+        );
+        let store = shell.profile.as_ref().expect("store attached");
+        assert!(
+            store.list_bookmarks()?.is_empty(),
+            "no-op confirm writes nothing"
+        );
+        assert!(shell
+            .welcome_preview
+            .as_ref()
+            .expect("welcome open")
+            .import_preview
+            .is_none());
+        shell.profile = None;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_import_preview_then_confirm_applies_only_ticked(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut shell, root) = import_fixture_shell("ticked")?;
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportPreviewRequest(
+            "chromeedge".to_owned(),
+        )]);
+        poll_until_import_preview(&mut shell);
+        let preview = shell
+            .welcome_preview
+            .as_ref()
+            .expect("welcome open")
+            .import_preview
+            .clone()
+            .expect("preview built off-thread");
+        assert_eq!(
+            preview.bookmarks_availability,
+            tessera_browser::platform::browser_import::ImportAvailability::Available(2)
+        );
+        let blocked_reason = match &preview.cookies {
+            tessera_browser::platform::browser_import::ImportAvailability::Blocked(reason) => {
+                *reason
+            }
+            other => panic!("cookies must be Blocked in preview, got {other:?}"),
+        };
+
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportConfirm(vec![
+            "bookmarks".to_owned(),
+            "cookies".to_owned(),
+        ])]);
+        let store = shell.profile.as_ref().expect("store attached");
+        assert_eq!(
+            store.list_bookmarks()?.len(),
+            2,
+            "ticked bookmarks landed in Library"
+        );
+        assert!(
+            store.recent_visits(10)?.is_empty(),
+            "unticked history wrote nothing"
+        );
+        assert!(
+            shell.toasts.iter().any(|t| t.contains("2 bookmarks")),
+            "toast reports the applied count: {:?}",
+            shell.toasts
+        );
+
+        // Blocked category in a direct confirm report carries the
+        // model's reason verbatim (page payload shows the same).
+        let report = shell.confirm_welcome_import(&["cookies".to_owned()])?;
+        assert_eq!(report.cookies.applied, 0);
+        assert_eq!(report.cookies.reason, Some(blocked_reason));
+        // Source fixture bytes untouched by preview + confirm.
+        let after = std::fs::read(root.join(r"User Data\Default\Bookmarks"))?;
+        assert!(
+            String::from_utf8_lossy(&after).contains("work.example"),
+            "source Bookmarks untouched"
+        );
+        shell.profile = None;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_import_confirm_without_profile_store_errors_without_counts(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut shell, root) = import_fixture_shell("noprofile")?;
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportPreviewRequest(
+            "chromeedge".to_owned(),
+        )]);
+        poll_until_import_preview(&mut shell);
+        shell.profile = None;
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportConfirm(vec![
+            "bookmarks".to_owned()
+        ])]);
+        assert!(
+            shell
+                .toasts
+                .iter()
+                .any(|t| t.contains("Profile store unavailable")),
+            "failure is surfaced by toast: {:?}",
+            shell.toasts
+        );
+        assert!(
+            !shell
+                .toasts
+                .iter()
+                .any(|t| t.contains("bookmarks imported")),
+            "an error claims no applied counts: {:?}",
+            shell.toasts
+        );
+        shell.profile = None;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_import_preview_without_detected_profile_errors(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut shell, root) = import_fixture_shell("nodetect")?;
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportPreviewRequest(
+            "vivaldi".to_owned(),
+        )]);
+        assert!(
+            shell.toasts.iter().any(|t| t.contains("no profile found")),
+            "undetected browser explains itself: {:?}",
+            shell.toasts
+        );
+        assert!(shell
+            .welcome_preview
+            .as_ref()
+            .expect("welcome open")
+            .import_preview
+            .is_none());
+        shell.profile = None;
+        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 

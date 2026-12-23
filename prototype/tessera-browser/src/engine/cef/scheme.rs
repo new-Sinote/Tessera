@@ -190,6 +190,32 @@ pub(super) fn welcome_favicon_script(host: &str) -> Option<String> {
     Some(format!("window.__tesseraFavicon?.({host:?});"))
 }
 
+/// Cap on a host-to-page import-preview payload. The payloads are
+/// bounded by construction (counts, ≤5-row samples, static reason
+/// strings), so anything larger is not one of ours.
+pub(super) const MAX_IMPORT_PREVIEW_PAYLOAD_BYTES: usize = 32 * 1024;
+
+/// Host-to-page push script for an import preview/report/error
+/// payload. The JSON is parsed, its `status` must be one of the
+/// three payloads the page renders, and it is re-serialized before
+/// interpolation — so untrusted sample text (bookmark titles/URLs
+/// from a source profile) can never break out of the script string.
+pub(super) fn welcome_import_preview_script(payload_json: &str) -> Option<String> {
+    if payload_json.len() > MAX_IMPORT_PREVIEW_PAYLOAD_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    let status = value.get("status")?.as_str()?;
+    if !matches!(status, "preview" | "report" | "error") {
+        return None;
+    }
+    let json = serde_json::to_string(&value).ok()?;
+    if json.len() > MAX_IMPORT_PREVIEW_PAYLOAD_BYTES {
+        return None;
+    }
+    Some(format!("window.__tesseraImportPreview?.({json});"))
+}
+
 fn is_welcome_document_url(url: &str) -> bool {
     crate::core::welcome_action::is_welcome_document_url(url)
 }
@@ -831,7 +857,7 @@ mod tests {
         // does) — the bridge validator rejects display names.
         let html = super::WELCOME_HTML;
         let anchor = html
-            .find("step === 4")
+            .find("step === 5")
             .expect("step machine must special-case the preset step");
         let window = &html[anchor..(anchor + 320).min(html.len())];
         assert!(
@@ -937,6 +963,68 @@ mod tests {
             welcome_favicon_script("EXAMPLE.COM").as_deref(),
             Some("window.__tesseraFavicon?.(\"example.com\");"),
             "case normalizes before interpolation"
+        );
+    }
+
+    #[test]
+    fn welcome_import_preview_script_validates_before_interpolation() {
+        use super::welcome_import_preview_script;
+        // A normal payload object round-trips through parse +
+        // re-serialize, so embedded quotes can never break out.
+        let payload = r#"{"status":"preview","source":"Google Chrome","categories":[{"id":"bookmarks","state":"available","count":1,"sample":[{"title":"a\"b","url":"https://e.example/","folder":""}]}]}"#;
+        let script = welcome_import_preview_script(payload).expect("valid payload");
+        assert!(
+            script.starts_with("window.__tesseraImportPreview?.("),
+            "{script}"
+        );
+        assert!(script.ends_with(");"), "{script}");
+        assert!(
+            script.contains(r#""title":"a\"b""#),
+            "quote stays escaped inside the JSON string: {script}"
+        );
+        // Non-objects, malformed JSON, and oversize payloads refused.
+        for bad in ["", "null", "[]", "\"x\"", "{", "{\"status\":1,}"] {
+            assert_eq!(welcome_import_preview_script(bad), None, "{bad}");
+        }
+        let oversize = format!(
+            "{{\"status\":\"{}\"}}",
+            "x".repeat(super::MAX_IMPORT_PREVIEW_PAYLOAD_BYTES + 1)
+        );
+        assert_eq!(welcome_import_preview_script(&oversize), None);
+        // Unknown top-level status refused (page only renders these).
+        assert_eq!(welcome_import_preview_script(r#"{"status":"bogus"}"#), None);
+        assert_eq!(welcome_import_preview_script(r#"{"other":1}"#), None);
+        for status in ["preview", "report", "error"] {
+            let ok = format!(r#"{{"status":"{status}"}}"#);
+            assert!(
+                welcome_import_preview_script(&ok).is_some(),
+                "status {status} is a known payload"
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_page_has_import_preview_callback_and_honest_snapshot_copy() {
+        let html = super::WELCOME_HTML;
+        assert!(
+            html.contains("window.__tesseraImportPreview"),
+            "page must define the host import-preview push callback"
+        );
+        assert!(
+            html.contains("Counts are from a snapshot"),
+            "page must label counts as snapshot-at-preview values"
+        );
+        assert!(
+            html.contains("import_preview_request"),
+            "page must request the preview after the import ask"
+        );
+        assert!(
+            html.contains("import_confirm"),
+            "page must confirm with ticked categories"
+        );
+        assert!(
+            !html.contains("You see an exact preview"),
+            "preview counts are re-read at apply time; never promise exact"
         );
     }
 

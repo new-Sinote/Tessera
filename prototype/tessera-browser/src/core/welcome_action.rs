@@ -53,9 +53,21 @@ pub enum WelcomeAction {
     SelectBrowser(String),
     PreviewPreset(String),
     PreviewOrigin(String),
-    PreviewCustom { density: String, saver: String },
+    PreviewCustom {
+        density: String,
+        saver: String,
+    },
     ToggleEssential(Vec<String>),
     AddEssential(String),
+    /// `import_preview_request?browser=<origin group>`: build a
+    /// snapshot preview for that browser group (shell resolves the
+    /// detected profile; never reads live files on the page thread).
+    ImportPreviewRequest(String),
+    /// `import_confirm?categories=<id,id,…>`: apply exactly the
+    /// ticked categories of the built preview. Category ids are the
+    /// importer's `bookmarks|history|cookies|passwords`; an empty
+    /// list is a deliberate no-op confirm.
+    ImportConfirm(Vec<String>),
     Complete,
     OpenNewTab,
     Skip,
@@ -88,6 +100,9 @@ const ORIGIN_IDS: [&str; 5] = [
 const PRESET_IDS: [&str; 5] = ["calm", "balanced", "workspace", "privacy", "everything"];
 const DENSITY_IDS: [&str; 2] = ["comfortable", "compact"];
 const SAVER_IDS: [&str; 3] = ["relaxed", "balanced", "aggressive"];
+/// Import category ids the page may tick on the preview step. The
+/// shell intersects these with the built preview before applying.
+const IMPORT_CATEGORY_IDS: [&str; 4] = ["bookmarks", "history", "cookies", "passwords"];
 
 /// Parse and validate one bridge action. `event` is the path segment
 /// after `/action/`; `query` is the raw (still percent-encoded) query
@@ -149,6 +164,32 @@ pub fn parse_welcome_action(event: &str, query: &str) -> Result<WelcomeAction, S
             Ok(WelcomeAction::AddEssential(normalize_host(required(
                 &params, "host",
             )?)?))
+        }
+        "import_preview_request" => {
+            let params = parse_params(query)?;
+            reject_unknown(&params, &["browser"])?;
+            // Origin groups only (`fresh` has nothing to preview).
+            Ok(WelcomeAction::ImportPreviewRequest(enum_value(
+                required(&params, "browser")?,
+                &ORIGIN_IDS,
+            )?))
+        }
+        "import_confirm" => {
+            let params = parse_params(query)?;
+            reject_unknown(&params, &["categories"])?;
+            let raw = required(&params, "categories")?;
+            if raw.is_empty() {
+                return Ok(WelcomeAction::ImportConfirm(Vec::new()));
+            }
+            let mut categories: Vec<String> = Vec::new();
+            for category in raw.split(',') {
+                let category = enum_value(category, &IMPORT_CATEGORY_IDS)?;
+                if categories.contains(&category) {
+                    return Err("duplicate welcome import category".to_owned());
+                }
+                categories.push(category);
+            }
+            Ok(WelcomeAction::ImportConfirm(categories))
         }
         "complete" => {
             reject_query(query)?;
@@ -366,6 +407,63 @@ mod tests {
             parse_welcome_action("add_essential", "host=example%2Ecom"),
             Ok(WelcomeAction::AddEssential("example.com".to_owned()))
         );
+    }
+
+    #[test]
+    fn valid_import_preview_request_and_confirm() {
+        assert_eq!(
+            parse_welcome_action("import_preview_request", "browser=chromeedge"),
+            Ok(WelcomeAction::ImportPreviewRequest("chromeedge".to_owned()))
+        );
+        assert_eq!(
+            parse_welcome_action("import_preview_request", "browser=firefoxfloorp"),
+            Ok(WelcomeAction::ImportPreviewRequest(
+                "firefoxfloorp".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_welcome_action("import_confirm", "categories=bookmarks,history"),
+            Ok(WelcomeAction::ImportConfirm(vec![
+                "bookmarks".to_owned(),
+                "history".to_owned()
+            ]))
+        );
+        // Deliberately ticking nothing is a valid (empty) confirm.
+        assert_eq!(
+            parse_welcome_action("import_confirm", "categories="),
+            Ok(WelcomeAction::ImportConfirm(Vec::new()))
+        );
+        assert_eq!(
+            parse_welcome_action(
+                "import_confirm",
+                "categories=bookmarks,history,cookies,passwords"
+            ),
+            Ok(WelcomeAction::ImportConfirm(vec![
+                "bookmarks".to_owned(),
+                "history".to_owned(),
+                "cookies".to_owned(),
+                "passwords".to_owned()
+            ]))
+        );
+    }
+
+    #[test]
+    fn invalid_import_actions() {
+        // Preview request: origin groups only — `fresh` and display
+        // names are refused, as are missing/extra params.
+        assert!(parse_welcome_action("import_preview_request", "browser=fresh").is_err());
+        assert!(parse_welcome_action("import_preview_request", "browser=Google Chrome").is_err());
+        assert!(parse_welcome_action("import_preview_request", "").is_err());
+        assert!(parse_welcome_action("import_preview_request", "browser=").is_err());
+        assert!(parse_welcome_action("import_preview_request", "browser=chromeedge&x=1").is_err());
+        // Confirm: unknown/duplicate/empty-entry categories refused.
+        assert!(parse_welcome_action("import_confirm", "categories=extensions").is_err());
+        assert!(parse_welcome_action("import_confirm", "categories=Bookmarks").is_err());
+        assert!(parse_welcome_action("import_confirm", "categories=bookmarks,bookmarks").is_err());
+        assert!(parse_welcome_action("import_confirm", "categories=bookmarks,").is_err());
+        assert!(parse_welcome_action("import_confirm", "categories=,bookmarks").is_err());
+        assert!(parse_welcome_action("import_confirm", "").is_err());
+        assert!(parse_welcome_action("import_confirm", "categories=bookmarks&x=1").is_err());
     }
 
     #[test]

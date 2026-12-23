@@ -20,6 +20,10 @@ use tessera_browser::core::settings::{
 };
 use tessera_browser::core::welcome_action::WelcomeAction;
 use tessera_browser::platform::browser_detect::DetectedBrowser;
+use tessera_browser::platform::browser_import::{
+    apply_import, build_import_preview, import_error_payload, import_preview_payload,
+    import_report_payload, BrowserProfileSource, ImportChoices, ImportPreview, ImportReport,
+};
 
 use super::{now_ms, BrowserShell};
 
@@ -75,6 +79,12 @@ impl WelcomeState {
 pub(super) struct WelcomePreview {
     pub(super) snapshot: Settings,
     pub(super) created_tab_ids: Vec<u64>,
+    /// Task 8: the built import preview for the current request
+    /// (worker-built from snapshot copies; `None` until it lands).
+    pub(super) import_preview: Option<ImportPreview>,
+    /// Monotonic request id: worker results landing after a newer
+    /// request (or a reset) are stale and discarded on poll.
+    pub(super) import_generation: u64,
 }
 
 impl WelcomePreview {
@@ -82,8 +92,18 @@ impl WelcomePreview {
         Self {
             snapshot,
             created_tab_ids: Vec::new(),
+            import_preview: None,
+            import_generation: 0,
         }
     }
+}
+
+/// One finished preview build from the worker thread, delivered
+/// over the shell's result channel and polled on the GPUI main
+/// thread (`poll_welcome_import_results`).
+pub(super) struct ImportPreviewOutcome {
+    pub(super) generation: u64,
+    pub(super) result: Result<ImportPreview, String>,
 }
 
 impl BrowserShell {
@@ -143,6 +163,10 @@ impl BrowserShell {
         };
         self.settings = snapshot;
         self.remove_preview_created_tabs(created);
+        if let Some(preview) = &mut self.welcome_preview {
+            preview.import_preview = None;
+            preview.import_generation += 1;
+        }
         self.sync_engine_privacy_switches();
     }
 
@@ -253,6 +277,169 @@ impl BrowserShell {
         }
     }
 
+    /// Pushes one import payload (preview/report/error JSON built
+    /// from the importer model) to the welcome page. No engine
+    /// (tests) is a no-op — the toast is the shell-side record.
+    fn push_welcome_import_payload(&self, payload_json: String) {
+        if let Some(engine) = &self.engine {
+            engine.push_welcome_import_payload(&payload_json);
+        }
+    }
+
+    /// Resolves a page browser-group id (`import_preview_request`)
+    /// to the detected profile with that origin. `None` when the
+    /// detector found no profile dir for it (nothing to snapshot).
+    fn resolve_import_source(&self, browser_id: &str) -> Option<BrowserProfileSource> {
+        let origin = welcome_origin_id(browser_id)?;
+        let detected = self
+            .welcome
+            .as_ref()
+            .and_then(|state| state.browsers.iter().find(|b| b.origin == origin))?;
+        BrowserProfileSource::from_detected(detected)
+    }
+
+    /// Handles `import_preview_request`: builds the preview on a
+    /// worker thread from temp snapshot copies (never the GPUI
+    /// thread, never live profile files). The result is polled on
+    /// the main thread via `poll_welcome_import_results`; counts
+    /// shown are snapshot-at-preview values (history is re-read at
+    /// confirm time, so they may drift — the page says so).
+    pub(super) fn request_welcome_import_preview(&mut self, browser_id: &str) {
+        let generation = match &mut self.welcome_preview {
+            Some(preview) => {
+                preview.import_generation += 1;
+                preview.import_generation
+            }
+            None => return,
+        };
+        let Some(source) = self.resolve_import_source(browser_id) else {
+            let message =
+                "Import preview unavailable: no profile found for that browser on this PC."
+                    .to_owned();
+            self.push_welcome_import_payload(import_error_payload(&message).to_string());
+            self.show_toast(message);
+            return;
+        };
+        let cutoff_ms = self
+            .welcome_preview
+            .as_ref()
+            .map(|preview| {
+                preview
+                    .snapshot
+                    .privacy
+                    .history_retention
+                    .to_storage()
+                    .cutoff_ms(now_ms())
+            })
+            .unwrap_or(None);
+        let (sender, receiver) = std::sync::mpsc::channel::<ImportPreviewOutcome>();
+        self.welcome_import_rx = Some(receiver);
+        let waker = self.engine.as_ref().map(|engine| engine.shell_waker());
+        let spawned = std::thread::Builder::new()
+            .name("tessera-import-preview".to_owned())
+            .spawn(move || {
+                let result = build_import_preview(&source, &std::env::temp_dir(), cutoff_ms)
+                    .map_err(|err| err.to_string());
+                let _ = sender.send(ImportPreviewOutcome { generation, result });
+                if let Some(waker) = waker {
+                    waker.engine_wake();
+                }
+            });
+        if let Err(err) = spawned {
+            let message = format!("Import preview unavailable: {err}");
+            self.push_welcome_import_payload(import_error_payload(&message).to_string());
+            self.show_toast(message);
+        }
+    }
+
+    /// Polls finished worker preview builds (main thread only).
+    /// Stale generations (superseded request, reset, closed
+    /// welcome) are discarded. A landed preview is stored for
+    /// confirm and pushed to the page; a failed build pushes an
+    /// error payload (no counts) and toasts.
+    pub(super) fn poll_welcome_import_results(&mut self) {
+        let Some(receiver) = self.welcome_import_rx.take() else {
+            return;
+        };
+        let mut outcomes: Vec<ImportPreviewOutcome> = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if !disconnected {
+            self.welcome_import_rx = Some(receiver);
+        }
+        for outcome in outcomes {
+            let current = self
+                .welcome_preview
+                .as_ref()
+                .map(|preview| preview.import_generation);
+            if current != Some(outcome.generation) {
+                continue;
+            }
+            match outcome.result {
+                Ok(preview) => {
+                    let json = import_preview_payload(&preview).to_string();
+                    if let Some(state) = &mut self.welcome_preview {
+                        state.import_preview = Some(preview);
+                    }
+                    self.push_welcome_import_payload(json);
+                }
+                Err(message) => {
+                    self.push_welcome_import_payload(import_error_payload(&message).to_string());
+                    self.show_toast(format!("Import preview unavailable: {message}"));
+                }
+            }
+        }
+    }
+
+    /// Applies the ticked categories of the built preview through
+    /// `apply_import` (the only writer; blocked categories write
+    /// nothing and report their model reason). Synchronous on the
+    /// shell thread like the other profile writes; the preview
+    /// build is the off-thread part.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing message when no preview was built, no
+    /// profile store is attached, or the apply failed. An apply
+    /// `Err` means a partial apply may have landed (idempotent —
+    /// retry is safe); the message says so and claims no counts.
+    pub(super) fn confirm_welcome_import(
+        &mut self,
+        categories: &[String],
+    ) -> Result<ImportReport, String> {
+        let preview = self
+            .welcome_preview
+            .as_ref()
+            .and_then(|state| state.import_preview.clone())
+            .ok_or_else(|| {
+                "Import preview not built yet — build the preview, then confirm.".to_owned()
+            })?;
+        let choices = ImportChoices {
+            bookmarks: categories.iter().any(|c| c == "bookmarks"),
+            history: categories.iter().any(|c| c == "history"),
+            cookies: categories.iter().any(|c| c == "cookies"),
+            passwords: categories.iter().any(|c| c == "passwords"),
+        };
+        let profile = self
+            .profile
+            .as_mut()
+            .ok_or_else(|| "Profile store unavailable — nothing was imported.".to_owned())?;
+        apply_import(profile, &preview, &choices).map_err(|err| {
+            format!(
+                "Import failed — some items may already have been imported. Retrying is safe: {err}"
+            )
+        })
+    }
+
     /// Routes validated welcome-bridge actions (Task 2 queue) to
     /// their live-preview effects. Preview/select/essential actions
     /// are silent; terminal failures (complete/open_new_tab persist
@@ -283,6 +470,28 @@ impl BrowserShell {
                 }
                 WelcomeAction::AddEssential(host) => {
                     self.pin_welcome_essential(&host);
+                }
+                WelcomeAction::ImportPreviewRequest(browser) => {
+                    self.request_welcome_import_preview(&browser);
+                }
+                WelcomeAction::ImportConfirm(categories) => {
+                    match self.confirm_welcome_import(&categories) {
+                        Ok(report) => {
+                            self.push_welcome_import_payload(
+                                import_report_payload(&report).to_string(),
+                            );
+                            self.show_toast(import_report_toast(&report));
+                        }
+                        Err(message) => {
+                            // No counts claimed: an apply error may
+                            // have landed idempotent rows already.
+                            // The built preview stays for retry.
+                            self.push_welcome_import_payload(
+                                import_error_payload(&message).to_string(),
+                            );
+                            self.show_toast(message);
+                        }
+                    }
                 }
                 WelcomeAction::Complete => {
                     if let Err(err) = self.complete_welcome_preview() {
@@ -555,12 +764,48 @@ impl BrowserShell {
                 ),
             )
             .child(div().text_size(px(12.0)).text_color(muted).child(
-                "Import Preview — not implemented. Nothing is imported \
+                "Importing bookmarks and history from another browser \
+                          is part of the setup wizard; nothing is imported \
                           automatically. The Feature Catalog lives in \
                           Settings → Features.",
             ));
         body.into_any_element()
     }
+}
+
+/// One-line toast for a finished import report: applied counts for
+/// categories that landed, plus skipped-with-reason labels (model
+/// reason text, verbatim) for categories that did not. "Not
+/// selected" skips are omitted — nothing was promised for them.
+fn import_report_toast(report: &ImportReport) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut skipped_labels: Vec<String> = Vec::new();
+    for (label, applied_noun, category) in [
+        ("Bookmarks", "bookmarks", &report.bookmarks),
+        ("History", "history visits", &report.history),
+        ("Cookies", "cookies", &report.cookies),
+        ("Passwords", "passwords", &report.passwords),
+    ] {
+        if category.applied > 0 {
+            parts.push(format!("{} {applied_noun}", category.applied));
+        }
+        if let Some(reason) = category.reason {
+            if reason != tessera_browser::platform::browser_import::APPLY_NOT_SELECTED_REASON {
+                skipped_labels.push(format!("{label} skipped — {reason}"));
+            }
+        }
+    }
+    let mut out = if parts.is_empty() {
+        "Nothing imported.".to_owned()
+    } else {
+        format!("Imported {}.", parts.join(", "))
+    };
+    if !skipped_labels.is_empty() {
+        out.push(' ');
+        out.push_str(&skipped_labels.join("; "));
+        out.push('.');
+    }
+    out
 }
 
 /// Page preset id (`preview_preset?preset=`) → preset. The bridge

@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 
 use crate::engine::cef_state::CefState;
 
+use super::context_menu::userfree_to_string;
 use super::permission::{refresh_tab_suspension, PermissionCallback};
 use super::{
     apply_tab_window, create_browser, lock_state, SharedState, UiWaker, BROWSERS, WELCOME_TAB_ID,
@@ -131,6 +132,37 @@ wrap_task! {
                 64,
                 0,
                 Some(&mut callback),
+            );
+        }
+    }
+}
+
+wrap_task! {
+    // Host-to-page push (Task 8): evaluate one validated script on
+    // the welcome browser's main frame only. The caller built the
+    // script through `welcome_import_preview_script` (payload
+    // parsed + re-serialized), and the frame URL is re-checked
+    // here so a navigated-away welcome browser never receives it.
+    pub(super) struct WelcomeScriptTask {
+        script: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser = BROWSERS.with(|browsers| {
+                browsers.borrow().get(&WELCOME_TAB_ID).cloned()
+            });
+            let Some(frame) = browser.and_then(|browser| browser.main_frame()) else {
+                return;
+            };
+            let frame_url = userfree_to_string(&frame.url());
+            if !crate::core::welcome_action::is_welcome_document_url(&frame_url) {
+                return;
+            }
+            frame.execute_java_script(
+                Some(&CefString::from(self.script.as_str())),
+                None,
+                0,
             );
         }
     }

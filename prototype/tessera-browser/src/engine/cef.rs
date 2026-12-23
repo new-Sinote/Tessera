@@ -93,7 +93,7 @@ use self::tasks::{
     ClearSiteDataTask, CloseDevToolsTask, CloseTabTask, ContextMenuAnswerTask, CreateTabTask,
     DownloadActionTask, EvalJsCdpTask, FetchWelcomeFaviconTask, FindTask, JsDialogAnswerTask,
     NavigateTask, PermissionAnswerTask, PrintTask, QueryDevToolsTask, ReloadTask,
-    SetAudioMutedTask, ShowDevToolsTask, StopFindTask, ZoomTask,
+    SetAudioMutedTask, ShowDevToolsTask, StopFindTask, WelcomeScriptTask, ZoomTask,
 };
 
 const CEF_DISPLAY_VERSION: &str = "158.1.1";
@@ -1247,6 +1247,32 @@ impl CefEngine {
     /// `https://<host>/favicon.ico` via CEF `download_image` on the
     /// welcome browser. No-op when shutting down or the task cannot
     /// be queued (the tile keeps its letter fallback).
+    /// Clone of the shell waker handed to off-thread shell work
+    /// (Task 8 preview builds) so a worker can wake the GPUI main
+    /// thread without holding the engine. `None` only before the
+    /// engine exists — construction always receives one.
+    pub fn shell_waker(&self) -> UiWaker {
+        self.waker.clone()
+    }
+
+    /// Push one import preview/report/error payload to the welcome
+    /// page (Task 8). The JSON payload is validated + re-serialized
+    /// by `scheme::welcome_import_preview_script` before any
+    /// interpolation, and the UI-thread task re-checks the frame is
+    /// still the welcome document. Invalid payloads, shutdown, and
+    /// an unqueueable task all drop silently (the GPUI toast is the
+    /// shell-side record).
+    pub fn push_welcome_import_payload(&self, payload_json: &str) {
+        if self.shutting_down {
+            return;
+        }
+        let Some(script) = self::scheme::welcome_import_preview_script(payload_json) else {
+            return;
+        };
+        let mut task = WelcomeScriptTask::new(script);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
     pub fn fetch_welcome_favicon(&self, host: &str) {
         if self.shutting_down {
             return;

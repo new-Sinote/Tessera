@@ -198,6 +198,107 @@ pub struct ImportReport {
     pub passwords: ImportCategoryReport,
 }
 
+/// How many bookmark rows the page payload sample carries. The
+/// preview retains every row for apply; the page shows a bounded
+/// sample so a huge source profile cannot bloat the push script.
+const PAYLOAD_BOOKMARK_SAMPLE_LIMIT: usize = 5;
+
+/// Category availability as a page-payload fragment: `available`
+/// with its count, `blocked` with the model's reason verbatim, or
+/// plain `unavailable` (no invented reason text).
+fn availability_fragment(availability: &ImportAvailability) -> serde_json::Value {
+    match availability {
+        ImportAvailability::Available(count) => serde_json::json!({
+            "state": "available",
+            "count": count,
+        }),
+        ImportAvailability::Blocked(reason) => serde_json::json!({
+            "state": "blocked",
+            "reason": reason,
+        }),
+        ImportAvailability::Unavailable => serde_json::json!({
+            "state": "unavailable",
+        }),
+    }
+}
+
+/// Page payload for a built preview (welcome step pushed via
+/// `window.__tesseraImportPreview`): per-category state/counts,
+/// blocked reasons verbatim from the model, and bounded samples.
+/// Counts are snapshot-at-preview values; history is re-read at
+/// apply time, so the page must not promise them as exact.
+#[must_use]
+pub fn import_preview_payload(preview: &ImportPreview) -> serde_json::Value {
+    let mut bookmarks = availability_fragment(&preview.bookmarks_availability);
+    bookmarks["id"] = serde_json::json!("bookmarks");
+    bookmarks["sample"] = serde_json::json!(preview
+        .bookmarks
+        .iter()
+        .take(PAYLOAD_BOOKMARK_SAMPLE_LIMIT)
+        .map(|bookmark| serde_json::json!({
+            "title": bookmark.title,
+            "url": bookmark.url,
+            "folder": bookmark.folder_path,
+        }))
+        .collect::<Vec<_>>());
+    let mut history = availability_fragment(&preview.history_availability);
+    history["id"] = serde_json::json!("history");
+    // The retained count/sample are meaningful only when Available;
+    // the fragment carries no count otherwise, and the sample stays
+    // empty because the preview only fills it for Available.
+    let sample: Vec<serde_json::Value> = preview
+        .history_sample
+        .iter()
+        .map(|url| serde_json::json!(url))
+        .collect();
+    history["sample"] = serde_json::json!(sample);
+    let mut cookies = availability_fragment(&preview.cookies);
+    cookies["id"] = serde_json::json!("cookies");
+    let mut passwords = availability_fragment(&preview.passwords);
+    passwords["id"] = serde_json::json!("passwords");
+    serde_json::json!({
+        "status": "preview",
+        "source": preview.source.display_name,
+        "snapshot_at_ms": preview.snapshot_at_ms,
+        "categories": [bookmarks, history, cookies, passwords],
+    })
+}
+
+/// Page payload for a finished apply: per-category applied/skipped
+/// counts and the model's reason where the category was skipped.
+#[must_use]
+pub fn import_report_payload(report: &ImportReport) -> serde_json::Value {
+    fn category(id: &str, report: &ImportCategoryReport) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "applied": report.applied,
+            "skipped": report.skipped,
+            "reason": report.reason,
+        })
+    }
+    serde_json::json!({
+        "status": "report",
+        "categories": [
+            category("bookmarks", &report.bookmarks),
+            category("history", &report.history),
+            category("cookies", &report.cookies),
+            category("passwords", &report.passwords),
+        ],
+    })
+}
+
+/// Page payload for a failed preview/confirm: a message and no
+/// counts, so a failure can never masquerade as a partial report
+/// (apply `Err` may still have landed idempotent rows — the
+/// caller's message says retry is safe).
+#[must_use]
+pub fn import_error_payload(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "status": "error",
+        "message": message,
+    })
+}
+
 /// Import snapshot failures. Per-category source problems (missing,
 /// locked, torn, or malformed files) degrade to honest
 /// `Unavailable`/`Blocked` labels inside [`build_import_preview`];
@@ -2072,5 +2173,137 @@ mod tests {
         );
         assert!(store.recent_visits(10).expect("visits").is_empty());
         assert_temp_root_empty(&temp_root);
+    }
+
+    #[test]
+    fn preview_payload_carries_counts_samples_and_blocked_reasons() {
+        let temp = TempDir::new("payload-preview");
+        let user_data = temp.join("User Data");
+        write_chromium_profile(&user_data.join("Default"));
+        let temp_root = temp.join("snapshots");
+        std::fs::create_dir_all(&temp_root).expect("temp root");
+        let preview = build_import_preview(&chromium_source(user_data), &temp_root, None)
+            .expect("preview builds");
+
+        let payload = import_preview_payload(&preview);
+        assert_eq!(payload["status"], "preview");
+        assert_eq!(payload["source"], "Google Chrome");
+        assert_eq!(payload["snapshot_at_ms"], preview.snapshot_at_ms);
+        let categories = payload["categories"].as_array().expect("categories");
+        assert_eq!(categories.len(), 4);
+        let by_id = |id: &str| {
+            categories
+                .iter()
+                .find(|c| c["id"] == id)
+                .unwrap_or_else(|| panic!("category {id}"))
+        };
+        let bookmarks = by_id("bookmarks");
+        assert_eq!(bookmarks["state"], "available");
+        assert_eq!(bookmarks["count"], 3);
+        assert_eq!(bookmarks["sample"].as_array().expect("sample").len(), 3);
+        assert_eq!(
+            bookmarks["sample"][0]["url"], "https://work.example/",
+            "sample carries bookmark urls for the preview list"
+        );
+        assert_eq!(bookmarks["sample"][0]["title"], "Work Site");
+        let history = by_id("history");
+        assert_eq!(history["state"], "available");
+        assert_eq!(history["count"], 3);
+        assert_eq!(history["sample"][0], "https://new.example/");
+        // Blocked reasons come verbatim from the preview model.
+        let cookies = by_id("cookies");
+        assert_eq!(cookies["state"], "blocked");
+        assert_eq!(
+            cookies["reason"],
+            "Chromium app-bound encryption (v20): key unwrapping requires Chrome's elevated service"
+        );
+        assert!(cookies.get("count").is_none(), "blocked carries no count");
+        let passwords = by_id("passwords");
+        assert_eq!(passwords["reason"], cookies["reason"]);
+    }
+
+    #[test]
+    fn preview_payload_caps_bookmark_sample_and_marks_unavailable() {
+        let preview = ImportPreview {
+            source: chromium_source(PathBuf::from(r"C:\fake\User Data")),
+            bookmarks: (0..7)
+                .map(|i| ImportBookmark {
+                    title: format!("T{i}"),
+                    url: format!("https://e{i}.example/"),
+                    folder_path: String::new(),
+                })
+                .collect(),
+            bookmarks_availability: ImportAvailability::Available(7),
+            history_count: 0,
+            history_sample: Vec::new(),
+            history_availability: ImportAvailability::Unavailable,
+            history_cutoff_ms: None,
+            cookies: ImportAvailability::Unavailable,
+            passwords: ImportAvailability::Blocked("model reason"),
+            snapshot_at_ms: 42,
+        };
+        let payload = import_preview_payload(&preview);
+        let categories = payload["categories"].as_array().expect("categories");
+        let bookmarks = categories
+            .iter()
+            .find(|c| c["id"] == "bookmarks")
+            .expect("bookmarks");
+        assert_eq!(bookmarks["count"], 7);
+        assert_eq!(
+            bookmarks["sample"].as_array().expect("sample").len(),
+            5,
+            "bookmark sample is capped even though the preview retains all rows"
+        );
+        let history = categories
+            .iter()
+            .find(|c| c["id"] == "history")
+            .expect("history");
+        assert_eq!(history["state"], "unavailable");
+        assert!(
+            history.get("reason").is_none(),
+            "unavailable invents no reason text"
+        );
+    }
+
+    #[test]
+    fn report_and_error_payloads_carry_no_invented_counts() {
+        let report = ImportReport {
+            bookmarks: ImportCategoryReport {
+                applied: 2,
+                skipped: 1,
+                reason: None,
+            },
+            history: ImportCategoryReport {
+                applied: 0,
+                skipped: 3,
+                reason: Some(APPLY_NOT_SELECTED_REASON),
+            },
+            cookies: ImportCategoryReport {
+                applied: 0,
+                skipped: 0,
+                reason: Some("model blocked reason"),
+            },
+            passwords: ImportCategoryReport {
+                applied: 0,
+                skipped: 0,
+                reason: Some(APPLY_UNAVAILABLE_REASON),
+            },
+        };
+        let payload = import_report_payload(&report);
+        assert_eq!(payload["status"], "report");
+        let categories = payload["categories"].as_array().expect("categories");
+        assert_eq!(categories[0]["id"], "bookmarks");
+        assert_eq!(categories[0]["applied"], 2);
+        assert_eq!(categories[0]["skipped"], 1);
+        assert!(categories[0]["reason"].is_null());
+        assert_eq!(categories[2]["reason"], "model blocked reason");
+
+        let error = import_error_payload("apply failed; retry is safe");
+        assert_eq!(error["status"], "error");
+        assert_eq!(error["message"], "apply failed; retry is safe");
+        assert!(
+            error.get("categories").is_none(),
+            "an error payload claims no counts"
+        );
     }
 }

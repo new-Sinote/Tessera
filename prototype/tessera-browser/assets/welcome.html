@@ -380,16 +380,30 @@
           <!-- Step 2: Import ask (supported browsers only; preview before anything copies) -->
           <section data-step="2" hidden>
             <h2 tabindex="-1">Bring things over?</h2>
-            <p class="lede">Optional. Choose what Tessera may copy from <span id="importFrom">your browser</span>. You see an exact preview first. Nothing moves until you confirm it.</p>
+            <p class="lede">Optional. Choose what Tessera may copy from <span id="importFrom">your browser</span>. You see a preview first. Nothing moves until you confirm it.</p>
             <fieldset>
               <legend>Import from <span id="importFromName">your browser</span></legend>
               <div class="rows" id="importRows"></div>
             </fieldset>
-            <p class="effect-note">Passwords stay off until you turn them on, and need a Windows Hello confirm. Extensions can’t be imported.</p>
+            <p class="effect-note">The preview says, per category, what can be copied and what cannot. Extensions can’t be imported.</p>
           </section>
 
-          <!-- Step 3: Familiar layout offer (supported browsers only) -->
+          <!-- Step 3: Import preview (host pushes __tesseraImportPreview) -->
           <section data-step="3" hidden>
+            <h2 tabindex="-1">Preview what will copy</h2>
+            <p class="lede" id="importPreviewFrom"></p>
+            <div class="rows" id="importPreviewList"></div>
+            <p class="effect-note" id="importPreviewStatus" aria-live="polite">Building preview…</p>
+            <p class="effect-note">Counts are from a snapshot taken when the preview was built. History is read again when you confirm, so its count may change slightly.</p>
+            <div class="actions-hero">
+              <button type="button" class="btn btn--ghost" id="importSkipBtn">Skip import</button>
+              <button type="button" class="btn btn--primary" id="importConfirmBtn">Confirm import</button>
+              <button type="button" class="btn btn--primary is-hidden" id="importContinueBtn">Continue</button>
+            </div>
+          </section>
+
+          <!-- Step 4: Familiar layout offer (supported browsers only) -->
+          <section data-step="4" hidden>
             <h2 tabindex="-1">A layout that feels familiar</h2>
             <p class="lede">Tessera ships a starting layout mapped from <span id="layoutFrom">your browser</span>: the shortcuts and sidebar habits you already know. Use it and skip the preset picker, pick a Tessera preset instead, or set it up your way.</p>
             <fieldset>
@@ -398,8 +412,8 @@
             </fieldset>
           </section>
 
-          <!-- Step 4: Presets (only on the Pick-a-preset path, or Fresh start) -->
-          <section data-step="4" hidden>
+          <!-- Step 5: Presets (only on the Pick-a-preset path, or Fresh start) -->
+          <section data-step="5" hidden>
             <h2 tabindex="-1">Choose a preset</h2>
             <p class="lede" id="presetLede">The everyday middle ground. Familiar from the first minute.</p>
             <fieldset>
@@ -408,8 +422,8 @@
             </fieldset>
           </section>
 
-          <!-- Step 5: Customize (only on the Customize path; real settings only) -->
-          <section data-step="5" hidden>
+          <!-- Step 6: Customize (only on the Customize path; real settings only) -->
+          <section data-step="6" hidden>
             <h2 tabindex="-1">Make it yours</h2>
             <p class="lede">Two choices that shape the sidebar. Everything else can be fine-tuned later in Settings.</p>
             <fieldset>
@@ -423,8 +437,8 @@
             <p class="effect-note">In Tessera, density changes the real sidebar beside this page.</p>
           </section>
 
-          <!-- Step 6: Essentials -->
-          <section data-step="6" hidden>
+          <!-- Step 7: Essentials -->
+          <section data-step="7" hidden>
             <h2 tabindex="-1">Pin your Essentials</h2>
             <p class="lede">Pinned sites shown as tiles at the top of the sidebar. They stay unloaded until you open one.</p>
             <fieldset>
@@ -444,8 +458,8 @@
             </div>
           </section>
 
-          <!-- Step 7: Done -->
-          <section data-step="7" hidden>
+          <!-- Step 8: Done -->
+          <section data-step="8" hidden>
             <h2 tabindex="-1" id="doneTitle">Tessera is ready</h2>
             <p class="lede" id="doneCopy">Your starting point is set locally. Everything can be changed later in Settings.</p>
             <div class="summary" id="summaryList"></div>
@@ -588,6 +602,125 @@
      favicon/<host>; swap the letter tile to the real icon. The host
      string was validated + normalized engine-side before it was
      interpolated into the calling script. */
+  /* Host push (engine -> page): import preview / report / error
+     payloads for step 3. Every host-supplied string is rendered
+     with textContent only — sample titles/URLs from a source
+     profile are untrusted text, never markup. Counts are labelled
+     snapshot-at-preview values; history is re-read at confirm. */
+  var importPreviewBuilt = false;
+  var importReportText = "";
+  var IMPORT_NAMES = { bookmarks: "Bookmarks", history: "History", cookies: "Cookies", passwords: "Saved passwords" };
+  function resetImportPreviewView() {
+    importPreviewBuilt = false;
+    importReportText = "";
+    el("importPreviewList").innerHTML = "";
+    el("importPreviewFrom").textContent = "";
+    el("importPreviewStatus").textContent = "Building preview…";
+    el("importConfirmBtn").classList.remove("is-hidden");
+    el("importConfirmBtn").disabled = true;
+    el("importContinueBtn").classList.add("is-hidden");
+  }
+  function importCategoryRow(category, stateText, sampleLines, checkable, checkedFlag) {
+    var row = document.createElement("label");
+    row.className = "row";
+    var input = document.createElement("input");
+    input.type = "checkbox"; input.name = "importprev"; input.value = category.id;
+    input.checked = !!checkedFlag; input.disabled = !checkable;
+    row.appendChild(input);
+    var span = document.createElement("span");
+    span.style.display = "contents";
+    span.innerHTML = '<span class="grow"><span class="name"></span><span class="desc"></span></span><span class="tile-check" aria-hidden="true">' + CHECK + "</span>";
+    span.querySelector(".name").textContent = IMPORT_NAMES[category.id] || category.id;
+    span.querySelector(".desc").textContent = stateText;
+    row.appendChild(span);
+    if (sampleLines && sampleLines.length) {
+      var sample = document.createElement("span");
+      sample.className = "desc";
+      sample.style.display = "block";
+      sampleLines.forEach(function (line) {
+        var div = document.createElement("div");
+        div.textContent = line;
+        sample.appendChild(div);
+      });
+      row.appendChild(sample);
+    }
+    return row;
+  }
+  function renderImportPreview(data) {
+    importPreviewBuilt = true;
+    importReportText = "";
+    el("importPreviewFrom").textContent = data.source ? "From " + data.source : "";
+    var list = el("importPreviewList");
+    list.innerHTML = "";
+    var ticked = tickedImportCategories();
+    (data.categories || []).forEach(function (category) {
+      var stateText = "", checkable = false, lines = null;
+      if (category.state === "available") {
+        stateText = category.count + (category.count === 1 ? " item" : " items") + " · from preview snapshot";
+        checkable = true;
+        if (category.id === "bookmarks") {
+          lines = (category.sample || []).map(function (b) {
+            return (b.title || b.url) + (b.folder ? " — " + b.folder : "");
+          });
+        } else if (category.id === "history") {
+          lines = (category.sample || []).slice();
+        }
+      } else if (category.state === "blocked") {
+        stateText = category.reason || "Blocked";
+      } else {
+        stateText = "Not available in this profile";
+      }
+      list.appendChild(importCategoryRow(category, stateText, lines, checkable, checkable && ticked.indexOf(category.id) !== -1));
+    });
+    el("importPreviewStatus").textContent = "Tick what to copy, then confirm. Nothing has moved yet.";
+    el("importConfirmBtn").disabled = false;
+    el("importConfirmBtn").classList.remove("is-hidden");
+    el("importContinueBtn").classList.add("is-hidden");
+  }
+  function renderImportReport(data) {
+    var list = el("importPreviewList");
+    list.innerHTML = "";
+    var appliedParts = [];
+    (data.categories || []).forEach(function (category) {
+      var text = category.applied + " imported, " + category.skipped + " skipped";
+      if (category.reason) text += " — " + category.reason;
+      if (category.applied > 0) appliedParts.push(category.applied + " " + (IMPORT_NAMES[category.id] || category.id));
+      var row = importCategoryRow(category, text, null, false, false);
+      list.appendChild(row);
+    });
+    el("importPreviewStatus").textContent = "Import finished.";
+    importReportText = appliedParts.length ? appliedParts.join(", ") + " imported" : "Nothing imported";
+    el("importConfirmBtn").classList.add("is-hidden");
+    el("importContinueBtn").classList.remove("is-hidden");
+  }
+  function renderImportError(data) {
+    // No counts are claimed on error: an apply error may already
+    // have landed idempotent rows, and retrying is safe.
+    el("importPreviewStatus").textContent = data.message || "Import failed.";
+    el("importConfirmBtn").disabled = false;
+    if (!importPreviewBuilt) {
+      el("importConfirmBtn").classList.add("is-hidden");
+      el("importContinueBtn").classList.remove("is-hidden");
+    }
+  }
+  window.__tesseraImportPreview = function (data) {
+    if (!data || typeof data !== "object") return;
+    if (data.status === "preview") renderImportPreview(data);
+    else if (data.status === "report") renderImportReport(data);
+    else if (data.status === "error") renderImportError(data);
+  };
+  el("importConfirmBtn").addEventListener("click", function () {
+    var picked = Array.prototype.map.call(
+      document.querySelectorAll('input[name="importprev"]:checked:not(:disabled)'),
+      function (i) { return i.value; }
+    );
+    el("importConfirmBtn").disabled = true;
+    el("importPreviewStatus").textContent = "Importing…";
+    notifyHost("import_confirm", { categories: picked.join(",") });
+  });
+  el("importSkipBtn").addEventListener("click", function () { show(4); });
+  el("importContinueBtn").addEventListener("click", function () { show(4); });
+
   window.__tesseraFavicon = function (host) {
     document.querySelectorAll('input[name="essential"]').forEach(function (input) {
       if (input.dataset.host !== host) return;
@@ -782,10 +915,12 @@
         });
       }
     });
-    el("skipBtn").classList.toggle("is-hidden", step === 7);
-    el("backBtn").classList.toggle("is-hidden", step === 0 || step === 7);
-    el("nextBtn").classList.toggle("is-hidden", step === 0 || step === 7);
-    el("nextBtn").textContent = step === 6 ? "Finish"
+    el("skipBtn").classList.toggle("is-hidden", step === 8);
+    el("backBtn").classList.toggle("is-hidden", step === 0 || step === 8);
+    // Step 3 (import preview) drives with its own Confirm/Skip/
+    // Continue buttons, so the global Continue stays hidden there.
+    el("nextBtn").classList.toggle("is-hidden", step === 0 || step === 3 || step === 8);
+    el("nextBtn").textContent = step === 7 ? "Finish"
       : step === 1 && DETECTED.length === 0 ? "Fresh start" : "Continue";
     // Task 4 ruling 4: entering the preset step previews the checked
     // preset immediately, so Finish-without-click persists the choice
@@ -793,24 +928,42 @@
     // Emit the radio VALUE (id like `balanced`, matching the click
     // path's `ev.target.value`) — the bridge validator rejects
     // display names.
-    if (step === 4) {
+    if (step === 5) {
       var pickedPreset = checkedInput("preset");
       if (pickedPreset) notifyHost("preview_preset", { preset: pickedPreset.value });
     }
-    if (step === 7) renderSummary();
+    if (step === 8) renderSummary();
+  }
+  function tickedImportCategories() {
+    return Array.prototype.map.call(
+      document.querySelectorAll('input[name="importcat"]:checked'),
+      function (i) { return i.value; }
+    );
   }
   function advance() {
     var next;
     if (step === 0) next = 1;
-    else if (step === 1) next = isFreshStart() ? 4 : 2;
-    else if (step === 2) next = 3;
-    else if (step === 3) {
-      var choice = checkedInput("layout");
-      next = !choice || choice.value === "familiar" ? 6
-        : choice.value === "explore" ? 4 : 5;
+    else if (step === 1) next = isFreshStart() ? 5 : 2;
+    else if (step === 2) {
+      var ticked = tickedImportCategories();
+      if (ticked.length === 0) { next = 4; }
+      else {
+        // Ask the host to snapshot-build the preview; the result
+        // arrives via __tesseraImportPreview on the preview step.
+        resetImportPreviewView();
+        var picked = checkedInput("browser");
+        if (picked) notifyHost("import_preview_request", { browser: picked.value });
+        next = 3;
+      }
     }
-    else if (step === 4 || step === 5) next = 6;
-    else if (step === 6) { notifyHost("complete"); next = 7; }
+    else if (step === 3) next = 4;
+    else if (step === 4) {
+      var choice = checkedInput("layout");
+      next = !choice || choice.value === "familiar" ? 7
+        : choice.value === "explore" ? 5 : 6;
+    }
+    else if (step === 5 || step === 6) next = 7;
+    else if (step === 7) { notifyHost("complete"); next = 8; }
     else return;
     show(next);
   }
@@ -834,6 +987,7 @@
   }
   function importSummary() {
     if (skipped || isFreshStart()) return "Nothing";
+    if (importReportText) return importReportText;
     var picked = Array.prototype.map.call(
       document.querySelectorAll('input[name="importcat"]:checked'),
       function (i) { return i.closest("label").querySelector(".name").textContent; }
@@ -885,6 +1039,7 @@
       if (i.value.indexOf("custom-") === 0) i.closest("label").remove();
     });
     skipped = false;
+    resetImportPreviewView();
     navStack = [];
     el("essentialInput").value = "";
     el("addHint").textContent = "";

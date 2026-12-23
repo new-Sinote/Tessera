@@ -618,6 +618,20 @@ impl Engine {
         self.inner.fetch_welcome_favicon(host)
     }
 
+    /// Clone of the shell waker for off-thread shell work (import
+    /// preview builds): the worker wakes the GPUI main thread,
+    /// which polls its result channel there.
+    pub fn shell_waker(&self) -> UiWaker {
+        self.inner.shell_waker()
+    }
+
+    /// Push one import preview/report/error JSON payload to the
+    /// welcome page; validated + re-serialized engine-side before
+    /// interpolation (see `CefEngine::push_welcome_import_payload`).
+    pub fn push_welcome_import_payload(&self, payload_json: &str) {
+        self.inner.push_welcome_import_payload(payload_json);
+    }
+
     pub fn find_active(&mut self, text: &str, forward: bool, find_next: bool) {
         self.inner.find_active(text, forward, find_next);
     }
