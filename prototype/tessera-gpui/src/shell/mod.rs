@@ -5150,6 +5150,7 @@ mod tests {
     fn welcome_import_preview_then_confirm_applies_only_ticked(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (mut shell, root) = import_fixture_shell("ticked")?;
+        let source_before = std::fs::read(root.join(r"User Data\Default\Bookmarks"))?;
         shell.handle_welcome_actions(vec![WelcomeAction::ImportPreviewRequest(
             "chromeedge".to_owned(),
         )]);
@@ -5197,11 +5198,60 @@ mod tests {
         let report = shell.confirm_welcome_import(&["cookies".to_owned()])?;
         assert_eq!(report.cookies.applied, 0);
         assert_eq!(report.cookies.reason, Some(blocked_reason));
-        // Source fixture bytes untouched by preview + confirm.
+        // Source fixture bytes untouched by preview + confirm
+        // (full-bytes comparison, captured before the preview).
         let after = std::fs::read(root.join(r"User Data\Default\Bookmarks"))?;
+        assert_eq!(after, source_before, "source Bookmarks byte-identical");
+        shell.profile = None;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_import_failed_rebuild_clears_stale_preview() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut shell, root) = import_fixture_shell("stale")?;
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportPreviewRequest(
+            "chromeedge".to_owned(),
+        )]);
+        poll_until_import_preview(&mut shell);
         assert!(
-            String::from_utf8_lossy(&after).contains("work.example"),
-            "source Bookmarks untouched"
+            shell
+                .welcome_preview
+                .as_ref()
+                .expect("welcome open")
+                .import_preview
+                .is_some(),
+            "preview A built"
+        );
+
+        // Rebuild B for an undetected browser fails — the stale
+        // preview A must be cleared, not left confirmable.
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportPreviewRequest(
+            "vivaldi".to_owned(),
+        )]);
+        assert!(
+            shell
+                .welcome_preview
+                .as_ref()
+                .expect("welcome open")
+                .import_preview
+                .is_none(),
+            "failed rebuild clears the stale preview"
+        );
+
+        shell.handle_welcome_actions(vec![WelcomeAction::ImportConfirm(vec![
+            "bookmarks".to_owned()
+        ])]);
+        assert!(
+            shell.toasts.iter().any(|t| t.contains("not built")),
+            "confirm after failed rebuild errors: {:?}",
+            shell.toasts
+        );
+        let store = shell.profile.as_ref().expect("store attached");
+        assert!(
+            store.list_bookmarks()?.is_empty(),
+            "stale preview A was never applied"
         );
         shell.profile = None;
         std::fs::remove_dir_all(&root)?;

@@ -203,6 +203,22 @@ pub struct ImportReport {
 /// sample so a huge source profile cannot bloat the push script.
 const PAYLOAD_BOOKMARK_SAMPLE_LIMIT: usize = 5;
 
+/// Per-string cap (chars) for sample text in the page payload.
+/// Source titles/URLs are unbounded in theory; truncating here
+/// keeps the whole payload far under the engine's 32 KiB push cap
+/// so an oversize sample degrades to a shortened preview instead
+/// of dropping the push silently. Display-only: apply always uses
+/// the preview's retained rows, never the truncated sample.
+const PAYLOAD_SAMPLE_TEXT_MAX_CHARS: usize = 256;
+
+fn truncate_sample_text(text: &str) -> String {
+    if text.chars().count() <= PAYLOAD_SAMPLE_TEXT_MAX_CHARS {
+        text.to_owned()
+    } else {
+        text.chars().take(PAYLOAD_SAMPLE_TEXT_MAX_CHARS).collect()
+    }
+}
+
 /// Category availability as a page-payload fragment: `available`
 /// with its count, `blocked` with the model's reason verbatim, or
 /// plain `unavailable` (no invented reason text).
@@ -236,9 +252,9 @@ pub fn import_preview_payload(preview: &ImportPreview) -> serde_json::Value {
         .iter()
         .take(PAYLOAD_BOOKMARK_SAMPLE_LIMIT)
         .map(|bookmark| serde_json::json!({
-            "title": bookmark.title,
-            "url": bookmark.url,
-            "folder": bookmark.folder_path,
+            "title": truncate_sample_text(&bookmark.title),
+            "url": truncate_sample_text(&bookmark.url),
+            "folder": truncate_sample_text(&bookmark.folder_path),
         }))
         .collect::<Vec<_>>());
     let mut history = availability_fragment(&preview.history_availability);
@@ -249,7 +265,7 @@ pub fn import_preview_payload(preview: &ImportPreview) -> serde_json::Value {
     let sample: Vec<serde_json::Value> = preview
         .history_sample
         .iter()
-        .map(|url| serde_json::json!(url))
+        .map(|url| serde_json::json!(truncate_sample_text(url)))
         .collect();
     history["sample"] = serde_json::json!(sample);
     let mut cookies = availability_fragment(&preview.cookies);
@@ -2262,6 +2278,47 @@ mod tests {
         assert!(
             history.get("reason").is_none(),
             "unavailable invents no reason text"
+        );
+    }
+
+    #[test]
+    fn preview_payload_truncates_oversize_sample_text() {
+        // A hostile/huge source title or URL must not blow the
+        // 32 KiB host-to-page payload cap (which would drop the
+        // whole push silently): sample text is truncated instead.
+        let preview = ImportPreview {
+            source: chromium_source(PathBuf::from(r"C:\fake\User Data")),
+            bookmarks: vec![ImportBookmark {
+                title: "x".repeat(40_000),
+                url: format!("https://e.example/{}", "u".repeat(40_000)),
+                folder_path: "f".repeat(40_000),
+            }],
+            bookmarks_availability: ImportAvailability::Available(1),
+            history_count: 1,
+            history_sample: vec![format!("https://h.example/{}", "h".repeat(40_000))],
+            history_availability: ImportAvailability::Available(1),
+            history_cutoff_ms: None,
+            cookies: ImportAvailability::Blocked("model reason"),
+            passwords: ImportAvailability::Blocked("model reason"),
+            snapshot_at_ms: 42,
+        };
+        let payload = import_preview_payload(&preview);
+        let json = payload.to_string();
+        assert!(
+            json.len() < 32 * 1024,
+            "payload fits the push cap: {} bytes",
+            json.len()
+        );
+        let categories = payload["categories"].as_array().expect("categories");
+        let sample = &categories[0]["sample"][0];
+        assert_eq!(sample["title"].as_str().expect("title").len(), 256);
+        assert!(sample["url"].as_str().expect("url").len() <= 256 + 18);
+        assert_eq!(sample["folder"].as_str().expect("folder").len(), 256);
+        let history_sample = categories[1]["sample"][0].as_str().expect("history url");
+        assert!(
+            history_sample.len() <= 256 + 18,
+            "history sample truncated too: {}",
+            history_sample.len()
         );
     }
 

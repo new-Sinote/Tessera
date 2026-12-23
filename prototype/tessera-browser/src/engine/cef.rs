@@ -1240,17 +1240,10 @@ impl CefEngine {
         queue.drain(..).collect()
     }
 
-    /// Request a host-fetched favicon for a welcome Essential: the
-    /// host is validated + normalized against the scheme favicon
-    /// rules first (invalid or overlong input never reaches a fetch
-    /// URL or a script string), then a UI-thread task downloads
-    /// `https://<host>/favicon.ico` via CEF `download_image` on the
-    /// welcome browser. No-op when shutting down or the task cannot
-    /// be queued (the tile keeps its letter fallback).
     /// Clone of the shell waker handed to off-thread shell work
     /// (Task 8 preview builds) so a worker can wake the GPUI main
-    /// thread without holding the engine. `None` only before the
-    /// engine exists — construction always receives one.
+    /// thread without holding the engine. Construction always
+    /// receives a waker, so this never fails.
     pub fn shell_waker(&self) -> UiWaker {
         self.waker.clone()
     }
@@ -1273,6 +1266,13 @@ impl CefEngine {
         let _ = post_task(ThreadId::UI, Some(&mut task));
     }
 
+    /// Request a host-fetched favicon for a welcome Essential: the
+    /// host is validated + normalized against the scheme favicon
+    /// rules first (invalid or overlong input never reaches a fetch
+    /// URL or a script string), then a UI-thread task downloads
+    /// `https://<host>/favicon.ico` via CEF `download_image` on the
+    /// welcome browser. No-op when shutting down or the task cannot
+    /// be queued (the tile keeps its letter fallback).
     pub fn fetch_welcome_favicon(&self, host: &str) {
         if self.shutting_down {
             return;

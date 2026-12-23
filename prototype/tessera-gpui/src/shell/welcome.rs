@@ -305,9 +305,15 @@ impl BrowserShell {
     /// shown are snapshot-at-preview values (history is re-read at
     /// confirm time, so they may drift — the page says so).
     pub(super) fn request_welcome_import_preview(&mut self, browser_id: &str) {
+        // A new request supersedes any built preview: clear it with
+        // the generation bump so a failed/pending rebuild can never
+        // leave a stale preview confirmable. (After a confirm Err
+        // the preview is retained for idempotent retry — that path
+        // does not come through here.)
         let generation = match &mut self.welcome_preview {
             Some(preview) => {
                 preview.import_generation += 1;
+                preview.import_preview = None;
                 preview.import_generation
             }
             None => return,
@@ -393,6 +399,11 @@ impl BrowserShell {
                     self.push_welcome_import_payload(json);
                 }
                 Err(message) => {
+                    // Current-generation build failed: clear any
+                    // retained preview so confirm cannot apply it.
+                    if let Some(state) = &mut self.welcome_preview {
+                        state.import_preview = None;
+                    }
                     self.push_welcome_import_payload(import_error_payload(&message).to_string());
                     self.show_toast(format!("Import preview unavailable: {message}"));
                 }
