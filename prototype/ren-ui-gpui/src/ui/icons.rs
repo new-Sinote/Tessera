@@ -175,22 +175,16 @@ fn circle(center: (f32, f32), radius: f32, width: f32) -> IconShape {
 /// geometry in logical stroke widths.
 pub fn icon_shapes(icon: Icon) -> Vec<IconShape> {
     match icon {
-        Icon::Back => vec![
-            IconShape::Polyline {
-                points: vec![(0.15, -0.75), (-0.6, 0.0), (0.15, 0.75)],
-                closed: false,
-                width: 1.5,
-            },
-            segment((-0.6, 0.0), (0.8, 0.0), 1.5),
-        ],
-        Icon::Forward => vec![
-            IconShape::Polyline {
-                points: vec![(-0.15, -0.75), (0.6, 0.0), (-0.15, 0.75)],
-                closed: false,
-                width: 1.5,
-            },
-            segment((0.6, 0.0), (-0.8, 0.0), 1.5),
-        ],
+        Icon::Back => vec![IconShape::Polyline {
+            points: vec![(0.15, -0.75), (-0.6, 0.0), (0.15, 0.75)],
+            closed: false,
+            width: 1.5,
+        }],
+        Icon::Forward => vec![IconShape::Polyline {
+            points: vec![(-0.15, -0.75), (0.6, 0.0), (-0.15, 0.75)],
+            closed: false,
+            width: 1.5,
+        }],
         Icon::Reload => {
             const RADIUS: f32 = 0.75;
             let end_angle = -PI * 0.35;
@@ -238,16 +232,23 @@ pub fn icon_shapes(icon: Icon) -> Vec<IconShape> {
             ]
         }
         Icon::Gear => {
-            let mut shapes = vec![circle((0.0, 0.0), 0.32, 1.5)];
-            for i in 0..8 {
-                let angle = i as f32 * TAU / 8.0;
-                let direction = (angle.cos(), angle.sin());
-                let from = (direction.0 * 0.55, direction.1 * 0.55);
-                let to = (direction.0 * 0.85, direction.1 * 0.85);
-                shapes.push(segment(from, to, 2.0));
-            }
-            shapes.push(circle((0.0, 0.0), 0.6, 1.2));
-            shapes
+            // Settings-gear outline (alternating tooth/valley radius) with a
+            // centre hole, approximating Tessera's Lucide settings glyph.
+            let points: Vec<(f32, f32)> = (0..16)
+                .map(|i| {
+                    let angle = -PI / 2.0 + i as f32 * PI / 8.0;
+                    let radius = if i % 2 == 0 { 0.82 } else { 0.64 };
+                    (angle.cos() * radius, angle.sin() * radius)
+                })
+                .collect();
+            vec![
+                IconShape::Polyline {
+                    points,
+                    closed: true,
+                    width: 1.4,
+                },
+                circle((0.0, 0.0), 0.32, 1.5),
+            ]
         }
         Icon::Globe => {
             let outer = 0.8;
@@ -342,26 +343,26 @@ pub fn icon_shapes(icon: Icon) -> Vec<IconShape> {
         }
         Icon::Pin => vec![
             IconShape::Polyline {
-                points: vec![(-0.42, -0.72), (0.42, -0.72), (0.2, 0.02), (-0.2, 0.02)],
+                points: vec![(-0.55, -0.55), (0.55, -0.55), (0.26, 0.08), (-0.26, 0.08)],
                 closed: true,
                 width: 1.3,
             },
-            segment((0.0, 0.02), (0.0, 0.8), 1.5),
+            segment((0.0, 0.08), (0.0, 0.65), 1.5),
         ],
         Icon::FileDown => vec![
             IconShape::Polyline {
                 points: vec![
-                    (-0.55, -0.8),
-                    (0.18, -0.8),
-                    (0.55, -0.43),
-                    (0.55, 0.8),
-                    (-0.55, 0.8),
+                    (-0.65, -0.8),
+                    (0.3, -0.8),
+                    (0.65, -0.45),
+                    (0.65, 0.8),
+                    (-0.65, 0.8),
                 ],
                 closed: true,
                 width: 1.3,
             },
             IconShape::Polyline {
-                points: vec![(0.18, -0.8), (0.18, -0.43), (0.55, -0.43)],
+                points: vec![(0.3, -0.8), (0.65, -0.45), (0.3, -0.45)],
                 closed: false,
                 width: 1.2,
             },
@@ -521,11 +522,34 @@ mod tests {
                 points,
                 closed: true,
                 ..
-            }) if points.len() == 4
+            }) if points == &vec![(-0.55, -0.55), (0.55, -0.55), (0.26, 0.08), (-0.26, 0.08)]
         ));
 
         let file_down = icon_shapes(Icon::FileDown);
         assert_eq!(file_down.len(), 4);
+        assert!(matches!(
+            file_down.first(),
+            Some(IconShape::Polyline {
+                points,
+                closed: true,
+                ..
+            }) if points.first() == Some(&(-0.65, -0.8)) && points.len() == 5
+        ));
+
+        let gear = icon_shapes(Icon::Gear);
+        assert_eq!(gear.len(), 2);
+        assert!(matches!(
+            gear.first(),
+            Some(IconShape::Polyline {
+                points,
+                closed: true,
+                ..
+            }) if points.len() >= 16
+        ));
+        assert!(matches!(
+            gear.get(1),
+            Some(IconShape::Polyline { closed: true, .. })
+        ));
     }
 
     #[test]
@@ -593,36 +617,22 @@ mod tests {
     }
 
     #[test]
-    fn back_forward_and_close_match_ren() {
+    fn back_forward_are_chevrons_and_close_matches_ren() {
         assert_eq!(
             icon_shapes(Icon::Back),
-            vec![
-                IconShape::Polyline {
-                    points: vec![(0.15, -0.75), (-0.6, 0.0), (0.15, 0.75)],
-                    closed: false,
-                    width: 1.5,
-                },
-                IconShape::Polyline {
-                    points: vec![(-0.6, 0.0), (0.8, 0.0)],
-                    closed: false,
-                    width: 1.5,
-                },
-            ]
+            vec![IconShape::Polyline {
+                points: vec![(0.15, -0.75), (-0.6, 0.0), (0.15, 0.75)],
+                closed: false,
+                width: 1.5,
+            }]
         );
         assert_eq!(
             icon_shapes(Icon::Forward),
-            vec![
-                IconShape::Polyline {
-                    points: vec![(-0.15, -0.75), (0.6, 0.0), (-0.15, 0.75)],
-                    closed: false,
-                    width: 1.5,
-                },
-                IconShape::Polyline {
-                    points: vec![(0.6, 0.0), (-0.8, 0.0)],
-                    closed: false,
-                    width: 1.5,
-                },
-            ]
+            vec![IconShape::Polyline {
+                points: vec![(-0.15, -0.75), (0.6, 0.0), (-0.15, 0.75)],
+                closed: false,
+                width: 1.5,
+            }]
         );
         assert_eq!(
             icon_shapes(Icon::Close),

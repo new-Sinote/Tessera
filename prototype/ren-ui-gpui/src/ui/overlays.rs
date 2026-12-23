@@ -1465,16 +1465,6 @@ fn settings_panel(
         inner_w,
     );
     cy += desc_h + 4.0;
-    painter.text_lc(ix, cy + 12.0, "Show memory use", 13.5, palette.text, false);
-    toggle(
-        painter,
-        UiRect::new(ix + inner_w - 34.0, cy + 3.0, 34.0, 18.0),
-        state.settings.show_memory,
-        Some(settings_changed(state, |s| {
-            s.show_memory = !s.show_memory;
-        })),
-    );
-    cy += 24.0;
 
     // Memory.
     cy += 8.0;

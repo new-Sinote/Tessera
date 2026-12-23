@@ -202,6 +202,15 @@ pub fn display_url(url: &BrowserUrl) -> String {
     }
 }
 
+/// Host-only label for the sidebar pill (Tessera shows the host, not the
+/// path). Non-hierarchical URLs fall back to [`display_url`].
+pub fn host_label(url: &BrowserUrl) -> String {
+    match (url.scheme(), url.host_str()) {
+        ("http" | "https", Some(host)) => host.trim_start_matches("www.").to_owned(),
+        _ => display_url(url),
+    }
+}
+
 /// A short title for a URL that has not reported one yet. Mirrors `tabs::display_title`.
 pub fn display_title(url: &BrowserUrl) -> String {
     match url.host_str() {
@@ -649,10 +658,21 @@ impl Tabs {
         let Some(index) = self.index_of(id) else {
             return false;
         };
+        // Ren switches to the tab's workspace instead of rejecting hidden
+        // tabs; Essentials (workspace `None`) are visible everywhere.
+        let workspace = match self.tabs[index].workspace {
+            Some(ws_id) => {
+                if self.workspace(ws_id).is_none() {
+                    return false;
+                }
+                ws_id
+            }
+            None => self.active_workspace,
+        };
+        self.active_workspace = workspace;
         if !self.is_visible_in_current(&self.tabs[index]) {
             return false;
         }
-        let workspace = self.active_workspace;
         let was_loaded = self.tabs[index].loaded;
         self.tabs[index].last_active = now;
         if !was_loaded {
@@ -665,9 +685,11 @@ impl Tabs {
         true
     }
 
-    /// Activate a tab that is visible in the current workspace, advancing the logical
-    /// activation clock. An unloaded tab becomes loaded and loses any crash state, like
-    /// Ren recreating a discarded tab's webview. Returns `false` for unknown or hidden tabs.
+    /// Activate a tab, switching workspace first when the tab lives in
+    /// another workspace (Ren's behavior), advancing the logical
+    /// activation clock. An unloaded tab becomes loaded and loses any crash
+    /// state, like Ren recreating a discarded tab's webview. Returns `false`
+    /// for unknown tabs or tabs whose workspace no longer exists.
     pub fn activate(&mut self, id: TabId) -> bool {
         let next = self.clock.saturating_add(1);
         if self.activate_at_clock(id, next) {
@@ -1087,6 +1109,20 @@ mod tests {
     }
 
     #[test]
+    fn host_label_is_host_only_for_hierarchical_urls() {
+        assert_eq!(
+            host_label(&url("https://www.example.com/docs/page?q=1")),
+            "example.com"
+        );
+        assert_eq!(
+            host_label(&url("http://sub.example.com/x")),
+            "sub.example.com"
+        );
+        assert_eq!(host_label(&url("about:blank")), "about:blank");
+        assert_eq!(host_label(&BrowserUrl::from_trusted("raw")), "raw");
+    }
+
+    #[test]
     fn display_title_uses_host_or_truncates_raw() {
         assert_eq!(
             display_title(&url("https://www.example.com/path")),
@@ -1340,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn activate_sets_active_clock_and_rejects_hidden() {
+    fn activate_sets_active_clock_and_switches_workspace_for_hidden_tab() {
         let mut tabs = Tabs::new();
         let a = tabs.open_tab(url("a.com"), TabKind::Normal, None);
         let b = tabs.open_tab(url("b.com"), TabKind::Normal, None);
@@ -1357,20 +1393,24 @@ mod tests {
         assert_eq!(tab_b.last_active, 2);
         assert_eq!(tabs.active().map(|tab| tab.id), Some(a));
 
+        let home = tabs.active_workspace;
         let other_ws = tabs.add_workspace("Other", "★", 0.0);
         let other_id = tabs.next_tab_id();
         let other = Tab::new(other_id, Some(other_ws), TabKind::Normal, url("o.com")).loaded(true);
         tabs.insert(other, None);
-        assert!(!tabs.activate(other_id));
-        assert_eq!(tabs.active_id(), Some(a));
+        assert!(tabs.activate(other_id));
+        assert_eq!(tabs.active_workspace, other_ws);
+        assert_eq!(tabs.active_id(), Some(other_id));
 
         let essential = tabs.open_tab(url("e.com"), TabKind::Essential, None);
         assert_eq!(tabs.active_id(), Some(essential));
-        assert!(!tabs.activate(other_id));
-        assert!(tabs.switch_workspace(other_ws));
-        assert_eq!(tabs.active_id(), Some(other_id));
+        assert!(tabs.activate(other_id));
+        assert_eq!(tabs.active_workspace, other_ws);
+        assert!(tabs.switch_workspace(home));
+        assert_eq!(tabs.active_id(), Some(a));
         assert!(tabs.activate(essential));
         assert_eq!(tabs.active_id(), Some(essential));
+        assert_eq!(tabs.active_workspace, home);
         assert!(!tabs.activate(9999));
     }
 

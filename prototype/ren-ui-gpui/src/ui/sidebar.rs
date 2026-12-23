@@ -14,7 +14,7 @@
 
 use gpui::FontWeight;
 
-use crate::model::{display_url, Tab, TabKind};
+use crate::model::{host_label, Tab, TabKind};
 
 use super::icons::Icon;
 use super::paint::{CursorKind, HitRegion, Painter, UiRect, WindowControlRects};
@@ -34,15 +34,13 @@ use super::theme::{
 /// Glyph rect sides passed to [`Painter::paint_icon`] (which draws the
 /// glyph at 60% of the rect) so the painted icons land near Tessera's
 /// 16/14/12/11 px icon boxes.
-const GLYPH_TOOLBAR: f32 = 30.0;
-const GLYPH_WINDOW: f32 = 24.0;
-const GLYPH_SEARCH: f32 = 28.0;
-const GLYPH_URL_ACTION: f32 = 26.0;
-const GLYPH_AVATAR: f32 = 30.0;
-const GLYPH_PIN: f32 = 24.0;
-const GLYPH_CLOSE: f32 = 24.0;
+const GLYPH_TOOLBAR: f32 = 32.0;
+const GLYPH_SEARCH: f32 = 34.0;
+const GLYPH_URL_ACTION: f32 = 28.0;
+const GLYPH_PIN: f32 = 36.0;
+const GLYPH_CLOSE: f32 = 31.0;
 const GLYPH_ACTION_BUTTON: f32 = 30.0;
-const GLYPH_FOOTER: f32 = 28.0;
+const GLYPH_FOOTER: f32 = 32.0;
 const GLYPH_SMALL_PLUS: f32 = 24.0;
 
 /// Gap in the footer's Space dot / add-button row.
@@ -62,6 +60,7 @@ pub struct SidebarLayout {
     pub tab_list_rect: UiRect,
     pub tab_list_max_scroll: f32,
     pub footer_rect: UiRect,
+    pub header_menu_rect: UiRect,
     pub window_controls: WindowControlRects,
     pub drag_strips: Vec<UiRect>,
     pub action_rects: Vec<(String, UiRect)>,
@@ -421,6 +420,7 @@ pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool
         maximize: Some(header.maximize),
         close: Some(header.close),
     };
+    out.header_menu_rect = header.menu;
 
     // Search / URL pill.
     let pill = UiRect::new(inner_x, header_y + HEADER_HEIGHT, inner_w, URLBAR_HEIGHT);
@@ -491,18 +491,16 @@ pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool
         for (tab, tile) in essentials.iter().zip(rects) {
             let is_active = active_id == Some(tab.id);
             let hovered = painter.hovered(tile);
-            painter.rect(
-                tile,
-                ESSENTIAL_TILE_RADIUS,
-                rgba_u32(if is_active {
-                    SURFACE_TAB_ACTIVE
-                } else {
-                    SURFACE_TILE
-                }),
-            );
-            if hovered {
-                painter.rect(tile, ESSENTIAL_TILE_RADIUS, rgba_u32(HOVER_WASH));
-            }
+            // Hover replaces the tile colour (shipping behaviour); stacking
+            // both washes made active tiles too bright.
+            let bg = if hovered {
+                HOVER_WASH
+            } else if is_active {
+                SURFACE_TAB_ACTIVE
+            } else {
+                SURFACE_TILE
+            };
+            painter.rect(tile, ESSENTIAL_TILE_RADIUS, rgba_u32(bg));
             painter.text_cc_font(
                 tile.center_x(),
                 tile.center_y(),
@@ -639,6 +637,7 @@ pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool
                     top - scroll,
                     list_rect,
                     space_dot,
+                    state.time,
                 );
             }
             for (tab, top) in normals.iter().zip(plan.normal_tops.iter()) {
@@ -649,10 +648,17 @@ pub fn draw(painter: &mut Painter, state: &AppState, rect: UiRect, compact: bool
                     top - scroll,
                     list_rect,
                     space_dot,
+                    state.time,
                 );
             }
         });
     }
+
+    out.animating = essentials
+        .iter()
+        .chain(pinned.iter())
+        .chain(normals.iter())
+        .any(|tab| tab.is_loading());
 
     footer_bar(painter, state, footer);
     out
@@ -745,21 +751,6 @@ fn address_bar(painter: &mut Painter, state: &AppState, rect: UiRect) {
         );
 
         text_right = shield.x - URLBAR_ICON_GAP;
-        if blocked > 0 {
-            let label = blocked.to_string();
-            let label_w = painter.text_width_font(&label, 11.0, GEIST_FONT, FontWeight::NORMAL);
-            let label_x = shield.x - 6.0 - label_w;
-            painter.text_lc_font(
-                label_x,
-                rect.center_y(),
-                &label,
-                11.0,
-                rgba_u32(TEXT_MUTED),
-                GEIST_FONT,
-                FontWeight::NORMAL,
-            );
-            text_right = (label_x - 8.0).max(rect.x + URLBAR_PAD_LEFT);
-        }
     }
 
     let text_x = rect.x + URLBAR_PAD_LEFT + 14.0 + URLBAR_ICON_GAP;
@@ -777,6 +768,17 @@ fn address_bar(painter: &mut Painter, state: &AppState, rect: UiRect) {
         } else {
             rgba_u32(TEXT_PRIMARY)
         };
+        if !empty && state.ui.url_select_all {
+            let shown_w = painter.text_width_font(shown, 13.0, GEIST_FONT, FontWeight::NORMAL);
+            let hl_w = shown_w.min((text_rect.right() - text_x).max(0.0));
+            if hl_w > 0.0 {
+                painter.rect(
+                    UiRect::new(text_x - 1.0, cy - 9.0, hl_w + 2.0, 18.0),
+                    3.0,
+                    rgba_u32(SURFACE_TAB_ACTIVE),
+                );
+            }
+        }
         painter.text_clipped_font(
             text_rect,
             text_x,
@@ -787,7 +789,7 @@ fn address_bar(painter: &mut Painter, state: &AppState, rect: UiRect) {
             GEIST_FONT,
             FontWeight::NORMAL,
         );
-        if !empty && state.ui.active_field == Some(EditField::Address) {
+        if state.ui.active_field == Some(EditField::Address) {
             let prefix: String = state.ui.url_text.chars().take(state.ui.caret).collect();
             let prefix_w = painter.text_width_font(&prefix, 13.0, GEIST_FONT, FontWeight::NORMAL);
             let max_x = (text_rect.right() - 1.0).max(text_x);
@@ -797,7 +799,7 @@ fn address_bar(painter: &mut Painter, state: &AppState, rect: UiRect) {
     } else {
         let placeholder = active.is_none();
         let shown = active
-            .map(|tab| display_url(&tab.url))
+            .map(|tab| host_label(&tab.url))
             .unwrap_or_else(|| "Search or enter address".to_owned());
         let color = if placeholder {
             rgba_u32(TEXT_MUTED)
@@ -824,6 +826,7 @@ fn tab_row(
     top: f32,
     clip: UiRect,
     space_dot: Color32,
+    time: f64,
 ) {
     let r = UiRect::new(clip.x, top, clip.w, TAB_ROW_HEIGHT);
     if r.bottom() <= clip.y || r.y >= clip.bottom() {
@@ -833,14 +836,20 @@ fn tab_row(
     let unloaded = !tab.is_loaded() && !tab.is_loading();
     let row_alpha = if unloaded { UNLOADED_ROW_FADE } else { 1.0 };
     let hovered = hovered_in_clip(painter, r, clip);
-    if is_active {
-        painter.rect(r, RADIUS_ROW, rgba_u32(SURFACE_TAB_ACTIVE));
-    }
+    // Hover replaces the active colour (shipping behaviour), and unloaded
+    // rows fade their background too.
     if hovered {
-        painter.rect(r, RADIUS_ROW, rgba_u32(HOVER_WASH));
+        painter.rect(r, RADIUS_ROW, scale_alpha(rgba_u32(HOVER_WASH), row_alpha));
+    } else if is_active {
+        painter.rect(
+            r,
+            RADIUS_ROW,
+            scale_alpha(rgba_u32(SURFACE_TAB_ACTIVE), row_alpha),
+        );
     }
 
-    // Avatar slot: loading glyph, else the Space-tinted initial tile.
+    // Avatar slot: rotating spinner while loading, else the Space-tinted
+    // initial tile.
     let avatar = UiRect::new(
         r.x + TAB_PAD_LEFT,
         r.center_y() - TAB_FAVICON_SIZE / 2.0,
@@ -848,13 +857,10 @@ fn tab_row(
         TAB_FAVICON_SIZE,
     );
     if tab.is_loading() {
-        paint_glyph(
-            painter,
-            avatar.center_x(),
-            avatar.center_y(),
-            GLYPH_AVATAR,
-            Icon::Reload,
+        painter.paint_spinner(
+            UiRect::from_center_size(avatar.center_x(), avatar.center_y(), 28.0, 28.0),
             scale_alpha(rgba_u32(TEXT_MUTED), row_alpha),
+            time,
         );
     } else {
         painter.rect(
@@ -918,7 +924,7 @@ fn tab_row(
     );
 
     if hovered_in_clip(painter, close, clip) {
-        painter.rect(close, 5.0, rgba_u32(HOVER_WASH));
+        painter.rect(close, 5.0, scale_alpha(rgba_u32(HOVER_WASH), row_alpha));
     }
     paint_glyph(
         painter,
@@ -976,11 +982,20 @@ fn window_button(painter: &mut Painter, rect: UiRect, icon: Icon, action: UiActi
     if painter.hovered(rect) {
         painter.rect(rect, RADIUS_ROW, rgba_u32(HOVER_WASH));
     }
+    // Per-glyph sides so each lands near Tessera's box (16px min/close,
+    // ~9px maximize box, ~11px restore field) despite differing extents.
+    let glyph_side = match icon {
+        Icon::Minimize => 38.0,
+        Icon::Maximize => 24.0,
+        Icon::Restore => 26.0,
+        Icon::Close => 36.0,
+        _ => 24.0,
+    };
     paint_glyph(
         painter,
         rect.center_x(),
         rect.center_y(),
-        GLYPH_WINDOW,
+        glyph_side,
         icon,
         rgba_u32(TEXT_MUTED),
     );

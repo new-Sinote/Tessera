@@ -147,6 +147,7 @@ fn draw_frame(
         layout.tab_list_rect = sl.tab_list_rect;
         layout.tab_list_max_scroll = sl.tab_list_max_scroll;
         layout.footer_rect = sl.footer_rect;
+        layout.header_menu_rect = sl.header_menu_rect;
         layout.window_controls = sl.window_controls;
         layout.drag_strips = sl.drag_strips;
         action_rects = sl.action_rects;
@@ -428,8 +429,8 @@ fn draw_demo_document(painter: &mut Painter, state: &AppState, card: UiRect) {
             "Scheme {} · blocked requests (fixture counter): {} · history entry {}/{}",
             tab.url.scheme(),
             tab.blocked_requests,
-            state.history_index + 1,
-            state.history.len().max(1)
+            state.active_history_index() + 1,
+            state.active_history_len().max(1)
         ),
         12.0,
         PAGE_DIM,
@@ -520,9 +521,7 @@ fn dispatch_pointer_down(
             if hit.drag_window && hit.slider.is_none() {
                 state.blur_non_modal_field();
                 if click_count >= 2 {
-                    if !window.is_maximized() {
-                        window.zoom_window();
-                    }
+                    window.zoom_window();
                 } else {
                     window.start_window_move();
                 }
@@ -546,9 +545,7 @@ fn dispatch_pointer_down(
                     }
                     UiAction::WindowToggleMaximize => {
                         state.blur_non_modal_field();
-                        if !window.is_maximized() {
-                            window.zoom_window();
-                        }
+                        window.zoom_window();
                         return;
                     }
                     _ => {}
@@ -956,5 +953,70 @@ mod tests {
     fn toast_lifetime_constant_is_four_and_a_half_seconds() {
         assert!((TOAST_LIFETIME - 4.5).abs() < 1e-9);
         let _ = Duration::from_secs(1);
+    }
+
+    #[test]
+    fn ellipsis_click_toggles_settings_panel() {
+        let mut state = AppState::new();
+        state.set_time(1.0);
+        let rect = UiRect::new(7.0, 7.0, 28.0, 28.0);
+        state.hits.regions =
+            vec![HitRegion::new(rect).click(UiAction::TogglePanel(Panel::Settings))];
+        state.hits.layout.header_menu_rect = rect;
+        state.hits.layout.footer_rect = UiRect::new(0.0, 700.0, 271.0, 38.0);
+        state.ui.panel = Some(Panel::Settings);
+        state.mouse_down(MouseButtonKind::Left, 14.0, 14.0, 1, 1.0);
+        assert_eq!(state.ui.panel, None);
+        state.mouse_down(MouseButtonKind::Left, 14.0, 14.0, 1, 1.0);
+        assert_eq!(state.ui.panel, Some(Panel::Settings));
+    }
+
+    #[test]
+    fn histories_are_per_tab_and_pending_loads_complete_independently() {
+        let mut state = AppState::new();
+        state.set_time(1.0);
+        let Some(home_tab) = state.tabs.active_id() else {
+            panic!("fixture should have an active tab");
+        };
+        state.apply_action(UiAction::Navigate("https://example.org/a".to_owned()));
+        let research_ws = state.tabs.workspaces[1].id;
+        let Some(research_tab) = state
+            .tabs
+            .workspace(research_ws)
+            .and_then(|ws| ws.active_tab)
+        else {
+            panic!("research fixture should have an active tab");
+        };
+        state.apply_action(UiAction::Activate(research_tab));
+        assert_eq!(state.tabs.active_workspace, research_ws);
+        state.apply_action(UiAction::Navigate(
+            "https://duckduckgo.com/search".to_owned(),
+        ));
+        state.apply_action(UiAction::Activate(home_tab));
+        assert!(
+            state.tabs.get(home_tab).is_some_and(|tab| tab.can_go_back),
+            "home tab history must survive visiting another tab"
+        );
+        state.apply_action(UiAction::Back);
+        assert_eq!(
+            state.tabs.active().map(|tab| tab.url.as_str()),
+            Some("https://example.org/")
+        );
+        state.set_time(10.0);
+        assert!(!state.tabs.get(home_tab).is_some_and(|tab| tab.loading));
+        assert!(!state.tabs.get(research_tab).is_some_and(|tab| tab.loading));
+    }
+
+    #[test]
+    fn address_focus_selects_all_so_typing_replaces() {
+        let mut state = AppState::new();
+        state.set_time(1.0);
+        state.focus_address_bar();
+        assert!(state.ui.url_select_all);
+        state.key(&KeyPress::typed('x'), 1.0);
+        assert_eq!(state.ui.url_text, "x");
+        state.focus_address_bar();
+        state.key(&KeyPress::plain("backspace"), 1.0);
+        assert_eq!(state.ui.url_text, "");
     }
 }

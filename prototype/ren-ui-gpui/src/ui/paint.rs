@@ -255,6 +255,8 @@ pub struct Layout {
     pub command_bar_rect: Option<UiRect>,
     pub select_rect: Option<UiRect>,
     pub menu_rect: Option<UiRect>,
+    /// Sidebar header Ellipsis button rect (toggles the panel itself).
+    pub header_menu_rect: UiRect,
     pub footer_rect: UiRect,
     pub window_controls: WindowControlRects,
     /// Native drag strips in areas without custom hit regions.

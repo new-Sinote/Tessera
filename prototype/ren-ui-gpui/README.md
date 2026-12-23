@@ -16,8 +16,8 @@ prototype folder so it does not replace or modify the shipping GPUI shell in
 | --- | --- |
 | `src/ui/theme.rs` | `src/ui/theme.rs` — Ren palette, HSL/lerp math, 6×6 gradient background; Tessera dark Zen-glass sidebar tokens/metrics and Geist/Segoe font registration |
 | `src/ui/icons.rs` | `src/ui/icons.rs` — 19 vector line icons (including Tessera sidebar Ellipsis, Star, Pin, FileDown) + spinner via `PathBuilder` / `paint_path` / `paint_quad` |
-| `src/ui/sidebar.rs` | `src/ui/sidebar.rs` — sidebar restyled to Tessera's Zen-glass / Tarn Solid layout (header, URL pill, extension actions, Essentials tiles, tab list, footer/dots) with Ren's hit regions and actions |
-| `src/ui/mod.rs` | `src/ui/mod.rs` + `src/ui/paint.rs` — state, palette animation, cards, toasts, layout constant parity, GPUI canvas painter and event routing |
+| `src/ui/sidebar.rs` | `src/ui/sidebar.rs` — sidebar restyled to Tessera's Zen-glass / Tarn Solid layout (header, URL pill, extension actions, Essentials tiles, tab list, footer/dots); hit regions and actions map to Ren's local behaviors where a Tessera control has one |
+| `src/ui/mod.rs` | `src/ui/mod.rs` + `src/ui/paint.rs` — state, palette animation, cards, toasts, GPUI canvas painter and event routing (sidebar geometry follows Tessera metrics, not Ren's) |
 | `src/ui/overlays.rs` | `src/ui/overlays.rs` — command bar, Extensions/Settings panels, context menus, select popup, dialogs, extension popup placeholder, toasts, tooltips |
 | Ren `tabs.rs`, `session.rs`, `memory.rs` | `src/model.rs` — engine-free `Tabs`, `Tab`, `Workspace`, `Settings`, URL/search helpers |
 

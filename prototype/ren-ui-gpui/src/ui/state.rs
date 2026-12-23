@@ -11,6 +11,7 @@
 //! overlays, text editing focus). All transitions live here so they can be
 //! unit-tested without a window.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::model::{
@@ -385,6 +386,9 @@ pub struct UiState {
     /// Focused text field and caret position (in chars from the start).
     pub active_field: Option<EditField>,
     pub caret: usize,
+    /// Address-bar text is fully selected (set on programmatic focus, so
+    /// the next typed character replaces it, like Ren's egui TextEdit).
+    pub url_select_all: bool,
     /// Scroll offsets for the tab list and the open panel.
     pub tab_scroll: f32,
     pub panel_scroll: f32,
@@ -427,6 +431,7 @@ impl UiState {
             action_anchor: None,
             active_field: None,
             caret: 0,
+            url_select_all: false,
             tab_scroll: 0.0,
             panel_scroll: 0.0,
             action_rects: Vec::new(),
@@ -449,6 +454,7 @@ impl UiState {
 
     /// Opens the command bar with `initial` text.
     pub fn open_command_bar(&mut self, new_tab: bool, initial: String, caret: usize) {
+        self.url_select_all = false;
         self.command_bar = Some(CommandBar {
             text: initial,
             new_tab,
@@ -495,13 +501,19 @@ pub struct DemoEntry {
     pub title: String,
 }
 
+/// Per-tab demo navigation history (Ren histories are per-webview).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DemoHistory {
+    pub(super) entries: Vec<DemoEntry>,
+    pub(super) index: usize,
+}
+
 /// In-flight simulated page load.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PendingLoad {
     tab: TabId,
     started_at: f64,
     done_at: f64,
-    serial: u64,
     blocked: u32,
 }
 
@@ -530,13 +542,11 @@ pub struct AppState {
     pub pointer: Option<(f32, f32)>,
     /// Slider currently being dragged, with its track rectangle.
     pub dragging: Option<(SliderKind, UiRect)>,
-    /// Local demo navigation history (only used by the mock page card).
-    pub history: Vec<DemoEntry>,
-    pub history_index: usize,
+    /// Per-tab demo navigation histories (only used by the mock page card).
+    pub(super) histories: HashMap<TabId, DemoHistory>,
     /// True when something changed since the event layer last notified GPUI.
     pub dirty: bool,
-    pub(super) pending_load: Option<PendingLoad>,
-    load_serial: u64,
+    pub(super) pending_loads: HashMap<TabId, PendingLoad>,
     started: Instant,
     /// Test hook: allows deterministic `tick` without a real clock.
     clock_override: Option<f64>,
@@ -589,13 +599,19 @@ impl AppState {
             tab.blocked_requests = 3;
         }
 
-        let history = match tabs.active() {
-            Some(tab) => vec![DemoEntry {
-                url: tab.url.as_str().to_owned(),
-                title: tab.title.clone(),
-            }],
-            None => Vec::new(),
-        };
+        let mut histories: HashMap<TabId, DemoHistory> = HashMap::new();
+        if let Some(tab) = tabs.active() {
+            histories.insert(
+                tab.id,
+                DemoHistory {
+                    entries: vec![DemoEntry {
+                        url: tab.url.as_str().to_owned(),
+                        title: tab.title.clone(),
+                    }],
+                    index: 0,
+                },
+            );
+        }
 
         let hue = tabs.current_workspace().map_or(258.0, |ws| ws.hue);
         let settings = Settings {
@@ -659,11 +675,9 @@ impl AppState {
             hits: HitState::default(),
             pointer: None,
             dragging: None,
-            history,
-            history_index: 0,
+            histories,
             dirty: true,
-            pending_load: None,
-            load_serial: 0,
+            pending_loads: HashMap::new(),
             started: Instant::now(),
             clock_override: None,
         };
@@ -675,18 +689,26 @@ impl AppState {
     /// simulated page load that finished.
     pub fn tick(&mut self, now: f64) {
         self.time = now;
-        if let Some(load) = self.pending_load.clone() {
-            if now >= load.done_at && load.serial == self.load_serial {
+        let done: Vec<TabId> = self
+            .pending_loads
+            .iter()
+            .filter(|(_, load)| now >= load.done_at)
+            .map(|(id, _)| *id)
+            .collect();
+        let completed = done.len();
+        for id in done {
+            if let Some(load) = self.pending_loads.remove(&id) {
                 if let Some(tab) = self.tabs.get_mut(load.tab) {
                     tab.loading = false;
                     tab.loaded = true;
                     tab.crashed = None;
                     tab.blocked_requests = load.blocked;
                 }
-                self.update_nav_flags();
-                self.pending_load = None;
-                self.dirty = true;
             }
+        }
+        if completed > 0 {
+            self.update_nav_flags();
+            self.dirty = true;
         }
         self.ui.expire_toasts(now);
     }
@@ -710,14 +732,8 @@ impl AppState {
 
     /// Simulated load progress for the active tab, if a load is running.
     pub fn active_load(&self) -> Option<ActiveLoad> {
-        let load = self.pending_load.as_ref()?;
-        if load.serial != self.load_serial {
-            return None;
-        }
         let active = self.tabs.active_id()?;
-        if load.tab != active {
-            return None;
-        }
+        let load = self.pending_loads.get(&active)?;
         let started_at = load.started_at;
         let total = (load.done_at - started_at).max(0.001);
         let progress = ((self.time - started_at) / total).clamp(0.0, 1.0) as f32;
@@ -729,9 +745,9 @@ impl AppState {
 
     /// Returns whether a simulated load is still running for any tab.
     pub fn load_running(&self) -> bool {
-        self.pending_load
-            .as_ref()
-            .is_some_and(|load| load.serial == self.load_serial && self.time < load.done_at)
+        self.pending_loads
+            .values()
+            .any(|load| self.time < load.done_at)
     }
 
     /// Records whether anything changed and clears the dirty flag.
@@ -741,42 +757,117 @@ impl AppState {
         dirty
     }
 
-    /// Restores the "all tabs" navigation flags from the demo history index.
-    pub(super) fn update_nav_flags(&mut self) {
-        let can_back = self.history_index > 0;
-        let can_forward = self.history_index + 1 < self.history.len();
-        if let Some(id) = self.tabs.active_id() {
-            if let Some(tab) = self.tabs.get_mut(id) {
-                tab.can_go_back = can_back;
-                tab.can_go_forward = can_forward;
-            }
-        }
+    /// Index of the active tab's current history entry (0 when none).
+    pub fn active_history_index(&self) -> usize {
+        self.tabs
+            .active_id()
+            .and_then(|id| self.histories.get(&id))
+            .map_or(0, |history| history.index)
     }
 
-    /// Replaces the demo history with a single entry for the active tab.
-    pub fn reset_history_to_active(&mut self) {
-        self.history.clear();
-        self.history_index = 0;
-        if let Some(tab) = self.tabs.active() {
-            self.history.push(DemoEntry {
-                url: tab.url.as_str().to_owned(),
-                title: tab.title.clone(),
-            });
-        }
+    /// Number of entries in the active tab's history (0 when none).
+    pub fn active_history_len(&self) -> usize {
+        self.tabs
+            .active_id()
+            .and_then(|id| self.histories.get(&id))
+            .map_or(0, |history| history.entries.len())
+    }
+
+    /// Seeds a one-entry history for `id` from `url` (new tabs).
+    pub(super) fn seed_history(&mut self, id: TabId, url: &BrowserUrl) {
+        self.histories.insert(
+            id,
+            DemoHistory {
+                entries: vec![DemoEntry {
+                    url: url.as_str().to_owned(),
+                    title: display_title(url),
+                }],
+                index: 0,
+            },
+        );
         self.update_nav_flags();
     }
 
-    /// Pushes a new entry at the end of the current history branch.
+    /// Seeds the active tab's history from its current page when absent.
+    fn ensure_active_history(&mut self) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        if self.histories.contains_key(&tab.id) {
+            return;
+        }
+        let (id, entry) = (
+            tab.id,
+            DemoEntry {
+                url: tab.url.as_str().to_owned(),
+                title: tab.title.clone(),
+            },
+        );
+        self.histories.insert(
+            id,
+            DemoHistory {
+                entries: vec![entry],
+                index: 0,
+            },
+        );
+    }
+
+    /// Restores the active tab's navigation flags from its history index.
+    pub(super) fn update_nav_flags(&mut self) {
+        let Some(id) = self.tabs.active_id() else {
+            return;
+        };
+        let (can_back, can_forward) = self.histories.get(&id).map_or((false, false), |history| {
+            (history.index > 0, history.index + 1 < history.entries.len())
+        });
+        if let Some(tab) = self.tabs.get_mut(id) {
+            tab.can_go_back = can_back;
+            tab.can_go_forward = can_forward;
+        }
+    }
+
+    /// Replaces the active tab's history with a single entry for its page.
+    pub fn reset_history_to_active(&mut self) {
+        let Some(tab) = self.tabs.active() else {
+            self.update_nav_flags();
+            return;
+        };
+        let (id, entry) = (
+            tab.id,
+            DemoEntry {
+                url: tab.url.as_str().to_owned(),
+                title: tab.title.clone(),
+            },
+        );
+        self.histories.insert(
+            id,
+            DemoHistory {
+                entries: vec![entry],
+                index: 0,
+            },
+        );
+        self.update_nav_flags();
+    }
+
+    /// Pushes a new entry at the end of the active tab's history branch.
+    /// Seeds the tab's current page first when it has no history yet, so
+    /// callers must invoke this before navigating the tab to `url`.
     pub(super) fn record_history(&mut self, url: &BrowserUrl) {
+        self.ensure_active_history();
         let entry = DemoEntry {
             url: url.as_str().to_owned(),
             title: display_title(url),
         };
-        if self.history_index + 1 < self.history.len() {
-            self.history.truncate(self.history_index + 1);
+        let Some(id) = self.tabs.active_id() else {
+            return;
+        };
+        if let Some(history) = self.histories.get_mut(&id) {
+            if history.index + 1 < history.entries.len() {
+                history.entries.truncate(history.index + 1);
+            }
+            history.entries.push(entry);
+            history.index = history.entries.len().saturating_sub(1);
         }
-        self.history.push(entry);
-        self.history_index = self.history.len().saturating_sub(1);
         self.update_nav_flags();
     }
 
@@ -787,22 +878,23 @@ impl AppState {
     }
 
     /// Starts a simulated load of `tab`, finishing after `secs` seconds.
+    /// Replaces any in-flight load for the same tab; other tabs keep theirs.
     pub(super) fn begin_load(&mut self, tab: TabId, secs: f64, blocked: u32) {
-        self.load_serial = self.load_serial.wrapping_add(1);
-        let serial = self.load_serial;
         if let Some(entry) = self.tabs.get_mut(tab) {
             entry.loading = true;
             entry.loaded = true;
             entry.crashed = None;
         }
         let done_at = self.time + secs.max(0.05);
-        self.pending_load = Some(PendingLoad {
+        self.pending_loads.insert(
             tab,
-            started_at: self.time,
-            done_at,
-            serial,
-            blocked,
-        });
+            PendingLoad {
+                tab,
+                started_at: self.time,
+                done_at,
+                blocked,
+            },
+        );
         self.dirty = true;
     }
 
@@ -832,6 +924,7 @@ impl AppState {
             self.ui.content_focused = false;
             self.ui.active_field = Some(EditField::Address);
             self.ui.caret = self.ui.url_text.chars().count();
+            self.ui.url_select_all = true;
         }
         self.dirty = true;
     }
@@ -907,7 +1000,8 @@ impl AppState {
                 return;
             }
         }
-        // Panels close on outside presses (footer buttons toggle themselves).
+        // Panels close on outside presses (footer and header-menu buttons
+        // toggle themselves, so they are exempt).
         if self.ui.panel.is_some() {
             let inside = self
                 .hits
@@ -916,7 +1010,9 @@ impl AppState {
                 .is_some_and(|rect| rect.contains(x, y));
             let footer = self.hits.layout.footer_rect;
             let in_footer = footer.w > 0.0 && footer.contains(x, y);
-            if !inside && !in_footer {
+            let header_menu = self.hits.layout.header_menu_rect;
+            let in_header_menu = header_menu.w > 0.0 && header_menu.contains(x, y);
+            if !inside && !in_footer && !in_header_menu {
                 self.apply_action(UiAction::ClosePanel);
             }
         }
@@ -1055,6 +1151,29 @@ impl AppState {
 
     /// Applies a text-editing operation to the focused field.
     fn edit_active(&mut self, op: TextOp) -> bool {
+        // Programmatic focus selects all address text: typing replaces it,
+        // Backspace/Delete clears it, caret moves just drop the selection.
+        if self.ui.active_field == Some(EditField::Address) && self.ui.url_select_all {
+            match &op {
+                TextOp::Insert(text) => {
+                    self.ui.url_text = text.clone();
+                    self.ui.caret = self.ui.url_text.chars().count();
+                    self.ui.url_select_all = false;
+                    self.dirty = true;
+                    return true;
+                }
+                TextOp::Backspace | TextOp::Delete => {
+                    self.ui.url_text.clear();
+                    self.ui.caret = 0;
+                    self.ui.url_select_all = false;
+                    self.dirty = true;
+                    return true;
+                }
+                _ => {
+                    self.ui.url_select_all = false;
+                }
+            }
+        }
         let caret = &mut self.ui.caret;
         let changed = match self.ui.active_field {
             Some(EditField::Address) => edit_text(&mut self.ui.url_text, caret, &op),
@@ -1106,6 +1225,7 @@ impl AppState {
                     self.ui.url_editing = false;
                     self.dirty = true;
                 }
+                self.ui.url_select_all = false;
                 self.ui.active_field = None;
             }
             Some(EditField::HomeUrl) => {

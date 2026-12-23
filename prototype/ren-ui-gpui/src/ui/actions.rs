@@ -45,7 +45,7 @@ impl AppState {
                     {
                         self.ui.tab_menu = None;
                     }
-                    self.reset_history_to_active();
+                    self.update_nav_flags();
                 }
             }
             UiAction::Navigate(text) => self.navigate_active(&text),
@@ -61,13 +61,13 @@ impl AppState {
             UiAction::SwitchWorkspace(id) => {
                 if self.tabs.switch_workspace(id) {
                     self.end_address_editing();
-                    self.reset_history_to_active();
+                    self.update_nav_flags();
                 }
             }
             UiAction::AddWorkspace => {
                 let _ = self.tabs.add_workspace_default();
                 self.end_address_editing();
-                self.reset_history_to_active();
+                self.update_nav_flags();
             }
             UiAction::DeleteWorkspace(id) => {
                 if self.tabs.delete_workspace(id) {
@@ -80,7 +80,7 @@ impl AppState {
                         self.ui.workspace_menu = None;
                         self.ui.renaming_workspace = None;
                     }
-                    self.reset_history_to_active();
+                    self.update_nav_flags();
                 }
             }
             UiAction::RenameWorkspace(id, name) => {
@@ -109,12 +109,12 @@ impl AppState {
                 if self.tabs.move_tab_to_workspace(id, workspace)
                     && self.tabs.active_id() != previous
                 {
-                    self.reset_history_to_active();
+                    self.update_nav_flags();
                 }
             }
             UiAction::UnloadTab(id) => {
-                if self.tabs.unload_tab(id) && self.tabs.active_id() == Some(id) {
-                    self.pending_load = None;
+                if self.tabs.unload_tab(id) {
+                    self.pending_loads.remove(&id);
                 }
             }
             UiAction::DuplicateTab(id) => {
@@ -128,7 +128,7 @@ impl AppState {
             UiAction::CloseOtherTabs(id) => {
                 let closed = self.tabs.close_other_tabs(id);
                 if !closed.is_empty() {
-                    self.reset_history_to_active();
+                    self.update_nav_flags();
                 }
             }
             UiAction::ToggleCompact => {
@@ -400,7 +400,7 @@ impl AppState {
                 self.begin_load(id, 0.5, blocked);
             }
             if !was_active {
-                self.reset_history_to_active();
+                self.update_nav_flags();
             }
         }
     }
@@ -414,12 +414,14 @@ impl AppState {
             Some(id) => id,
             None => self.tabs.open_tab(url.clone(), TabKind::Normal, None),
         };
-        let _ = self.tabs.navigate_tab(id, url.clone());
         if previous.is_none() {
-            self.history.clear();
-            self.history_index = 0;
+            self.seed_history(id, &url);
+        } else {
+            // Record before navigating so a first-time tab seeds its
+            // history with the page it is leaving.
+            self.record_history(&url);
         }
-        self.record_history(&url);
+        let _ = self.tabs.navigate_tab(id, url.clone());
         let blocked = Self::blocked_for(&url);
         self.begin_load(id, 0.9, blocked);
         self.ui.content_focused = true;
@@ -432,9 +434,7 @@ impl AppState {
         };
         let after = self.tabs.active_id();
         let id = self.tabs.open_tab(url.clone(), TabKind::Normal, after);
-        self.history.clear();
-        self.history_index = 0;
-        self.record_history(&url);
+        self.seed_history(id, &url);
         let blocked = Self::blocked_for(&url);
         self.begin_load(id, 0.6, blocked);
         self.ui.content_focused = true;
@@ -450,17 +450,22 @@ impl AppState {
     }
 
     fn step_history(&mut self, delta: isize) {
-        let next = self.history_index as isize + delta;
-        if next < 0 || next as usize >= self.history.len() {
-            return;
-        }
-        self.history_index = next as usize;
-        let Some(entry) = self.history.get(self.history_index).cloned() else {
-            return;
-        };
         let Some(id) = self.tabs.active_id() else {
             return;
         };
+        let Some(history) = self.histories.get(&id) else {
+            return;
+        };
+        let next = history.index as isize + delta;
+        if next < 0 || next as usize >= history.entries.len() {
+            return;
+        }
+        let Some(entry) = history.entries.get(next as usize).cloned() else {
+            return;
+        };
+        if let Some(history) = self.histories.get_mut(&id) {
+            history.index = next as usize;
+        }
         let url = url_or_fixture(&entry.url);
         let _ = self.tabs.navigate_tab(id, url.clone());
         if let Some(tab) = self.tabs.get_mut(id) {
@@ -640,9 +645,7 @@ impl AppState {
         let url = url_or_fixture("about:extension-options");
         let after = self.tabs.active_id();
         let id = self.tabs.open_tab(url.clone(), TabKind::Normal, after);
-        self.history.clear();
-        self.history_index = 0;
-        self.record_history(&url);
+        self.seed_history(id, &url);
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.title = format!("{} options (fixture)", ext.name);
             tab.loaded = true;
