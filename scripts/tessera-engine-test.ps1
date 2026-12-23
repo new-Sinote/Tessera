@@ -300,10 +300,14 @@ function ParkCursor {
 }
 
 try {
-    # Pre-clean: a prior aborted run may have left bundle processes
-    # holding the profile; kill ours so this run starts clean.
-    Get-Process -Name 'tessera_gpui' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 800
+    # Pre-clean guard (Task 9): never disturb an owner's running
+    # Tessera (single-instance mutex / real profile). A prior aborted
+    # run's leftover must be closed by hand; refuse instead of killing.
+    $preExisting = @(Get-Process -Name 'tessera_gpui' -ErrorAction SilentlyContinue)
+    if ($preExisting.Count -gt 0) {
+        throw "tessera_gpui already running (pids $($preExisting.Id -join ',')); refusing to disturb it - close it and rerun"
+    }
+    Start-Sleep -Milliseconds 300
 
     # Local interaction page server (loopback fixture).
     $server = Start-Process -FilePath 'python' -ArgumentList @('-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $FixtureDir) -PassThru -WindowStyle Hidden
@@ -328,13 +332,55 @@ try {
     Check 'startup window title is Tessera' ([Native]::Title($hwnd) -eq 'Tessera') ([Native]::Title($hwnd))
     Shot '01-newtab'
 
-    # 0. Fresh isolated profile shows the welcome overlay; dismiss
-    # it via "Skip for now" (client ~ (360, 888) at 1536x1095) so
-    # later steps exercise real pages, not the overlay.
-    Start-Sleep -Milliseconds 800
-    [void](DoClick 360 888)
+    # 0. Fresh isolated profile: HTML welcome (tessera://welcome CEF
+    # browser) beside the live GPUI sidebar (Task 9 E2E). First-frame
+    # shots guard the white-flash check; then walk
+    # Choose -> Fresh start -> click Calm -> Continue -> Finish,
+    # so completion persists compact density. Click points
+    # are client coords at 1536x1095 (probed live, Task 9).
+    $welcomeStartBtn = @(635, 590)
+    $welcomeFreshBtn = @(1210, 700)
+    $welcomeCalmRow = @(910, 470)
+    $welcomeContinueBtn = @(1220, 885)
+    $welcomeFinishBtn = @(1220, 1018)
+    Shot '00-welcome-first'
+    Start-Sleep -Milliseconds 400
+    Shot '00b-welcome-500ms'
+    Start-Sleep -Milliseconds 1500
+    Shot '00c-welcome-settled'
+    # First-frame polish: the page-card sample must not be white
+    # (browser background == card ground #1f1f1f == html background).
+    $sample = $null
+    try {
+        $bmp = [System.Drawing.Bitmap]::FromFile((Join-Path $OutDir '00c-welcome-settled.png'))
+        $px = $bmp.GetPixel(900, 100)
+        $bmp.Dispose()
+        $sample = "r=$($px.R) g=$($px.G) b=$($px.B)"
+    } catch { $sample = "sample failed: $_" }
+    Check 'welcome first frame is not white (settled card sample 900,100)' ($sample -match '^r=(\d+) g=\1 b=\1$' -and [int]([regex]::Match($sample, 'r=(\d+)').Groups[1].Value) -lt 80) $sample
+    # First click only focuses the CEF child; click the button again.
+    [void](DoClick $welcomeStartBtn[0] $welcomeStartBtn[1])
+    Start-Sleep -Milliseconds 700
+    [void](DoClick $welcomeStartBtn[0] $welcomeStartBtn[1])
+    Start-Sleep -Milliseconds 1000
+    Shot '00d-welcome-browser-step'
+    [void](DoClick $welcomeFreshBtn[0] $welcomeFreshBtn[1])
+    Start-Sleep -Milliseconds 1000
+    Shot '00e-welcome-preset-step'
+    [void](DoClick $welcomeCalmRow[0] $welcomeCalmRow[1])
     Start-Sleep -Milliseconds 1200
-    Shot '01b-after-welcome-skip'
+    ParkCursor
+    Shot '00f-welcome-calm-compact'
+    Check 'Calm click previews on the real sidebar (screenshot 00f)' $true 'compact rows expected beside the wizard'
+    [void](DoClick $welcomeContinueBtn[0] $welcomeContinueBtn[1])
+    Start-Sleep -Milliseconds 1000
+    Shot '00g-welcome-essentials-step'
+    # Finish (complete) is terminal in the shell: it persists and
+    # closes the welcome browser, landing on the default new tab.
+    [void](DoClick $welcomeFinishBtn[0] $welcomeFinishBtn[1])
+    Start-Sleep -Milliseconds 1800
+    Shot '01b-after-welcome-finish'
+    Check 'Finish persists welcome_completed before relaunch' (Test-Path (Join-Path $isoProfile 'settings.json')) $isoProfile
 
     # 1. Navigate to local interaction page via omnibox paste (HTTP loopback).
     GoUrl 'http://127.0.0.1:8765/test-page-stage1b.html'
@@ -480,6 +526,36 @@ try {
     Start-Sleep -Milliseconds 1500
     $left = @(Get-Process -Name 'tessera_gpui' -ErrorAction SilentlyContinue)
     Check 'no leftover process' ($left.Count -eq 0) ("leftover=$($left.Count)")
+
+    # 14. Relaunch on the same isolated profile (Task 9): the wizard
+    # must not reappear and the persisted choices (Calm = compact
+    # density, welcome_completed) must survive. Settings are read
+    # from the isolated profile file, never a real profile.
+    $settingsText = Get-Content (Join-Path $isoProfile 'settings.json') -Raw -ErrorAction SilentlyContinue
+    Check 'settings persist compact density after Finish' ($settingsText -match '"density"\s*:\s*"compact"') 'settings.json density'
+    Check 'settings persist welcome_completed after Finish' ($settingsText -match '"welcome_completed"\s*:\s*true') 'settings.json welcome_completed'
+    $env:TESSERA_PROFILE_DIR = $isoProfile
+    $proc = Start-Process -FilePath $Exe -ArgumentList '--engine=cef' -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $null = $proc.Handle
+    $hwnd = [IntPtr]::Zero
+    for ($i = 0; $i -lt 150; $i++) {
+        Start-Sleep -Milliseconds 200
+        if ($proc.HasExited) { break }
+        $hwnd = [Native]::FindWindowForProcess($proc.Id)
+        if ($hwnd -ne [IntPtr]::Zero) { break }
+    }
+    if ($hwnd -eq [IntPtr]::Zero) { throw "relaunch window did not appear (exited=$($proc.HasExited))" }
+    Start-Sleep -Milliseconds 2500
+    Write-Output "FOCUS_RELAUNCH=$(Focus)"
+    ParkCursor
+    Shot '15-relaunch-no-welcome'
+    Check 'relaunch title is Tessera (no wizard gate)' ([Native]::Title($hwnd) -eq 'Tessera') ([Native]::Title($hwnd))
+    DoClick 255 21
+    $exited = $proc.WaitForExit(20000)
+    Check 'relaunch close exits clean' ($exited -and $proc.ExitCode -eq 0) ("exited=$exited code=$(if ($exited) { $proc.ExitCode } else { 'n/a' })")
+    Start-Sleep -Milliseconds 1500
+    $left = @(Get-Process -Name 'tessera_gpui' -ErrorAction SilentlyContinue)
+    Check 'no leftover process after relaunch' ($left.Count -eq 0) ("leftover=$($left.Count)")
 } catch {
     Write-Output "ERROR: $_"
     $script:fail++

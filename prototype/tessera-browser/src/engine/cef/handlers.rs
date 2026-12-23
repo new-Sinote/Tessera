@@ -119,6 +119,15 @@ pub(crate) fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Ve
 /// prefers CEF `as_png`, then `as_bitmap` (RGBA, possibly
 /// post-multiplied alpha) re-encoded. Returns `None` when neither
 /// yields usable pixels.
+/// Keep only the bytes a CEF binary read actually returned: the
+/// buffer is sized from `size()` up front, so a short read would
+/// otherwise leave trailing zeroes masquerading as image data
+/// (Task 9 carried minor). A read count past the buffer is clamped.
+fn truncate_to_read(mut bytes: Vec<u8>, read: usize) -> Vec<u8> {
+    bytes.truncate(read.min(bytes.len()));
+    bytes
+}
+
 fn favicon_png_bytes(image: &mut Image, probe: bool, host: &str) -> Option<Vec<u8>> {
     let (mut actual, mut pw, mut ph) = (0.0f32, 0i32, 0i32);
     let _ = image.representation_info(1.0, Some(&mut actual), Some(&mut pw), Some(&mut ph));
@@ -132,8 +141,12 @@ fn favicon_png_bytes(image: &mut Image, probe: bool, host: &str) -> Option<Vec<u
             // the buffer from `size()` before reading (live-probed:
             // empty-Vec reads returned 0).
             let mut bytes = vec![0u8; binary.size()];
-            if binary.data(Some(&mut bytes), 0) != 0 && icon_png_within_cap(&bytes) {
-                return Some(bytes);
+            let read = binary.data(Some(&mut bytes), 0);
+            if read != 0 {
+                let bytes = truncate_to_read(bytes, read);
+                if icon_png_within_cap(&bytes) {
+                    return Some(bytes);
+                }
             }
         }
     }
@@ -161,6 +174,7 @@ fn favicon_png_bytes(image: &mut Image, probe: bool, host: &str) -> Option<Vec<u
         if read == 0 || ow <= 0 || oh <= 0 {
             continue;
         }
+        let mut rgba = truncate_to_read(rgba, read);
         // Post-multiplied -> straight alpha (guard zero alpha).
         let mut at = 0usize;
         while at + 4 <= rgba.len() {
@@ -189,7 +203,16 @@ fn favicon_png_bytes(image: &mut Image, probe: bool, host: &str) -> Option<Vec<u
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_png_rgba, png_crc};
+    use super::{encode_png_rgba, png_crc, truncate_to_read};
+
+    #[test]
+    fn truncate_to_read_keeps_only_returned_count() {
+        // Task 9 carried minor: a CEF binary read may return fewer
+        // bytes than the sized buffer; trailing zeroes are not data.
+        assert_eq!(truncate_to_read(vec![1, 2, 3, 0, 0], 3), vec![1, 2, 3]);
+        assert_eq!(truncate_to_read(vec![1, 2], 99), vec![1, 2]);
+        assert!(truncate_to_read(vec![1, 2], 0).is_empty());
+    }
 
     #[test]
     fn png_encoder_emits_valid_signature_and_chunks() {
@@ -370,7 +393,12 @@ wrap_download_image_callback! {
             };
             // Size first: the wrapper passes NULL for an empty Vec.
             let mut bytes = vec![0u8; binary.size()];
-            if binary.data(Some(&mut bytes), 0) == 0 || bytes.is_empty() {
+            let read = binary.data(Some(&mut bytes), 0);
+            if read == 0 {
+                return;
+            }
+            let bytes = truncate_to_read(bytes, read);
+            if bytes.is_empty() {
                 return;
             }
             if !icon_png_within_cap(&bytes) {
@@ -398,6 +426,7 @@ wrap_download_image_callback! {
 wrap_download_image_callback! {
     pub(super) struct CefWelcomeFaviconCallback {
         host: String,
+        generation: u64,
         state: Arc<CefState>,
     }
 
@@ -455,7 +484,8 @@ wrap_download_image_callback! {
                     }
                 }
             }
-            self.state.finish_welcome_favicon_fetch(&self.host);
+            self.state
+                .finish_welcome_favicon_fetch(&self.host, self.generation);
         }
     }
 }

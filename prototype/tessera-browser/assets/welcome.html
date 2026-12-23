@@ -8,7 +8,8 @@
      prototype/tessera-gpui/src/theme.rs. No sidebar in this file: the real
      GPUI sidebar sits beside this page in the app.
      Fonts: subset SF Pro WOFF2 via @font-face (Display/Text Regular+Medium,
-     Mono Regular+Medium); system-font fallback until subsets are bundled.
+     Mono Regular+Medium), generated dev-time by
+     scripts/subset-welcome-fonts.py; system fonts remain the fallback stack.
      Favicons: bundled starter bytes are served locally at
      /favicon/<host>; custom hosts are fetched by the host via CEF from
      the site itself and served locally at the same route (never a
@@ -120,6 +121,7 @@
   }
   *, *::before, *::after { box-sizing: border-box; }
   .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  html { background: var(--card); }
   html, body { margin: 0; height: 100%; }
   body {
     background: var(--canvas);

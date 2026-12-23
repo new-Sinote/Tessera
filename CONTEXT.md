@@ -7,15 +7,16 @@ disagree, current code and Git win.
 
 ## Snapshot
 
-- Date basis: 2026-12-22.
+- Date basis: 2026-12-23.
 - Working branch: `agent/overnight-2026-12-20`.
 - `main` is at `2354711` (unchanged). The agent branch carries the
   overnight queue slices A–D committed and pushed.
-- Last full Rust gate: browser 213/213, GPUI 102/102 (Slices A–G +
-  final-audit fixes + profile override, 2026-12-22), fmt/clippy
-  clean, plain + sandbox release builds and bundle assembly passed;
-  in-repo E2E harness 21/21 live on an isolated profile. Rerun the
-  gate before citing counts after the next code change.
+- Last full Rust gate: browser 287/287, GPUI 121/121 (welcome-HTML
+  Tasks 1–9, 2026-12-23), fmt/clippy clean, plain + sandbox release
+  builds and bundle assembly passed; in-repo E2E harness 29/29 live
+  on an isolated profile (includes the fresh-profile HTML welcome
+  scenario + relaunch persistence). Rerun the gate before citing
+  counts after the next code change.
 - Two untracked research files may exist locally
   (`docs/research/GUI_FRAMEWORK_COMPARISON.md`,
   `docs/research/PAINT_PATH_COMPARISON.md`); they are not part of the
@@ -138,6 +139,39 @@ Build a calm, fast, private Windows desktop browser in Rust:
 - First-run welcome offers existence-only installed-browser detection and
   preset/origin starting points. It reads no browser profiles and performs no
   network requests. Skip writes nothing; existing installs migrate silently.
+- Welcome HTML architecture (Tasks 1–9): the wizard is served at
+  `tessera://welcome` by the engine scheme handler
+  (`engine/cef/scheme.rs`) in a dedicated CEF browser beside the live
+  GPUI sidebar — not a session tab. Page actions
+  (`/action/<event>`) pass three gates (welcome-browser main frame on
+  the exact document, pure core validator, GET-only) and queue into
+  `SharedState`; preview candidates mutate memory only and persist
+  solely through `SettingsStore::apply_and_persist` on Complete.
+  Essentials pin/unpin create real pinned tabs; custom-host favicons
+  are fetched via CEF `download_image` on the welcome browser,
+  cached memory-only, served at `/favicon/<host>`, and pushed to the
+  page with `execute_javascript`. Served fonts are Latin WOFF2
+  subsets (Display/Text/Mono Regular+Medium, 101,908 B total;
+  Display/Text 80,308 B) generated dev-time by
+  `scripts/subset-welcome-fonts.py` from the mockup OTFs — the full
+  OTFs are not shipped; SF Pro distribution licensing remains an
+  owner decision. First frame: welcome `BrowserSettings`
+  background `0xFF1F1F1F` == `--card: #1f1f1f` == HTML `html`
+  background (live pixel sample 31,31,31, no white frame).
+  **Fallback decision (Task 9): keep the GPUI welcome overlay**
+  (`shell/welcome.rs::render_welcome_page`) behind the load-failure
+  event. The happy path is live-proven end-to-end (renders beside
+  the sidebar, Calm compacts real sidebar rows 36px→28px, Finish
+  persists `welcome_completed` + compact density, relaunch keeps
+  both, clean exit 0, no orphans; favicon `execute_javascript`
+  push proven live: 404 → download 200 → cached → push → re-request
+  200). Kept because (a) the import-preview push *payload* is still
+  not live-exercised — the HTML page's detected-browser list is
+  never populated by the host (`DETECTED` stays empty in the page),
+  so the import steps are unreachable in the CEF flow today, and
+  (b) the overlay is the only no-blank-pane degrade path when the
+  welcome browser fails to load. Revisit removal once the import
+  path is live-proven in the page.
 - Settings includes Appearance, Performance, Privacy, Features, Spaces,
   Extensions, Engine, and About.
 - Feature Catalog exposes the registry-backed features with honest badges for
@@ -185,7 +219,8 @@ Build a calm, fast, private Windows desktop browser in Rust:
 - `prototype/tessera-browser/src/engine/mod.rs` — CEF-only engine facade.
 - `prototype/tessera-browser/src/engine/cef.rs` and `engine/cef/` — CEF FFI,
   contexts, creation, requests, downloads, dialogs, popups, permissions,
-  tasks, and shutdown.
+  tasks, shutdown, and the `tessera://welcome` scheme handler
+  (`engine/cef/scheme.rs`) with its dedicated welcome browser.
 - `prototype/tessera-browser/src/engine/geometry.rs` — pure letterbox helper.
 - `prototype/tessera-browser/src/platform/` — paths, single instance, DLL
   hardening, job object, profile ACL, session watch, accessibility helpers,
@@ -270,6 +305,12 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
   one temp dir); fresh-profile first paint is screenshot-verified.
 - Cosmetic filtering has no selector engine (Shields layer honestly
   reported as not implemented; no toggle).
+- HTML welcome import path: the page's detected-browser list is not
+  populated by the host yet, so import preview/confirm is unreachable
+  in the CEF welcome flow (GPUI fallback detector still works on its
+  own path); the import-preview `execute_javascript` transport is
+  proven live via the favicon push, but the payload itself is only
+  unit-tested today.
 - Glance/peek is not implemented.
 - Developer tools are environment-gated and the live DevTools window is
   unproven because the CEF distribution lacks `devtools_resources.pak`;

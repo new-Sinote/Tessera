@@ -85,8 +85,8 @@ wrap_task! {
     // Welcome Essentials (Task 5): fetch a custom host's own
     // /favicon.ico through CEF's image downloader on the welcome
     // browser (its request context), never a third-party favicon API.
-    // `host` was validated + normalized by
-    // `CefEngine::fetch_welcome_favicon` before this task was posted.
+    // The host is re-validated + normalized at task entry (Task 9
+    // carried minor), so this task never trusts its caller.
     pub(super) struct FetchWelcomeFaviconTask {
         host: String,
         state: Arc<CefState>,
@@ -95,36 +95,43 @@ wrap_task! {
     impl Task {
         fn execute(&self) {
             let probe = super::scheme::scheme_probe_enabled();
-            if super::scheme::starter_favicon(&self.host).is_some() {
+            let Some(host) = super::scheme::normalized_favicon_host(&self.host) else {
                 if probe {
-                    eprintln!("SCHEME_PROBE welcome favicon starter host={}", self.host);
+                    eprintln!("SCHEME_PROBE welcome favicon invalid host rejected at task entry");
+                }
+                return;
+            };
+            if super::scheme::starter_favicon(&host).is_some() {
+                if probe {
+                    eprintln!("SCHEME_PROBE welcome favicon starter host={host}");
                 }
                 return;
             }
-            if !self.state.begin_welcome_favicon_fetch(&self.host) {
+            let Some(generation) = self.state.begin_welcome_favicon_fetch(&host) else {
                 if probe {
-                    eprintln!("SCHEME_PROBE welcome favicon deduped host={}", self.host);
+                    eprintln!("SCHEME_PROBE welcome favicon deduped host={host}");
                 }
                 return;
-            }
+            };
             let browser = BROWSERS.with(|browsers| {
                 browsers.borrow().get(&WELCOME_TAB_ID).cloned()
             });
             let Some(browser_host) = browser.and_then(|browser| browser.host()) else {
                 if probe {
-                    eprintln!("SCHEME_PROBE welcome favicon no-welcome-browser host={}", self.host);
+                    eprintln!("SCHEME_PROBE welcome favicon no-welcome-browser host={host}");
                 }
-                self.state.finish_welcome_favicon_fetch(&self.host);
+                self.state.finish_welcome_favicon_fetch(&host, generation);
                 return;
             };
-            let url = format!("https://{}/favicon.ico", self.host);
+            let url = format!("https://{host}/favicon.ico");
             let mut callback =
                 super::handlers::CefWelcomeFaviconCallback::new(
-                    self.host.clone(),
+                    host.clone(),
+                    generation,
                     Arc::clone(&self.state),
                 );
             if probe {
-                eprintln!("SCHEME_PROBE welcome favicon download host={} url={url}", self.host);
+                eprintln!("SCHEME_PROBE welcome favicon download host={host} url={url}");
             }
             browser_host.download_image(
                 Some(&CefString::from(url.as_str())),

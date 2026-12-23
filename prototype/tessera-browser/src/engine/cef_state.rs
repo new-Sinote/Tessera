@@ -229,7 +229,9 @@ pub(crate) struct CefState {
     pub(crate) welcome_favicons: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     /// Hosts with a CEF `download_image` fetch currently in flight
     /// (dedupes repeated adds; cleared by the fetch callback).
-    pub(crate) welcome_favicon_inflight: Mutex<std::collections::HashSet<String>>,
+    /// Maps host -> generation token of the claiming fetch, so a
+    /// stale callback can only release its own slot (Task 9).
+    pub(crate) welcome_favicon_inflight: Mutex<std::collections::HashMap<String, u64>>,
     /// Shell waker published by the engine at construction (before CEF
     /// init registers the scheme factory), so factory-created actions
     /// can wake the shell. `None` only in preflight helper states that
@@ -254,7 +256,7 @@ impl Default for CefState {
             welcome_browser_id: AtomicI32::new(0),
             welcome_actions: Mutex::new(std::collections::VecDeque::new()),
             welcome_favicons: Mutex::new(std::collections::HashMap::new()),
-            welcome_favicon_inflight: Mutex::new(std::collections::HashSet::new()),
+            welcome_favicon_inflight: Mutex::new(std::collections::HashMap::new()),
             waker: Mutex::new(None),
         }
     }
@@ -321,24 +323,35 @@ impl CefState {
         true
     }
 
-    /// Claim the in-flight slot for `host`. Returns `false` when the
-    /// host is already cached or a fetch is already running for it.
-    pub(crate) fn begin_welcome_favicon_fetch(&self, host: &str) -> bool {
+    /// Claim the in-flight slot for `host`, returning its generation
+    /// token. Returns `None` when the host is already cached or a
+    /// fetch is already running for it.
+    pub(crate) fn begin_welcome_favicon_fetch(&self, host: &str) -> Option<u64> {
+        use std::sync::atomic::Ordering;
         if self.welcome_favicon(host).is_some() {
-            return false;
+            return None;
         }
         let mut inflight = lock(&self.welcome_favicon_inflight);
-        if inflight.contains(host) {
-            return false;
+        if inflight.contains_key(host) {
+            return None;
         }
-        inflight.insert(host.to_owned());
-        true
+        let generation = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        inflight.insert(host.to_owned(), generation);
+        Some(generation)
     }
 
-    /// Release the in-flight slot for `host` (fetch finished or failed,
-    /// so a later add may retry).
-    pub(crate) fn finish_welcome_favicon_fetch(&self, host: &str) {
-        lock(&self.welcome_favicon_inflight).remove(host);
+    /// Release the in-flight slot for `host` only when `generation`
+    /// is the current claim, so a stale callback cannot release a
+    /// newer fetch's slot (fetch finished or failed, so a later add
+    /// may retry). Returns whether the slot was released.
+    pub(crate) fn finish_welcome_favicon_fetch(&self, host: &str, generation: u64) -> bool {
+        let mut inflight = lock(&self.welcome_favicon_inflight);
+        if inflight.get(host) == Some(&generation) {
+            inflight.remove(host);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -383,19 +396,25 @@ mod tests {
     #[test]
     fn welcome_favicon_cache_bounds_and_inflight_dedup() {
         let state = CefState::default();
-        assert!(state.begin_welcome_favicon_fetch("news.ycombinator.com"));
+        let generation = state
+            .begin_welcome_favicon_fetch("news.ycombinator.com")
+            .expect("first fetch claims the slot");
         assert!(
-            !state.begin_welcome_favicon_fetch("news.ycombinator.com"),
+            state
+                .begin_welcome_favicon_fetch("news.ycombinator.com")
+                .is_none(),
             "second fetch while in flight is deduped"
         );
         assert!(state.cache_welcome_favicon("news.ycombinator.com", vec![1, 2, 3]));
-        state.finish_welcome_favicon_fetch("news.ycombinator.com");
+        assert!(state.finish_welcome_favicon_fetch("news.ycombinator.com", generation));
         assert_eq!(
             state.welcome_favicon("news.ycombinator.com"),
             Some(vec![1, 2, 3])
         );
         assert!(
-            !state.begin_welcome_favicon_fetch("news.ycombinator.com"),
+            state
+                .begin_welcome_favicon_fetch("news.ycombinator.com")
+                .is_none(),
             "cached host needs no fetch"
         );
         // Bound: past the cap new hosts are refused; existing may refresh.
@@ -409,6 +428,40 @@ mod tests {
             "existing host may refresh its bytes"
         );
         assert_eq!(state.welcome_favicon("h0.example.com"), Some(vec![2]));
+    }
+
+    #[test]
+    fn welcome_favicon_inflight_slot_releases_only_for_its_generation() {
+        // Task 9 carried minor: a stale fetch callback must not
+        // release a newer fetch's in-flight slot for the same host.
+        let state = CefState::default();
+        let first = state
+            .begin_welcome_favicon_fetch("news.ycombinator.com")
+            .expect("first fetch claims the slot");
+        assert!(
+            state
+                .begin_welcome_favicon_fetch("news.ycombinator.com")
+                .is_none(),
+            "second fetch while in flight is deduped"
+        );
+        assert!(
+            !state.finish_welcome_favicon_fetch("news.ycombinator.com", first + 999),
+            "a foreign generation must not release the slot"
+        );
+        assert!(
+            state
+                .begin_welcome_favicon_fetch("news.ycombinator.com")
+                .is_none(),
+            "slot still held after foreign finish"
+        );
+        assert!(
+            state.finish_welcome_favicon_fetch("news.ycombinator.com", first),
+            "owning generation releases the slot"
+        );
+        let second = state
+            .begin_welcome_favicon_fetch("news.ycombinator.com")
+            .expect("slot free after owner finish");
+        assert_ne!(second, first, "each claim is a fresh generation");
     }
 
     #[test]
