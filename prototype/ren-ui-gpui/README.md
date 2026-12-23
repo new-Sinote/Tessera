@@ -49,6 +49,13 @@ semantics. All Servo, egui, glow and texture/blit code was removed.
 - **Text editing is a small local field editor** (typing, Backspace/Delete,
   Left/Right/Home/End, Enter, Escape). It is not a full IME/selection text
   editor; click places the caret at the end.
+- **Window backdrop (Acrylic).** The window opens on the OS Acrylic backdrop
+  (`WindowBackgroundAppearance::Blurred`, like shipping Tessera) so the
+  translucent sidebar/card glass blurs whatever is behind it; `TESSERA_BACKDROP=opaque|mica|mica-alt`
+  switches modes for comparison. In glass mode nothing paints the full-window
+  ground (the backdrop shows through); opaque mode keeps Ren's painted
+  gradient ground. Over a bright wallpaper the dark sidebar text loses
+  contrast in glass mode — same as shipping Tessera; use `=opaque` for solid.
 - **Window controls** use native Windows `WindowControlArea` hitboxes (24 px
   wide inside the width-capped sidebar header) over an overlay, plus a native
   drag strip for the empty header span between the button groups. Manual

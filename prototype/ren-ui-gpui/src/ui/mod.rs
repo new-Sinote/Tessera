@@ -132,7 +132,12 @@ fn draw_frame(
     let palette = painter.palette;
     layout.screen = screen;
     layout.screen = screen;
-    theme::paint_background(painter.window, screen.to_bounds(), &palette);
+    // Opaque mode keeps Ren's painted gradient ground. In glass mode nothing
+    // is painted here: the OS Acrylic backdrop shows through, exactly like
+    // shipping Tessera's clear root.
+    if !theme::is_glass_active() {
+        theme::paint_background(painter.window, screen.to_bounds(), &palette);
+    }
 
     let compact = state.settings.compact_mode;
     let card = card_rect(screen, compact);
@@ -255,6 +260,14 @@ const PAGE_RULE: Color32 = Color32::from_rgb(0xDD, 0xDD, 0xE3);
 
 fn draw_card(painter: &mut Painter, state: &AppState, card: UiRect, animating: &mut bool) {
     let palette = painter.palette;
+    // Card glass over the OS backdrop (page paints over it below).
+    if theme::is_glass_active() {
+        painter.rect(
+            card,
+            f32::from(CARD_RADIUS),
+            theme::rgba_u32(theme::BG_CARD_GLASS),
+        );
+    }
     painter.shadow(card, f32::from(CARD_RADIUS), 70);
     painter.register(
         HitRegion::new(card)

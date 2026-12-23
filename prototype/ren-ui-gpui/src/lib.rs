@@ -13,8 +13,27 @@
 pub mod model;
 pub mod ui;
 
-use gpui::{point, px, size, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui::{
+    point, px, size, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions,
+};
 use gpui_kit::{AppContext, TaskExt};
+
+/// Dev switch for comparing backdrops (parity with shipping Tessera):
+/// `TESSERA_BACKDROP=opaque|mica|mica-alt`. The default is Acrylic
+/// (`Blurred`), the OS backdrop showing through the translucent sidebar.
+pub fn backdrop_from_env() -> WindowBackgroundAppearance {
+    backdrop_from_value(std::env::var("TESSERA_BACKDROP").ok().as_deref())
+}
+
+fn backdrop_from_value(value: Option<&str>) -> WindowBackgroundAppearance {
+    match value {
+        Some("opaque") => WindowBackgroundAppearance::Opaque,
+        Some("mica") => WindowBackgroundAppearance::MicaBackdrop,
+        Some("mica-alt") => WindowBackgroundAppearance::MicaAltBackdrop,
+        _ => WindowBackgroundAppearance::Blurred,
+    }
+}
 
 /// Opens the prototype window and runs the GPUI application loop.
 pub fn run() {
@@ -37,10 +56,48 @@ pub fn run() {
                 }),
                 ..Default::default()
             };
+
+            // The window opens on a real OS backdrop (Acrylic by default,
+            // like shipping Tessera) unless the env switch asks otherwise.
+            let backdrop = backdrop_from_env();
+            ui::theme::set_glass_active(!matches!(backdrop, WindowBackgroundAppearance::Opaque));
+            let options = WindowOptions {
+                window_background: backdrop,
+                ..options
+            };
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| ui::RenApp::new(window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_switch_defaults_to_acrylic() {
+        assert_eq!(
+            backdrop_from_value(None),
+            WindowBackgroundAppearance::Blurred
+        );
+        assert_eq!(
+            backdrop_from_value(Some("opaque")),
+            WindowBackgroundAppearance::Opaque
+        );
+        assert_eq!(
+            backdrop_from_value(Some("mica")),
+            WindowBackgroundAppearance::MicaBackdrop
+        );
+        assert_eq!(
+            backdrop_from_value(Some("mica-alt")),
+            WindowBackgroundAppearance::MicaAltBackdrop
+        );
+        assert_eq!(
+            backdrop_from_value(Some("anything-else")),
+            WindowBackgroundAppearance::Blurred
+        );
+    }
 }

@@ -103,6 +103,10 @@ pub const RADIUS_PANEL: f32 = 12.0;
 pub const BG_SIDEBAR_OPAQUE: u32 = 0x131313FF;
 /// Translucent dark glass used by the flush sidebar over the workspace ground.
 pub const BG_SIDEBAR_GLASS: u32 = 0x24271D5C;
+/// Opaque dark page-card fallback (opaque backdrop mode).
+pub const BG_CARD_OPAQUE: u32 = 0x1F1F1FFF;
+/// Translucent page-card glass over the OS backdrop.
+pub const BG_CARD_GLASS: u32 = 0xFFFFFF1A;
 /// Search / URL pill surface.
 pub const SURFACE_URLBAR: u32 = 0xFFFFFF1D;
 /// Inactive Essentials tile surface.
@@ -131,6 +135,8 @@ pub const SPACE_AMBER: u32 = 0xFF9F0AFF;
 pub const SPACE_TEAL: u32 = 0x30D158FF;
 /// Space dot: Violet.
 pub const SPACE_VIOLET: u32 = 0x5E5CE6FF;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Straight-alpha RGBA8 colour matching egui's `Color32` channel layout.
 ///
@@ -295,16 +301,39 @@ pub fn scale_alpha(color: Color32, factor: f32) -> Color32 {
 /// Sidebar ground for the workspace at `space_index`.
 ///
 /// The flush sidebar uses the translucent dark glass token with 6% Space
-/// tint (as in Tessera's measured glass composite). The floating compact
-/// panel is opaque (the opaque fallback token, still tinted 6%) so the
-/// page card behind it cannot wash out the text.
+/// tint (as in Tessera's measured glass composite) while an OS backdrop is
+/// active; opaque mode and the floating compact panel use the opaque token
+/// (still tinted 6%) so nothing behind can wash out the text.
 pub fn sidebar_ground(space_index: usize, compact: bool) -> Color32 {
-    let base = if compact {
+    let base = if compact || !is_glass_active() {
         rgba_u32(BG_SIDEBAR_OPAQUE)
     } else {
         rgba_u32(BG_SIDEBAR_GLASS)
     };
     mix_rgb(base, space_dot_color(space_index), 6)
+}
+
+static GLASS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether an OS backdrop (Acrylic/Mica) shows through the window.
+pub fn set_glass_active(on: bool) {
+    GLASS_ACTIVE.store(on, Ordering::Relaxed);
+}
+
+/// Whether an OS backdrop is active. Set once at startup in `lib.rs`
+/// before the first render; the default is glass (Acrylic) on.
+pub fn is_glass_active() -> bool {
+    GLASS_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Window/page ground: clear (backdrop shows through) in glass mode,
+/// otherwise the opaque themed card token.
+pub fn page_ground() -> Color32 {
+    if is_glass_active() {
+        Color32::TRANSPARENT
+    } else {
+        rgba_u32(BG_CARD_OPAQUE)
+    }
 }
 
 /// Workspace palette derived from a hue.
@@ -817,6 +846,7 @@ mod tests {
 
     #[test]
     fn space_tint_mixes_six_percent_and_preserves_alpha() {
+        set_glass_active(true);
         // 0x24271D mixed 6% toward amber 0xFF9F0A (floor rounding):
         // r = (36*94 + 255*6)/100 = 49, g = (39*94 + 159*6)/100 = 46,
         // b = (29*94 + 10*6)/100 = 27.
@@ -836,5 +866,13 @@ mod tests {
         assert_eq!(clamped, Color32::from_rgba(255, 255, 255, 128));
         assert_eq!(sidebar_ground(1, false).a, 0x5C);
         assert_ne!(sidebar_ground(1, false), sidebar_ground(2, false));
+
+        // Opaque mode: flush ground falls back to the opaque token even
+        // without the compact panel, and the page ground is solid.
+        set_glass_active(false);
+        assert_eq!(sidebar_ground(0, false).a, 0xFF);
+        assert_eq!(page_ground(), rgba_u32(BG_CARD_OPAQUE));
+        set_glass_active(true);
+        assert_eq!(page_ground(), Color32::TRANSPARENT);
     }
 }
