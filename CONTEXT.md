@@ -184,10 +184,12 @@ Build a calm, fast, private Windows desktop browser in Rust:
 - Drag/double-click/snap-layout live interaction and taskbar icon visuals
   for the borderless window were screenshot-verified once (opaque backdrop,
   sidebar visible); sidebar-hidden strip, maximized clipping, snap popup,
-  and mica/mica-alt contrast remain follow-up live checks.
+  and mica/mica-alt contrast remain follow-up live checks. (Drag-over
+  highlight on footer dots shipped with `drag_over::<DraggedTab>` in
+  `shell/sidebar.rs:818,857`; pixel-proven in an isolated live run —
+  sampled `#2B2B2B` vs ground on the hovered dot.)
 - Cosmetic filtering (no selector engine; Shields layer reported as
   not implemented, no toggle offered).
-- Drag-over highlight on footer dots while filing a tab (drop works).
 - Horizontal tab bar and Glance/peek.
 - In-page autofill UI/capture, WebAuthn/passkeys, extensions, Widevine,
   multi-window, installer/updater, screen-reader page tree, and AI features.
@@ -300,9 +302,10 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
 - Borderless window follow-ups: sidebar-hidden CEF top-Y offset, maximized
   clipping, snap-popup behavior, and mica/mica-alt contrast need live
   checks; bundle exe icon remains CEF bootstrap's.
-- Drag-to-file has no drag-over dot highlight yet (drop still files).
-  Isolated live checks use `TESSERA_PROFILE_DIR` (DB + CEF cache under
-  one temp dir); fresh-profile first paint is screenshot-verified.
+- Drag-to-file dots highlight on drag-over (`drag_over::<DraggedTab>` in
+  `shell/sidebar.rs:818,857`; live pixel-proven). Isolated live checks use
+  `TESSERA_PROFILE_DIR` (DB + CEF cache under one temp dir); fresh-profile
+  first paint is screenshot-verified.
 - Cosmetic filtering has no selector engine (Shields layer honestly
   reported as not implemented; no toggle).
 - HTML welcome import path: the page's detected-browser list is not

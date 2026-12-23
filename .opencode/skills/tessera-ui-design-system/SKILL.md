@@ -87,9 +87,11 @@ to new work.
   inactive tabs use muted text and hover surface. Pinned tabs appear as
   Essentials tiles and pinned rows; discarded tabs should be visually quiet
   without fake memory numbers.
-- Spaces: current shipped model still seeds Studio/Research/Personal and
-  supports create/rename/delete. The planned zero-workspace model is not
-  implemented yet—do not copy its future behavior into shipped UI copy.
+- Spaces: shipped model starts fresh profiles at zero named workspaces
+  (built-in unnamed default area; named Spaces created on demand via `+`,
+  persisted `legacy_global` Studio keeps `""` for existing profiles) and
+  supports create/rename/delete. Do not copy planned/future behavior into
+  shipped UI copy.
 - Omnibox: select-all replacement, paste-and-go, Esc restore, ranked
   suggestions, and disabled-feature discovery. Private tabs suppress stored
   suggestions and must not leak into persistent UI state.
