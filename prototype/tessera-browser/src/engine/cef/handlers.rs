@@ -30,7 +30,10 @@ use super::context_menu::{begin_context_menu, context_probe_enabled, userfree_to
 use super::dialogs::{dialog_probe_enabled, CefJsDialogHandler};
 use super::downloads::CefDownloadHandler;
 use super::lifespan::CefLifeSpanHandler;
-use super::network::{block_fingerprinting_enabled, FINGERPRINT_REDUCTION_SCRIPT};
+use super::network::{
+    adblock_enabled, block_fingerprinting_enabled, cosmetic_css_injection_script,
+    cosmetic_injection_allowed, cosmetic_stylesheet, FINGERPRINT_REDUCTION_SCRIPT,
+};
 use super::permission::{refresh_tab_suspension, CefPermissionHandler, PermissionCallback};
 use super::request::{tab_url_matches, CefRequestHandler};
 use super::{
@@ -712,6 +715,42 @@ wrap_load_handler! {
                         None,
                         0,
                     );
+                }
+            }
+            // F4 cosmetic filtering (main frame): hostname-specific hide
+            // rules from the adblock engine as one injected stylesheet.
+            // Generichide hosts skip the generic class/id observer path
+            // entirely (engine-flagged); procedural/scriptlet rules are
+            // never executed. Private tabs use default overrides (no
+            // relaxations), welcome browser is exempt (first-party UI).
+            if !is_welcome
+                && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+            {
+                if let Some(frame) = &frame {
+                    let page_url = userfree_to_string(&frame.url());
+                    let is_private = lock_state(&self.shared).private;
+                    let override_ = if is_private {
+                        crate::core::shields::SiteShieldsOverride::default()
+                    } else {
+                        let key = crate::core::shields::shields_host_key(&page_url);
+                        let guard = crate::engine::cef_state::lock(&self.state.shields);
+                        key.and_then(|k| guard.get(&k).copied())
+                            .unwrap_or_default()
+                    };
+                    if cosmetic_injection_allowed(adblock_enabled(), is_welcome, &override_) {
+                        if let Some(engine) = self.state.adblock.loaded_engine() {
+                            let res = engine.url_cosmetic_resources(&page_url);
+                            let css = cosmetic_stylesheet(&res.hide_selectors, &res.exceptions);
+                            if !css.is_empty() {
+                                let script = cosmetic_css_injection_script(&css);
+                                frame.execute_java_script(
+                                    Some(&CefString::from(script.as_str())),
+                                    None,
+                                    0,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             let reset = {

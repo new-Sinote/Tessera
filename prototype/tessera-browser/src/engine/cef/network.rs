@@ -218,6 +218,107 @@ const Wrapped=function(cfg,...rest){cfg=cfg||{};cfg.iceTransportPolicy='relay';r
 Wrapped.prototype=OrigRTC.prototype;Object.setPrototypeOf(Wrapped,OrigRTC);Wrapped.__tessera=1;\
 window.RTCPeerConnection=Wrapped;}}catch(e){}";
 
+/// Cosmetic filtering (F4 layer): EasyList `##`/`###` hide rules are
+/// applied as one injected `<style>` at load end. Selectors come from
+/// the adblock engine's `url_cosmetic_resources` (hostname-specific +
+/// exceptions, generichide-aware). Generic class/id rules need a
+/// JS↔engine bridge this CEF binding does not expose (no V8 handler),
+/// and procedural/scriptlet rules are intentionally NOT executed
+/// (no JS-injection surface); both stay unapplied and the Shields
+/// copy says the layer is host-rules only.
+// SAFETY (style injection): selectors are list data, never page/JS
+// input — anything containing CSS/JS breakout characters (`{ } < >`,
+// quotes, backslash-semicolon tricks) is dropped here before it can
+// reach the stylesheet, and the stylesheet itself is JSON-encoded
+// into the injection script.
+pub(super) const COSMETIC_SELECTOR_MAX_LEN: usize = 512;
+
+/// True when `sel` is safe to emit into a stylesheet: non-empty,
+/// bounded length, and free of characters that could break out of a
+/// `selector{display:none!important}` rule or the surrounding script.
+fn cosmetic_selector_safe(sel: &str) -> bool {
+    !sel.is_empty()
+        && sel.len() <= COSMETIC_SELECTOR_MAX_LEN
+        && !sel.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '{' | '}' | '<' | '>' | '"' | '\'' | '`' | '\\' | ';' | '\n' | '\r'
+                )
+        })
+}
+
+/// Builds the hide stylesheet from engine hide selectors minus the
+/// per-host exceptions. Sorted + deduped for deterministic output
+/// (HashSet iteration order must never leak into injected CSS).
+pub(super) fn cosmetic_stylesheet(
+    hide: &std::collections::HashSet<String>,
+    exceptions: &std::collections::HashSet<String>,
+) -> String {
+    let mut selectors: Vec<&str> = hide
+        .iter()
+        .map(String::as_str)
+        .filter(|sel| !exceptions.contains(*sel) && cosmetic_selector_safe(sel))
+        .collect();
+    selectors.sort_unstable();
+    selectors.dedup();
+    let mut css = String::with_capacity(selectors.len() * 32);
+    for sel in selectors {
+        css.push_str(sel);
+        css.push_str("{display:none!important}");
+    }
+    css
+}
+
+/// Cosmetic injection gate: master adblock switch AND a non-welcome
+/// frame AND no per-site `allow_cosmetic_filters` relaxation. Private
+/// tabs call this with `SiteShieldsOverride::default()` (relaxations
+/// never apply there, matching the WebRTC gate).
+pub(super) fn cosmetic_injection_allowed(
+    adblock_on: bool,
+    is_welcome: bool,
+    ov: &crate::core::shields::SiteShieldsOverride,
+) -> bool {
+    adblock_on && !is_welcome && !ov.allow_cosmetic_filters
+}
+
+/// JSON-string-escape `s` for embedding in an injected script (no
+/// serde dependency needed; escapes ", \, and control chars, and
+/// neutralizes `</script`-style breakouts via `<` escaping).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Wraps a hide stylesheet in the load-end injection script: appends
+/// one `<style id="__tessera_cosmetic">` to `<head>` (idempotent —
+/// re-injection replaces the previous sheet). Starts with `try{`
+/// like every other injected script in this module.
+pub(super) fn cosmetic_css_injection_script(css: &str) -> String {
+    format!(
+        "try{{const s=document.createElement('style');s.id='__tessera_cosmetic';\
+s.textContent={};(document.head||document.documentElement).appendChild(s);}}catch(e){{}}",
+        json_escape(css)
+    )
+}
+
 fn url_host(value: &str) -> Option<String> {
     let rest = value
         .split_once("://")
@@ -594,7 +695,10 @@ wrap_resource_request_handler! {
 
 #[cfg(test)]
 mod tests {
-    use super::https_upgrade;
+    use super::{
+        cosmetic_css_injection_script, cosmetic_injection_allowed, cosmetic_stylesheet,
+        https_upgrade, trimmed_referrer,
+    };
 
     #[test]
     fn https_upgrade_skips_loopback_hosts() {
@@ -651,7 +755,6 @@ mod tests {
 
     #[test]
     fn trimmed_referrer_follows_strict_origin_rules() {
-        use super::trimmed_referrer;
         // Same-origin: full referrer kept.
         assert_eq!(
             trimmed_referrer("https://a.example/x/y?q=1", "https://a.example/z"),
@@ -669,5 +772,107 @@ mod tests {
         );
         // Unparsable inputs drop.
         assert_eq!(trimmed_referrer("not a url", "https://b.example/"), None);
+    }
+
+    #[test]
+    fn cosmetic_stylesheet_dedupes_sorts_and_respects_exceptions() {
+        use std::collections::HashSet;
+        let mut hide: HashSet<String> = HashSet::new();
+        hide.insert(".b-ad".to_owned());
+        hide.insert("#a-ad".to_owned());
+        let mut exc: HashSet<String> = HashSet::new();
+        exc.insert(".keep".to_owned());
+        let css = cosmetic_stylesheet(&hide, &exc);
+        assert_eq!(
+            css,
+            "#a-ad{display:none!important}.b-ad{display:none!important}"
+        );
+        // Exception removes a hide selector entirely.
+        exc.insert("#a-ad".to_owned());
+        assert_eq!(
+            cosmetic_stylesheet(&hide, &exc),
+            ".b-ad{display:none!important}"
+        );
+        // Empty in, empty out.
+        assert_eq!(cosmetic_stylesheet(&HashSet::new(), &HashSet::new()), "");
+    }
+
+    #[test]
+    fn cosmetic_stylesheet_skips_unsafe_selectors() {
+        use std::collections::HashSet;
+        let mut hide: HashSet<String> = HashSet::new();
+        // Breakout attempts must never reach the stylesheet/injection JS.
+        hide.insert(".x{}body{display:block".to_owned());
+        hide.insert(".ok".to_owned());
+        let css = cosmetic_stylesheet(&hide, &HashSet::new());
+        assert_eq!(css, ".ok{display:none!important}", "css: {css}");
+        assert!(!css.contains("body{display:block"));
+    }
+
+    #[test]
+    fn cosmetic_injection_gate_covers_master_shields_and_welcome() {
+        use crate::core::shields::SiteShieldsOverride;
+        // Signature: (adblock_on, is_welcome, override).
+        // Master off blocks everything.
+        assert!(!cosmetic_injection_allowed(
+            false,
+            false,
+            &SiteShieldsOverride::default()
+        ));
+        // Welcome browser never injects (first-party setup UI).
+        assert!(!cosmetic_injection_allowed(
+            true,
+            true,
+            &SiteShieldsOverride::default()
+        ));
+        // Per-site allow_cosmetic_filters relaxes this origin only.
+        let ov = SiteShieldsOverride {
+            allow_cosmetic_filters: true,
+            ..SiteShieldsOverride::default()
+        };
+        assert!(!cosmetic_injection_allowed(true, false, &ov));
+        // Defaults inject.
+        assert!(cosmetic_injection_allowed(
+            true,
+            false,
+            &SiteShieldsOverride::default()
+        ));
+    }
+
+    #[test]
+    fn cosmetic_script_escapes_json_and_starts_with_try() {
+        let script = cosmetic_css_injection_script(".a\\b\"c{display:none!important}");
+        assert!(script.starts_with("try{"), "script: {script}");
+        assert!(script.contains("textContent"), "script: {script}");
+        // No raw unescaped quote breakout from the payload.
+        assert!(!script.contains(".a\\b\"c{"));
+    }
+
+    #[test]
+    fn cosmetic_resources_from_bundled_easylist_hide_host_rules_and_generics() {
+        // Integration pin against the real bundled list. adblock-rust
+        // splits cosmetic rules: hostname-specific hides surface via
+        // url_cosmetic_resources, while generic class/id rules are
+        // queried separately via hidden_class_id_selectors (the ones
+        // the in-page observer will drive). Both paths must work over
+        // the shipped list text, and generichide must be false here.
+        let engine = adblock::Engine::new_with_list_text(
+            include_str!("../../../assets/easylist.txt").to_owned(),
+        );
+        let res = engine.url_cosmetic_resources("https://example.com/");
+        let css = cosmetic_stylesheet(&res.hide_selectors, &res.exceptions);
+        assert!(!css.is_empty(), "hostname hides missing: {css}");
+        assert!(css.contains("[data-ad"), "attr hides missing: {css}");
+        assert!(!res.generichide);
+        let generic = engine.hidden_class_id_selectors(["AD_160"], ["AD_160"], &res.exceptions);
+        assert!(
+            generic.iter().any(|sel| sel.contains("AD_160")),
+            "generic AD_160 missing: {generic:?}"
+        );
+        let css2 = cosmetic_stylesheet(
+            &generic.into_iter().collect(),
+            &std::collections::HashSet::new(),
+        );
+        assert!(css2.contains("AD_160"), "generic css missing: {css2}");
     }
 }

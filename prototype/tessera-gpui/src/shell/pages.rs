@@ -1506,11 +1506,15 @@ impl BrowserShell {
                     "Per-site relaxations for {host_key}. Turning a layer on relaxes global blocking for this site only."
                 )),
         );
-        let layers: [(&str, bool); 5] = [
+        let layers: [(&str, bool); 6] = [
             ("Allow ads/trackers", current.allow_ads_trackers),
             (
                 "Allow third-party cookies",
                 current.allow_third_party_cookies,
+            ),
+            (
+                "Allow cosmetic filtering (host rules)",
+                current.allow_cosmetic_filters,
             ),
             (
                 "Send full referrer cross-origin",
@@ -1553,6 +1557,15 @@ impl BrowserShell {
                                         },
                                         "third-party cookies",
                                     ),
+                                    "Allow cosmetic filtering (host rules)" => this
+                                        .toggle_shields_layer(
+                                            &host_for_click,
+                                            |ov| {
+                                                ov.allow_cosmetic_filters =
+                                                    !ov.allow_cosmetic_filters
+                                            },
+                                            "cosmetic filtering",
+                                        ),
                                     "Send full referrer cross-origin" => this.toggle_shields_layer(
                                         &host_for_click,
                                         |ov| ov.allow_full_referrer = !ov.allow_full_referrer,
@@ -1581,7 +1594,7 @@ impl BrowserShell {
             div()
                 .text_size(px(12.0))
                 .text_color(muted)
-                .child("Cosmetic filtering: not implemented yet (no selector engine) — this layer has no toggle."),
+                .child("Cosmetic filtering hides host-specific ad elements (EasyList hostname rules). Generic and procedural rules are not applied yet."),
         );
         // Privacy report: real local counts only (no invented numbers).
         let (perm_count, shields_count) = self

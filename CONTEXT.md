@@ -154,8 +154,9 @@ Build a calm, fast, private Windows desktop browser in Rust:
   subsets (Display/Text/Mono Regular+Medium, 101,908 B total;
   Display/Text 80,308 B) generated dev-time by
   `scripts/subset-welcome-fonts.py` from the mockup OTFs — the full
-  OTFs are not shipped; SF Pro distribution licensing remains an
-  owner decision. First frame: welcome `BrowserSettings`
+  OTFs are not shipped; SF Pro distribution approved by owner
+  2026-12-25 (subsetting/licence paperwork still tracked with R7).
+  First frame: welcome `BrowserSettings`
   background `0xFF1F1F1F` == `--card: #1f1f1f` == HTML `html`
   background (live pixel sample 31,31,31, no white frame).
   **Fallback decision (Task 9): keep the GPUI welcome overlay**
@@ -188,8 +189,15 @@ Build a calm, fast, private Windows desktop browser in Rust:
   highlight on footer dots shipped with `drag_over::<DraggedTab>` in
   `shell/sidebar.rs:818,857`; pixel-proven in an isolated live run —
   sampled `#2B2B2B` vs ground on the hovered dot.)
-- Cosmetic filtering (no selector engine; Shields layer reported as
-  not implemented, no toggle offered).
+- Cosmetic filtering (host rules) ships: EasyList hostname hide rules
+  are built by `cosmetic_stylesheet` (`engine/cef/network.rs`, unsafe
+  selectors dropped, sorted/deduped, exceptions honored) and injected
+  as one `<style id="__tessera_cosmetic">` at main-frame load end,
+  gated by the master adblock switch, the welcome exemption, and the
+  per-site `allow_cosmetic_filters` Shields layer. Generic class/id
+  rules and procedural/scriptlet rules are NOT applied yet (no V8
+  bridge in this binding; no scriptlet execution surface) — the
+  Shields copy says the layer is host-rules only.
 - Horizontal tab bar and Glance/peek.
 - In-page autofill UI/capture, WebAuthn/passkeys, extensions, Widevine,
   multi-window, installer/updater, screen-reader page tree, and AI features.
@@ -306,8 +314,9 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
   `shell/sidebar.rs:818,857`; live pixel-proven). Isolated live checks use
   `TESSERA_PROFILE_DIR` (DB + CEF cache under one temp dir); fresh-profile
   first paint is screenshot-verified.
-- Cosmetic filtering has no selector engine (Shields layer honestly
-  reported as not implemented; no toggle).
+- Cosmetic filtering host-rules only shipment (see above): generic
+  and procedural/scriptlet rules remain unapplied; no toggle beyond
+  the per-site relax layer is offered or claimed.
 - HTML welcome import path: the page's detected-browser list is not
   populated by the host yet, so import preview/confirm is unreachable
   in the CEF welcome flow (GPUI fallback detector still works on its
@@ -341,8 +350,9 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
    their CEF blockers are resolved.
 4. **Benchmark gate**: create and run `BENCHMARKS.md` before performance
    claims or experimental low-RAM flags.
-5. **R7 production**: reproducible bundle, NSIS/WiX installer, signing,
-   signed update rehearsal, CI, SBOM/dependency checks, and winget.
+5. **R7 production**: reproducible bundle, NSIS installer (owner-chosen
+   2026-12-25 over WiX), signing, signed update rehearsal, CI,
+   SBOM/dependency checks, and winget.
 
 ## Working rules
 
