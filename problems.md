@@ -67,7 +67,9 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
   2026-12-25). Signing keys are owner-held.
 
 ### Screen-reader page tree + shell keyboard focus gaps
-- **Status:** not built / partial. No AccessKit page tree.
+- **Status:** wontfix-deferred (owner, 2026-12-25 — low expected usage;
+  not planned). No AccessKit page tree; shell keyboard-focus gaps remain
+  as an accepted limitation.
 
 ### HTML welcome import preview payload not populated
 - **Status:** partial — GPUI fallback detector works; the CEF welcome
@@ -85,8 +87,12 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
   Drag-over footer-dot highlight shipped (CONTEXT corrected).
 
 ### Hardware verification outstanding (owner-gated)
-- **Status:** open — CJK IME composition, Narrator/NVDA walkthrough,
-  Windows Hello live prompts, real-site login fills, Windows 10,
-  multi-monitor behavior, live H.264/AAC decode (treat as unsupported
-  until measured). Verified so far: one Windows 11 machine at 100%
-  scaling + 150% DPI window render (above).
+- **Status:** open — CJK IME composition, Windows Hello live prompts,
+  real-site login fills, Windows 10, multi-monitor behavior, live
+  H.264/AAC decode (treat as unsupported until measured). Verified so
+  far: one Windows 11 machine at 100% scaling + 150% DPI window render
+  (above).
+- Narrator/NVDA owner testing **removed from scope 2026-12-25 by owner**
+  (low expected usage). Session accessibility remains partial (no
+  AccessKit page tree, shell keyboard-focus gaps) — recorded here as an
+  accepted limitation, not a planned fix.
