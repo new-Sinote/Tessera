@@ -316,6 +316,42 @@ pub(super) fn welcome_detected_script(payload_json: &str) -> Option<String> {
     Some(format!("window.__tesseraDetected?.({json});"))
 }
 
+/// Cap on a host-to-page save-result payload (action + ok flag + a
+/// short message): far above anything the shell builds.
+pub(super) const MAX_SAVE_RESULT_PAYLOAD_BYTES: usize = 4 * 1024;
+/// Cap on the save-result message text, in bytes.
+const MAX_SAVE_RESULT_MESSAGE_BYTES: usize = 512;
+
+/// Host-to-page push script for a confirmed save outcome
+/// (complete/skip success or failure). Shown by the page only from
+/// this push — a bridge request alone never advances to the done
+/// screen. The payload is parsed, validated, and rebuilt with only
+/// the three known keys before interpolation; anything malformed
+/// or oversize drops whole.
+pub(super) fn welcome_save_result_script(payload_json: &str) -> Option<String> {
+    if payload_json.len() > MAX_SAVE_RESULT_PAYLOAD_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    let object = value.as_object()?;
+    let action = object.get("action")?.as_str()?;
+    if !matches!(action, "complete" | "skip") {
+        return None;
+    }
+    let ok = object.get("ok")?.as_bool()?;
+    let message = object.get("message")?.as_str()?;
+    if message.len() > MAX_SAVE_RESULT_MESSAGE_BYTES {
+        return None;
+    }
+    let clean = serde_json::json!({
+        "action": action,
+        "ok": ok,
+        "message": message,
+    });
+    let json = serde_json::to_string(&clean).ok()?;
+    Some(format!("window.__tesseraSaveResult?.({json});"))
+}
+
 /// May the detected-browsers push run for this load? Only the
 /// welcome browser's main frame on the exact welcome document.
 pub(super) fn welcome_detected_push_allowed(
@@ -1261,6 +1297,43 @@ mod tests {
                 "status {status} is a known payload"
             );
         }
+    }
+
+    #[test]
+    fn welcome_save_result_script_validates_before_interpolation() {
+        use super::welcome_save_result_script;
+        let ok = welcome_save_result_script(
+            r#"{"action":"complete","ok":true,"message":"","extra":"drop me"}"#,
+        )
+        .expect("valid complete-ok");
+        assert!(
+            ok.starts_with("window.__tesseraSaveResult?.(") && ok.ends_with(");"),
+            "{ok}"
+        );
+        assert!(!ok.contains("drop me"), "unknown keys dropped: {ok}");
+        let fail = welcome_save_result_script(
+            r#"{"action":"skip","ok":false,"message":"Could not save: \"disk\" locked"}"#,
+        )
+        .expect("valid skip-fail");
+        assert!(
+            fail.contains(r#""message":"Could not save: \"disk\" locked""#),
+            "{fail}"
+        );
+        for bad in [
+            "{}",
+            "[]",
+            r#"{"action":"bogus","ok":true,"message":""}"#,
+            r#"{"action":"complete","ok":"yes","message":""}"#,
+            r#"{"action":"complete","ok":true}"#,
+            r#"{"action":"complete","ok":true,"message":1}"#,
+        ] {
+            assert_eq!(welcome_save_result_script(bad), None, "{bad}");
+        }
+        let long_message = format!(
+            "{{\"action\":\"complete\",\"ok\":false,\"message\":\"{}\"}}",
+            "x".repeat(513)
+        );
+        assert_eq!(welcome_save_result_script(&long_message), None);
     }
 
     #[test]

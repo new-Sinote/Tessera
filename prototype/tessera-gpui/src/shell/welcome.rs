@@ -188,11 +188,10 @@ impl BrowserShell {
     /// single writer with the completion flag set. On persist
     /// failure the welcome stays open (state and preview untouched,
     /// disk unchanged — `apply_and_persist` guarantees it) so the
-    /// caller can toast and the user can retry or skip. On success:
-    /// clear welcome + snapshot, re-assert engine switches, mark
-    /// session dirty, reconcile panes. Idempotent: a second call
-    /// with no preview open re-persists the same completed settings.
-    pub(super) fn complete_welcome_preview(&mut self) -> Result<String, String> {
+    /// caller can toast/push and the user can retry or skip.
+    /// Idempotent: a second call with no preview open re-persists
+    /// the same completed settings.
+    fn persist_welcome_candidate(&mut self) -> Result<(), String> {
         let mut candidate = self.settings.clone();
         candidate.welcome_completed = true;
         match &self.settings_store {
@@ -207,16 +206,33 @@ impl BrowserShell {
                 self.settings.sanitize();
             }
         }
-        self.welcome = None;
+        Ok(())
+    }
+
+    /// Page Complete path: persist, then RETAIN the welcome state
+    /// and browser so the page's done screen (shown from the host
+    /// success push) stays alive until Indulge (`open_new_tab`)
+    /// tears it down. On persist failure nothing changes and the
+    /// caller pushes the failure for a visible retry.
+    pub(super) fn complete_welcome_for_page(&mut self) -> Result<(), String> {
+        self.persist_welcome_candidate()?;
         self.welcome_preview = None;
         self.welcome_failed = false;
-        self.destroy_welcome_browser_if_any();
         self.sync_engine_privacy_switches();
         self.sync_engine_host_focus();
         let now = now_ms();
         self.mark_session_dirty(now);
         self.reconcile_engine();
-        Ok("Welcome choice applied".to_owned())
+        Ok(())
+    }
+
+    /// Pushes one confirmed save outcome to the welcome page. No
+    /// engine (tests/GPUI fallback) is a no-op — toasts remain the
+    /// shell-side record there.
+    fn push_welcome_save_result(&self, action: &str, ok: bool, message: &str) {
+        if let Some(engine) = &self.engine {
+            engine.push_welcome_save_result(action, ok, message);
+        }
     }
 
     /// Pins one Essential host live: creates a pinned, unloaded
@@ -512,8 +528,17 @@ impl BrowserShell {
                     }
                 }
                 WelcomeAction::Complete => {
-                    if let Err(err) = self.complete_welcome_preview() {
-                        self.show_toast(format!("Welcome choice not saved: {err}"));
+                    // Confirmed completion: the page shows its done
+                    // screen only from the success push below; a
+                    // persist failure pushes an error instead (the
+                    // page re-enables Finish for a visible retry).
+                    match self.complete_welcome_for_page() {
+                        Ok(()) => self.push_welcome_save_result("complete", true, ""),
+                        Err(err) => {
+                            let message = format!("Welcome choice not saved: {err}");
+                            self.push_welcome_save_result("complete", false, &message);
+                            self.show_toast(message);
+                        }
                     }
                     // Ruling 3: terminal — stop draining this batch.
                     break;
@@ -522,24 +547,36 @@ impl BrowserShell {
                     // Ruling 2: after a successful Complete the choice
                     // is saved; short-circuit without re-persisting so
                     // a transient disk failure cannot suppress the tab.
+                    // Indulge is also what finally tears down the
+                    // retained welcome browser from the page path.
                     let already_done =
                         self.welcome_preview.is_none() && self.settings.welcome_completed;
                     if already_done {
+                        self.welcome = None;
+                        self.destroy_welcome_browser_if_any();
                         self.new_tab();
                     } else {
-                        match self.complete_welcome_preview() {
-                            Ok(_) => {
+                        match self.complete_welcome_for_page() {
+                            Ok(()) => {
+                                self.welcome = None;
+                                self.destroy_welcome_browser_if_any();
                                 self.new_tab();
                             }
                             Err(err) => {
-                                self.show_toast(format!("Welcome choice not saved: {err}"));
+                                let message = format!("Welcome choice not saved: {err}");
+                                self.push_welcome_save_result("complete", false, &message);
+                                self.show_toast(message);
                             }
                         }
                     }
                     break;
                 }
                 WelcomeAction::Skip => {
-                    self.abandon_welcome();
+                    // Page Skip rolls preview candidates back but
+                    // keeps the welcome alive for the Essentials
+                    // step; the push confirms before the page moves.
+                    self.reset_welcome_preview();
+                    self.push_welcome_save_result("skip", true, "");
                     break;
                 }
                 WelcomeAction::ResetPreview => self.reset_welcome_preview(),

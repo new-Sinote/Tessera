@@ -1275,6 +1275,28 @@ impl CefEngine {
         let _ = post_task(ThreadId::UI, Some(&mut task));
     }
 
+    /// Push one confirmed save outcome (`complete`/`skip`, success or
+    /// failure with a short message) to the welcome page. The page
+    /// shows its done screen (or Essentials after skip) only from
+    /// this push. Validated + re-serialized engine-side; the task
+    /// re-checks the frame is still the welcome document.
+    pub fn push_welcome_save_result(&self, action: &str, ok: bool, message: &str) {
+        if self.shutting_down {
+            return;
+        }
+        let payload = serde_json::json!({
+            "action": action,
+            "ok": ok,
+            "message": message,
+        })
+        .to_string();
+        let Some(script) = self::scheme::welcome_save_result_script(&payload) else {
+            return;
+        };
+        let mut task = WelcomeScriptTask::new(script);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+
     /// Request a host-fetched favicon for a welcome Essential: the
     /// host is validated + normalized against the scheme favicon
     /// rules first (invalid or overlong input never reaches a fetch

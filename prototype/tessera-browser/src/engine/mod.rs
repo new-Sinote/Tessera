@@ -634,6 +634,13 @@ impl Engine {
         self.inner.push_welcome_import_payload(payload_json);
     }
 
+    /// Push one confirmed save outcome to the welcome page (see
+    /// `CefEngine::push_welcome_save_result`); the page advances only
+    /// on this confirmation.
+    pub fn push_welcome_save_result(&self, action: &str, ok: bool, message: &str) {
+        self.inner.push_welcome_save_result(action, ok, message);
+    }
+
     pub fn find_active(&mut self, text: &str, forward: bool, find_next: bool) {
         self.inner.find_active(text, forward, find_next);
     }

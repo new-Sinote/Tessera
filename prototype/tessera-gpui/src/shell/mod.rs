@@ -5030,14 +5030,17 @@ mod tests {
             shell.settings, initial,
             "skip restores the snapshot exactly"
         );
-        assert!(shell.welcome.is_none() && shell.welcome_preview.is_none());
+        assert!(
+            shell.welcome.is_some() && shell.welcome_preview.is_some(),
+            "page skip rolls back but retains the welcome for Essentials"
+        );
         assert_eq!(std::fs::read(&path)?, disk_before, "skip writes nothing");
         cleanup_welcome_dir(&path);
         Ok(())
     }
 
     #[test]
-    fn welcome_preview_complete_persists_candidate_and_clears(
+    fn welcome_preview_complete_persists_candidate_and_retains_page(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (mut shell, path) = welcome_preview_shell("complete", Settings::default())?;
         shell.handle_welcome_actions(vec![WelcomeAction::PreviewPreset("calm".to_owned())]);
@@ -5045,8 +5048,8 @@ mod tests {
         assert!(shell.settings.welcome_completed, "complete sets the flag");
         assert_eq!(shell.settings.appearance.density, Density::Compact);
         assert!(
-            shell.welcome.is_none() && shell.welcome_preview.is_none(),
-            "complete closes welcome and drops the snapshot"
+            shell.welcome.is_some() && shell.welcome_preview.is_none(),
+            "complete persists, drops the snapshot, retains welcome for the done screen"
         );
         let disk = shell
             .settings_store
@@ -5431,6 +5434,60 @@ mod tests {
     }
 
     #[test]
+    fn welcome_complete_retains_browser_for_done_screen_then_open_clears(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Confirmed completion: a successful page Complete persists
+        // but RETAINS the welcome state/browser so the page can show
+        // its done screen from the host's success push. Indulge
+        // (open_new_tab) is what then tears the welcome down.
+        let (mut shell, path) = welcome_preview_shell("retained", Settings::default())?;
+        shell.handle_welcome_actions(vec![WelcomeAction::Complete]);
+        assert!(shell.settings.welcome_completed, "choice persisted");
+        assert!(
+            shell.welcome.is_some(),
+            "welcome retained for the done screen (browser stays alive)"
+        );
+        assert!(
+            shell.welcome_preview.is_none(),
+            "preview snapshot consumed by the confirmed save"
+        );
+        shell.handle_welcome_actions(vec![WelcomeAction::OpenNewTab]);
+        assert!(
+            shell.welcome.is_none(),
+            "Indulge after confirmed save closes the welcome"
+        );
+        cleanup_welcome_dir(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_skip_restores_snapshot_but_retains_page() -> Result<(), Box<dyn std::error::Error>> {
+        // Page Skip (→ Essentials step): preview candidates are
+        // rolled back host-side, but the welcome page + preview stay
+        // open so the Essentials step runs inside the page and its
+        // Finish persists through the confirmed-complete path.
+        let initial = Settings::default();
+        let (mut shell, path) = welcome_preview_shell("skipretain", initial.clone())?;
+        shell.handle_welcome_actions(vec![WelcomeAction::PreviewCustom {
+            density: "compact".to_owned(),
+            saver: "aggressive".to_owned(),
+        }]);
+        assert_eq!(shell.settings.appearance.density, Density::Compact);
+        shell.handle_welcome_actions(vec![WelcomeAction::Skip]);
+        assert_eq!(
+            shell.settings, initial,
+            "skip rolls back preview candidates"
+        );
+        assert!(
+            shell.welcome.is_some() && shell.welcome_preview.is_some(),
+            "skip keeps the welcome page alive for Essentials"
+        );
+        assert!(!shell.settings.welcome_completed, "skip persists nothing");
+        cleanup_welcome_dir(&path);
+        Ok(())
+    }
+
+    #[test]
     fn welcome_first_run_requests_browser_once_before_reconcile() {
         // Task 4: with the first-run predicate true, the shell must
         // record the welcome-browser request (exactly once per rect)
@@ -5538,9 +5595,9 @@ mod tests {
     #[test]
     fn welcome_drain_stops_after_terminal_action() {
         // Ruling 3: after a terminal Skip/Complete/OpenNewTab in the
-        // same batch, later actions must not run (the welcome is
-        // closed by then; a queued PreviewPreset would resurrect
-        // preview state over the restored snapshot).
+        // same batch, later actions must not run (a queued
+        // PreviewPreset would resurrect preview state over the
+        // restored snapshot / confirmed save).
         let mut shell = BrowserShell::new_for_test(Session::starter());
         let snapshot = shell.settings.clone();
         shell.open_welcome_rerun();
@@ -5552,14 +5609,18 @@ mod tests {
             shell.settings, snapshot,
             "actions after Skip in the same batch must not preview"
         );
-        assert!(shell.welcome.is_none());
+        assert!(
+            shell.welcome.is_some(),
+            "page skip retains the welcome for the Essentials step"
+        );
     }
 
     #[test]
     fn welcome_drain_stops_after_complete_and_open_new_tab() {
         // Ruling 3 (fix round 1): Complete and OpenNewTab are terminal
         // too — a PreviewPreset queued after either must not run.
-        // No-store shell: Complete applies locally and closes welcome.
+        // No-store shell: Complete applies locally and retains the
+        // welcome page for the done screen (Indulge closes it).
         let mut shell = BrowserShell::new_for_test(Session::starter());
         shell.open_welcome_rerun();
         shell.handle_welcome_actions(vec![
@@ -5570,7 +5631,10 @@ mod tests {
             shell.settings.welcome_completed,
             "Complete persisted locally"
         );
-        assert!(shell.welcome.is_none(), "Complete closed welcome");
+        assert!(
+            shell.welcome.is_some(),
+            "Complete retains welcome for the done screen"
+        );
         assert_ne!(
             shell.settings.appearance.density,
             Density::Compact,
@@ -5678,7 +5742,7 @@ mod tests {
         assert!(pinned_essentials_for(&shell, "news.ycombinator.com").is_empty());
         assert_eq!(pinned_essentials_for(&shell, "example.com"), vec![pre]);
         assert!(shell.welcome_preview.is_some(), "reset keeps welcome open");
-        // Re-add, then Skip (abandon): created gone, pre-existing untouched.
+        // Re-add, then page Skip (rollback, page retained): created gone.
         shell.handle_welcome_actions(vec![WelcomeAction::AddEssential(
             "news.ycombinator.com".to_owned(),
         )]);
@@ -5694,9 +5758,12 @@ mod tests {
         assert_eq!(
             pinned_essentials_for(&shell, "example.com"),
             vec![pre],
-            "abandon leaves pre-existing pins untouched"
+            "skip rollback leaves pre-existing pins untouched"
         );
-        assert!(shell.welcome_preview.is_none());
+        assert!(
+            shell.welcome_preview.is_some(),
+            "page skip retains the preview for the Essentials step"
+        );
     }
 
     #[test]
@@ -6387,7 +6454,10 @@ mod tests {
         );
         assert!(pinned_essentials_for(&shell, "example.com").is_empty());
         assert_eq!(shell.settings, snapshot, "skip restores the snapshot");
-        assert!(shell.welcome.is_none() && shell.welcome_preview.is_none());
+        assert!(
+            shell.welcome.is_some() && shell.welcome_preview.is_some(),
+            "page skip retains the welcome for Essentials"
+        );
         assert!(
             shell.toasts.is_empty(),
             "preview/skip actions are silent (no debug toasts): {:?}",
