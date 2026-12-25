@@ -4803,6 +4803,28 @@ mod tests {
     }
 
     #[test]
+    fn settings_body_wrapper_bounds_and_clips_scroll_content() {
+        // Regression (owner screenshot 2026-12-25): the tall Features
+        // catalog painted over the global preset pills because the
+        // settings-column wrapper did not bound/clip its child height.
+        // Pin the wrapper chain in `render_settings_page` so removing
+        // either constraint fails here instead of shipping overlap.
+        let pages = include_str!("pages.rs");
+        let anchor = pages
+            .find(".child(self.settings_section_body(cx))")
+            .expect("settings body wrapper present in pages.rs");
+        let window = &pages[anchor.saturating_sub(400)..anchor];
+        assert!(
+            window.contains(".min_h_0()"),
+            "settings body wrapper must carry min_h_0()"
+        );
+        assert!(
+            window.contains(".overflow_hidden()"),
+            "settings body wrapper must carry overflow_hidden()"
+        );
+    }
+
+    #[test]
     fn toggling_sidebar_preserves_active_tab() {
         let mut shell = BrowserShell::new_for_test(Session::starter());
         let before = active_id(&shell);

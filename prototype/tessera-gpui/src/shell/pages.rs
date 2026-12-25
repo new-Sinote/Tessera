@@ -117,6 +117,8 @@ impl BrowserShell {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
                         .child(self.settings_section_body(cx)),
                 ),
             )
