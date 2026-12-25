@@ -9,20 +9,26 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 
 ## 2026-12-25 — Clicking the search bar instantly shows `tessera://newtab` (owner report)
 
-### Search-bar click instantly displays `tessera://newtab` and disrupts typing
-- **Status:** confirmed (owner report, open)
-- **Found:** 2026-12-25, owner live use.
+### Search-bar click instantly displays `tessera://newtab`; no Zen-style centered search
+- **Status:** confirmed (owner report + screenshot, open)
+- **Found:** 2026-12-25, owner live use + screenshot
+  `{C17BB126-...}.png` (Zen Browser reference).
 - **Repro:** open a new tab → click the search/omnibox bar → it
   instantly shows `tessera://newtab`, which interferes with trying to
-  type anything.
-- **Expected:** clicking the search bar focuses an editable field
-  cleanly (placeholder/empty or current text ready to replace),
-  without the internal `tessera://newtab` URL flashing in / getting
-  in the way of typing.
-- **Next step:** inspect the omnibox focus/edit-entry path for new-tab
-  pages (what text is seeded on focus and when it is cleared/replaced);
-  fix seeding so typing starts clean. Re-verify: click search bar on a
-  new tab and type immediately.
+  type anything. It also edits in place in the sidebar pill.
+- **Expected:** (a) clicking focuses cleanly with no internal
+  `tessera://newtab` text flashing in/getting in the way of typing;
+  (b) per owner/Zen reference — clicking search opens a **centered**
+  search panel over the page (rounded card, `Search...` field at top,
+  ranked results below with icons, e.g. `YouTube — Switch to Tab`,
+  `Welcome!`, `Wikipedia — wikipedia.org`, `Reddit — reddit.com`),
+  not an in-sidebar inline edit showing the raw internal URL.
+- **Next step:** inspect the omnibox focus/edit-entry path (what text
+  is seeded on focus for new-tab pages; the docked editing surface in
+  `shell/sidebar.rs`); fix seeding so typing starts clean, and
+  evaluate a centered search overlay (Zen-style) replacing/in front of
+  the inline sidebar edit. Re-verify: click search bar on a new tab,
+  confirm clean typing and the centered panel/results affordance.
 
 ## 2026-12-25 — IME live test (owner screenshot: literal `kon`, no candidates)
 
