@@ -169,6 +169,9 @@
   section h2:focus { outline: none; }
   .lede { margin: 16px 0 0; color: var(--muted); font-size: 19px; max-width: 64ch; text-wrap: pretty; }
   .meta-line { margin-top: 28px; color: var(--muted); font-size: 16px; display: flex; flex-wrap: wrap; gap: 12px; }
+  /* Reserve the detected line's height so the host push arriving
+     after first paint never shifts the rows below it. */
+  #detectedLine { min-height: 27px; }
   .meta-line i { font-style: normal; opacity: 0.6; }
   section[hidden] { display: none; }
   .rise { animation: riseIn 320ms var(--ease) both; }
@@ -776,8 +779,10 @@
     if (s.indexOf("brave") !== -1) return "braveprivacy";
     return "";
   }
+  var browsersBound = false;
   function renderBrowsers() {
     var wrap = el("browserRows");
+    wrap.innerHTML = "";
     var ids = DETECTED.map(detectedGroupId).filter(Boolean);
     el("browserFieldset").hidden = ids.length === 0;
     var first = true;
@@ -786,12 +791,30 @@
       wrap.appendChild(radioRow("browser", { id: b.id, name: b.name, desc: b.desc, badge: "Detected", checked: first }));
       first = false;
     });
-    wrap.addEventListener("change", function () {
-      syncBrowserCopy();
-      var picked = checkedInput("browser");
-      if (picked) notifyHost("select_browser", { browser: picked.value });
-    });
+    if (!browsersBound) {
+      browsersBound = true;
+      wrap.addEventListener("change", function () {
+        syncBrowserCopy();
+        var picked = checkedInput("browser");
+        if (picked) notifyHost("select_browser", { browser: picked.value });
+      });
+    }
   }
+  /* Host push (engine -> page): existence-only detected display
+     names after the welcome main-frame load. Names are untrusted
+     text here: rendered only via textContent in
+     renderDetected/radioRow. Idempotent — a second push (reload)
+     re-renders the same rows without duplicating listeners. */
+  window.__tesseraDetected = function (names) {
+    if (!Array.isArray(names)) return;
+    DETECTED = names.filter(function (n) { return typeof n === "string" && n !== ""; });
+    renderDetected();
+    renderBrowsers();
+    syncBrowserCopy();
+    if (step === 1) {
+      el("nextBtn").textContent = DETECTED.length === 0 ? "Fresh start" : "Continue";
+    }
+  };
   function renderImports() {
     var wrap = el("importRows");
     IMPORTS.forEach(function (i) { wrap.appendChild(checkRow("importcat", i)); });

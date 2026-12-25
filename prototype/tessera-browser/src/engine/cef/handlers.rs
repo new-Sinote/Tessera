@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cef::rc::Rc;
 use cef::{
-    wrap_app, wrap_audio_handler, wrap_browser_process_handler, wrap_client,
+    post_task, wrap_app, wrap_audio_handler, wrap_browser_process_handler, wrap_client,
     wrap_context_menu_handler, wrap_dialog_handler, wrap_display_handler,
     wrap_download_image_callback, wrap_drag_handler, wrap_find_handler, wrap_focus_handler,
     wrap_keyboard_handler, wrap_load_handler, wrap_print_handler, AlphaType, App, AudioHandler,
@@ -17,10 +17,11 @@ use cef::{
     ImplKeyboardHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPrintHandler,
     ImplRunContextMenuCallback, ImplSchemeRegistrar, JsdialogHandler, KeyEvent, KeyEventType,
     KeyboardHandler, LifeSpanHandler, LoadHandler, MenuModel, PermissionHandler, PrintHandler,
-    Rect, RequestHandler, RunContextMenuCallback, SchemeOptions, SchemeRegistrar, TransitionType,
-    WrapApp, WrapAudioHandler, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
-    WrapDialogHandler, WrapDisplayHandler, WrapDownloadImageCallback, WrapDragHandler,
-    WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
+    Rect, RequestHandler, RunContextMenuCallback, SchemeOptions, SchemeRegistrar, ThreadId,
+    TransitionType, WrapApp, WrapAudioHandler, WrapBrowserProcessHandler, WrapClient,
+    WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapDownloadImageCallback,
+    WrapDragHandler, WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler,
+    WrapPrintHandler,
 };
 
 use crate::engine::cef_state::CefState;
@@ -673,6 +674,24 @@ wrap_load_handler! {
             // its page is first-party setup UI, not web content.
             // Small gate on the shared handler via the welcome flag.
             let is_welcome = lock_state(&self.shared).welcome;
+            // Detected browsers (welcome only): after the welcome
+            // main-frame load, push existence-only detection names to
+            // the page. Detection runs in the posted UI task, never
+            // inline in this handler.
+            if is_welcome {
+                if let Some(frame) = &frame {
+                    let is_main = frame.is_main() != 0;
+                    let frame_url = userfree_to_string(&frame.url());
+                    if super::scheme::welcome_detected_push_allowed(
+                        is_welcome,
+                        is_main,
+                        &frame_url,
+                    ) {
+                        let mut task = super::tasks::WelcomeDetectedTask::new();
+                        let _ = post_task(ThreadId::UI, Some(&mut task));
+                    }
+                }
+            }
             // F4/B2 (audit): inject the WebRTC UDP restriction at
             // load END (the new document exists) for EVERY frame —
             // subframes own their RTCPeerConnection. CEF offers no

@@ -176,6 +176,43 @@ wrap_task! {
 }
 
 wrap_task! {
+    // Detected-browsers push: run existence-only detection and push
+    // the display names to the welcome page's main frame. Posted from
+    // the load handler's welcome main-frame load-end so the page JS
+    // exists; the frame URL is re-checked here before executing, and
+    // the script is built only through the validated scheme builder
+    // (names only — profile paths never cross to the page).
+    pub(super) struct WelcomeDetectedTask {}
+
+    impl Task {
+        fn execute(&self) {
+            let detected =
+                crate::platform::browser_detect::detect_installed_browsers_env();
+            let names: Vec<&str> = detected.iter().map(|b| b.display_name).collect();
+            let payload = serde_json::json!(names).to_string();
+            let Some(script) = super::scheme::welcome_detected_script(&payload) else {
+                return;
+            };
+            let browser = BROWSERS.with(|browsers| {
+                browsers.borrow().get(&WELCOME_TAB_ID).cloned()
+            });
+            let Some(frame) = browser.and_then(|browser| browser.main_frame()) else {
+                return;
+            };
+            let frame_url = userfree_to_string(&frame.url());
+            if !crate::core::welcome_action::is_welcome_document_url(&frame_url) {
+                return;
+            }
+            frame.execute_java_script(
+                Some(&CefString::from(script.as_str())),
+                None,
+                0,
+            );
+        }
+    }
+}
+
+wrap_task! {
     pub(super) struct ReloadTask {
         tab_id: u64,
     }

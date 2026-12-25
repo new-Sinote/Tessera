@@ -249,6 +249,55 @@ pub(super) fn welcome_import_preview_script(payload_json: &str) -> Option<String
     Some(format!("window.__tesseraImportPreview?.({json});"))
 }
 
+/// Cap on a host-to-page detected-browsers payload. Detector names
+/// are static strings (≤16 entries by construction), so anything
+/// larger is not one of ours.
+pub(super) const MAX_DETECTED_PAYLOAD_BYTES: usize = 4 * 1024;
+
+/// One detected display name: 1..=32 bytes of ASCII letters/spaces
+/// (the detector's static names only). Anything else fails closed.
+fn valid_detected_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
+}
+
+/// Host-to-page push script for detected browser display names
+/// (existence-only detection; names only — no paths ever cross).
+/// The JSON array is parsed, every entry validated, and the array
+/// re-serialized before interpolation, mirroring the import-preview
+/// push. Malformed or oversize payloads are dropped whole.
+pub(super) fn welcome_detected_script(payload_json: &str) -> Option<String> {
+    if payload_json.len() > MAX_DETECTED_PAYLOAD_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    let names = value.as_array()?;
+    if names.len() > 16 {
+        return None;
+    }
+    let mut clean: Vec<&str> = Vec::with_capacity(names.len());
+    for name in names {
+        let name = name.as_str()?;
+        if !valid_detected_name(name) {
+            return None;
+        }
+        clean.push(name);
+    }
+    let json = serde_json::to_string(&clean).ok()?;
+    Some(format!("window.__tesseraDetected?.({json});"))
+}
+
+/// May the detected-browsers push run for this load? Only the
+/// welcome browser's main frame on the exact welcome document.
+pub(super) fn welcome_detected_push_allowed(
+    is_welcome: bool,
+    is_main_frame: bool,
+    frame_url: &str,
+) -> bool {
+    is_welcome && is_main_frame && is_welcome_document_url(frame_url)
+}
+
 fn is_welcome_document_url(url: &str) -> bool {
     crate::core::welcome_action::is_welcome_document_url(url)
 }
@@ -995,6 +1044,79 @@ mod tests {
             !creation_src.contains("0xFF1F_1F1F") && !creation_src.contains("0xFFFF_FFFF"),
             "creation.rs must not hardcode the welcome background"
         );
+    }
+
+    #[test]
+    fn welcome_detected_script_validates_names_before_interpolation() {
+        use super::welcome_detected_script;
+        // Detector display names round-trip parse + re-serialize.
+        let ok =
+            welcome_detected_script(r#"["Google Chrome","Microsoft Edge"]"#).expect("valid names");
+        assert!(
+            ok.starts_with("window.__tesseraDetected?.(") && ok.ends_with(");"),
+            "{ok}"
+        );
+        assert!(ok.contains("\"Google Chrome\""), "{ok}");
+        // Empty list is the honest no-browsers push.
+        assert_eq!(
+            welcome_detected_script("[]").as_deref(),
+            Some("window.__tesseraDetected?.([]);")
+        );
+        // Non-arrays, non-strings, quotes/markup, non-ASCII, and empty
+        // or overlong entries are refused whole.
+        for bad in [
+            "{}",
+            "[1]",
+            "[\"a\\\"b\"]",
+            "[\"<script>\"]",
+            "[\"\"]",
+            "[\"München\"]",
+        ] {
+            assert_eq!(welcome_detected_script(bad), None, "{bad}");
+        }
+        let overlong = format!("[\"{}\"]", "a".repeat(33));
+        assert_eq!(welcome_detected_script(&overlong), None);
+        let too_many = format!(
+            "[{}]",
+            (0..17).map(|_| "\"Firefox\"").collect::<Vec<_>>().join(",")
+        );
+        assert_eq!(welcome_detected_script(&too_many), None);
+        let oversize = format!(
+            "{{\"names\":{}}}",
+            "x".repeat(super::MAX_DETECTED_PAYLOAD_BYTES + 1)
+        );
+        assert_eq!(welcome_detected_script(&oversize), None);
+    }
+
+    #[test]
+    fn welcome_detected_push_gate_requires_welcome_main_document() {
+        use super::welcome_detected_push_allowed;
+        assert!(welcome_detected_push_allowed(
+            true,
+            true,
+            "tessera://welcome"
+        ));
+        assert!(welcome_detected_push_allowed(
+            true,
+            true,
+            "tessera://welcome/"
+        ));
+        assert!(!welcome_detected_push_allowed(
+            false,
+            true,
+            "tessera://welcome"
+        ));
+        assert!(!welcome_detected_push_allowed(
+            true,
+            false,
+            "tessera://welcome"
+        ));
+        assert!(!welcome_detected_push_allowed(
+            true,
+            true,
+            "https://example.com/"
+        ));
+        assert!(!welcome_detected_push_allowed(true, true, ""));
     }
 
     #[test]
