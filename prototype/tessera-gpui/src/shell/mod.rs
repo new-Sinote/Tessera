@@ -137,18 +137,26 @@ struct CommandRow {
 }
 
 /// Where an Escape press goes, in priority order: dismiss the
-/// topmost centered search overlay, abandon welcome, then close the
-/// find bar.
+/// extension popup, the topmost centered search overlay, abandon
+/// welcome, then close the find bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EscapeRoute {
+    DismissExtPopup,
     DismissOmnibox,
     AbandonWelcome,
     CloseFind,
     Noop,
 }
 
-fn escape_route(welcome_open: bool, omnibox_editing: bool, find_visible: bool) -> EscapeRoute {
-    if omnibox_editing {
+fn escape_route(
+    ext_popup_open: bool,
+    welcome_open: bool,
+    omnibox_editing: bool,
+    find_visible: bool,
+) -> EscapeRoute {
+    if ext_popup_open {
+        EscapeRoute::DismissExtPopup
+    } else if omnibox_editing {
         EscapeRoute::DismissOmnibox
     } else if welcome_open {
         EscapeRoute::AbandonWelcome
@@ -1005,6 +1013,9 @@ pub struct BrowserShell {
     /// `Engine::find_active`/`stop_finding_active`.
     find_input: Option<Entity<InputState>>,
     find_visible: bool,
+    /// Extension popup (uBO Lite) open state: the CEF popup child is
+    /// shown while true; Esc (top priority) or shield re-click closes.
+    ext_popup_open: bool,
     _find_subscription: Option<Subscription>,
     /// Toast strips (Orbit `show_toast`/`render_toast` pattern),
     /// rendered under the toolbar like the prompt strip — a true
@@ -1324,6 +1335,7 @@ impl BrowserShell {
             omnibox_editing: false,
             find_input: Some(find_input.clone()),
             find_visible: false,
+            ext_popup_open: false,
             _find_subscription: Some(find_subscription),
             toasts: VecDeque::new(),
             seen_downloads: HashMap::new(),
@@ -1415,6 +1427,7 @@ impl BrowserShell {
             omnibox_editing: false,
             find_input: None,
             find_visible: false,
+            ext_popup_open: false,
             _find_subscription: None,
             toasts: VecDeque::new(),
             seen_downloads: HashMap::new(),
@@ -2770,6 +2783,41 @@ impl BrowserShell {
         }
         self.answer_visible_prompt(false);
         true
+    }
+
+    /// Shield click: toggle the extension popup. When no extension
+    /// popup URL is available (none installed/enabled, or the engine
+    /// is not running), say so honestly instead of faking a toggle.
+    fn toggle_ext_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ext_popup_open {
+            self.close_ext_popup(window, cx);
+            return;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            self.show_toast("uBO Lite is not available yet".to_owned());
+            return;
+        };
+        if engine.open_extension_popup() {
+            self.ext_popup_open = true;
+            cx.notify();
+        } else {
+            self.show_toast("uBO Lite popup unavailable".to_owned());
+        }
+    }
+
+    /// Close the extension popup: hide the CEF popup child, restore
+    /// the active tab child, and return focus to the shell root.
+    fn close_ext_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ext_popup_open {
+            return;
+        }
+        self.ext_popup_open = false;
+        if let Some(engine) = self.engine.as_mut() {
+            engine.close_extension_popup();
+        }
+        self.focus_root(window, cx);
+        self.reconcile_engine();
+        cx.notify();
     }
 
     /// Dismisses the visible context menu from a GPUI event: cancels
@@ -4762,10 +4810,14 @@ impl Render for BrowserShell {
                     // Context menu owns Esc while it is open.
                 } else {
                     match escape_route(
+                        this.ext_popup_open,
                         this.welcome.is_some(),
                         this.omnibox_editing,
                         this.find_visible,
                     ) {
+                        EscapeRoute::DismissExtPopup => {
+                            this.close_ext_popup(window, cx);
+                        }
                         EscapeRoute::AbandonWelcome => {
                             // Esc priority: welcome abandon beats find close.
                             // abandon_welcome restores the CEF seam.
@@ -7122,24 +7174,41 @@ mod tests {
     }
 
     #[test]
-    fn escape_routes_omnibox_then_welcome_then_find() {
-        assert_eq!(escape_route(false, false, false), EscapeRoute::Noop);
+    fn escape_routes_popup_before_omnibox() {
         assert_eq!(
-            escape_route(false, true, true),
+            escape_route(true, true, true, true),
+            EscapeRoute::DismissExtPopup,
+            "extension popup owns Esc over every other overlay"
+        );
+        assert_eq!(
+            escape_route(false, true, true, false),
+            EscapeRoute::DismissOmnibox,
+            "without popup, search overlay still wins"
+        );
+    }
+
+    #[test]
+    fn escape_routes_omnibox_then_welcome_then_find() {
+        assert_eq!(escape_route(false, false, false, false), EscapeRoute::Noop);
+        assert_eq!(
+            escape_route(false, false, true, true),
             EscapeRoute::DismissOmnibox,
             "topmost search overlay dismisses before find"
         );
         assert_eq!(
-            escape_route(true, false, true),
+            escape_route(false, true, false, true),
             EscapeRoute::AbandonWelcome,
             "welcome abandon beats find close when the search overlay is closed"
         );
         assert_eq!(
-            escape_route(true, true, true),
+            escape_route(false, true, true, true),
             EscapeRoute::DismissOmnibox,
             "search overlay is topmost over welcome too"
         );
-        assert_eq!(escape_route(false, false, true), EscapeRoute::CloseFind);
+        assert_eq!(
+            escape_route(false, false, false, true),
+            EscapeRoute::CloseFind
+        );
     }
 
     #[test]

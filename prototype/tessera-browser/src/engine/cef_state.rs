@@ -215,6 +215,12 @@ pub(crate) struct CefState {
     pub(crate) extensions: Mutex<Option<Arc<std::sync::Mutex<tessera_extensions::host::Host>>>>,
     /// `tessera-extension://` resources shared with handler threads.
     pub(crate) extension_resources: Mutex<Option<Arc<tessera_extensions::host::Resources>>>,
+    /// Extension popup browser `SharedState` (Task 7): published by
+    /// `create_popup_browser` so show/hide finds it without the
+    /// engine tab table. `None` until the first popup opens.
+    pub(crate) ext_popup_shared: Mutex<Option<Arc<Mutex<super::cef::SharedState>>>>,
+    /// Synthetic tab id of the live extension popup (0 = none).
+    pub(crate) ext_popup_tab_id: AtomicU64,
     /// Phase 6E: per-host Shields overrides (read-only snapshot
     /// synced from the shell at engine init; empty = defaults).
     /// The CEF UI thread only reads `disable_param_stripping`.
@@ -260,6 +266,8 @@ impl Default for CefState {
             adblock: AdblockRegistry::default(),
             extensions: Mutex::new(None),
             extension_resources: Mutex::new(None),
+            ext_popup_shared: Mutex::new(None),
+            ext_popup_tab_id: AtomicU64::new(0),
             shields: Mutex::new(std::collections::HashMap::new()),
             lifecycle: LifecycleCounters::default(),
             next_request_id: AtomicU64::new(1),

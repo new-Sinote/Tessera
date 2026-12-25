@@ -1722,6 +1722,24 @@ impl CefEngine {
         extensions::extensions_installed(&self.state)
     }
 
+    /// Open the first enabled extension's action popup (Task 7).
+    /// Runs host dispatch on the calling thread under the host lock —
+    /// the shell calls this from GPUI (not a CEF handler), so ops
+    /// posts its own UI-thread tasks for browser creation.
+    pub fn open_extension_popup(&mut self) -> bool {
+        let mut ops = extensions::CefOps::new(
+            Arc::clone(&self.state),
+            self.waker.clone(),
+            self.parent_hwnd,
+        );
+        extensions::open_extension_popup(&self.state, &mut ops)
+    }
+
+    /// Hide the extension popup child (Task 7).
+    pub fn close_extension_popup(&mut self) {
+        extensions::close_extension_popup(&self.state);
+    }
+
     pub fn dev_tools_open_active(&self) -> bool {
         if !devtools_enabled() {
             return false;

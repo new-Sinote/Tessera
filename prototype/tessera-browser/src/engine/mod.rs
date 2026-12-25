@@ -767,6 +767,17 @@ impl Engine {
         self.inner.extensions_installed()
     }
 
+    /// Open the first enabled extension's action popup (Task 7).
+    /// Returns false honestly when none is available.
+    pub fn open_extension_popup(&mut self) -> bool {
+        self.inner.open_extension_popup()
+    }
+
+    /// Hide the extension popup child (Task 7).
+    pub fn close_extension_popup(&mut self) {
+        self.inner.close_extension_popup()
+    }
+
     /// Snapshot of in-progress downloads for the downloads page.
     pub fn active_downloads(&self) -> Vec<cef::ActiveDownload> {
         self.inner.active_downloads()

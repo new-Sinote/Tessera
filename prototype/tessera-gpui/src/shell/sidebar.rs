@@ -222,10 +222,9 @@ impl BrowserShell {
                         .justify_center()
                         .rounded(px(crate::theme::RADIUS_ROW))
                         .hover(|style| style.bg(theme.sidebar_accent))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
+                        .on_click(cx.listener(|this, _event, window, cx| {
                             cx.stop_propagation();
-                            this.show_toast("Shield: Standard \u{2014} Site Settings".to_owned());
-                            cx.notify();
+                            this.toggle_ext_popup(window, cx);
                         }))
                         .child(crate::tarn_icon::icon(
                             crate::tarn_icon::Icon::Shield,

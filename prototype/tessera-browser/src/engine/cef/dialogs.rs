@@ -156,9 +156,19 @@ wrap_jsdialog_handler! {
                 && dialog_type.get_raw() == 2
                 && message.starts_with(tessera_extensions::bridge::PROMPT_PREFIX)
             {
-                let view = tessera_extensions::host::ViewId::Tab(
-                    i64::try_from(self.tab_id).unwrap_or(0),
-                );
+                let view = if origin.starts_with("tessera-extension://") {
+                    // Extension-page prompt: the host matches it by
+                    // URL + token kind (page/background), not by tab.
+                    // Background vs popup is indistinguishable here;
+                    // the host's kind check (`url.starts_with(ext.url)`)
+                    // accepts either view for page-kind tokens, and
+                    // content-kind tokens are rejected for non-tabs.
+                    tessera_extensions::host::ViewId::Tab(0)
+                } else {
+                    tessera_extensions::host::ViewId::Tab(
+                        i64::try_from(self.tab_id).unwrap_or(0),
+                    )
+                };
                 let mut ops = super::extensions::CefOps::new(
                     Arc::clone(&self.state),
                     self.waker.clone(),

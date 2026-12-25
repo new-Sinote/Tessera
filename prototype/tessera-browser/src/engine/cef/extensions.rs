@@ -137,7 +137,7 @@ pub(super) fn run_at_matches(bucket: RunBucket, bundle_run_at: &str) -> bool {
 /// CEF-side `BrowserOps`. Holds only data needed to reach browsers:
 /// engine state, the shell waker, the host window handle, and the
 /// extension-tab id map (`Tab(i64)` ids are our tab ids as `i64`).
-pub(super) struct CefOps {
+pub(crate) struct CefOps {
     pub state: Arc<CefState>,
     pub waker: UiWaker,
     pub parent_hwnd: isize,
@@ -218,9 +218,23 @@ impl BrowserOps for CefOps {
 
     fn stop_background(&mut self, _ext: ExtKey) {}
 
-    fn open_popup(&mut self, _ext: ExtKey, _url: &str) {}
+    fn open_popup(&mut self, ext: ExtKey, url: &str) {
+        self.state
+            .ext_popup_tab_id
+            .store(popup_tab_id(ext), std::sync::atomic::Ordering::Release);
+        let mut task = CreatePopupTask::new(
+            Arc::clone(&self.state),
+            self.waker.clone(),
+            self.parent_hwnd,
+            url.to_owned(),
+            ext,
+        );
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
 
-    fn close_popup(&mut self, _ext: ExtKey) {}
+    fn close_popup(&mut self, _ext: ExtKey) {
+        close_extension_popup(&self.state);
+    }
 
     fn notify(&mut self, _title: &str, _message: &str) {}
 
@@ -279,18 +293,27 @@ wrap_task! {
     }
 }
 
-/// Deterministic synthetic tab id for an extension's background (and,
-/// until Task 7 gives popups their own, popup) browser: top-down from
-/// `u64::MAX` by extension key so session ids (from 1) and the
-/// welcome (0) can never collide.
+/// Deterministic synthetic tab id for an extension's background
+/// browser: top-down from `u64::MAX` by extension key so session ids
+/// (from 1) and the welcome (0) can never collide.
 fn background_tab_id(key: ExtKey) -> u64 {
     u64::MAX - (key.0 as u64) - 1
 }
 
+/// Synthetic tab id for an extension popup browser: second band
+/// below the background band (`u64::MAX/2 - key`) so popups never
+/// collide with backgrounds or session tabs.
+fn popup_tab_id(key: ExtKey) -> u64 {
+    (u64::MAX / 2) - (key.0 as u64) - 1
+}
+
+/// Popup anchor rect in physical pixels (Task 7 v1: fixed under the
+/// sidebar shield area; shell-measured anchoring refines later).
+/// Kept in one place so the shell/engine agree on the size.
+pub(super) const EXT_POPUP_RECT: (i32, i32, i32, i32) = (280, 60, 340, 480);
+
 /// Create a hidden (bounds 1x1, never shown) CEF browser for an
-/// extension background page. Tab-handler surface is reused with a
-/// synthetic tab id in the `u64::MAX - n` range so it can never
-/// collide with session tabs (ids start at 1) or the welcome (0).
+/// extension background page.
 fn create_background_browser(
     state: &Arc<CefState>,
     waker: &UiWaker,
@@ -305,6 +328,43 @@ fn create_background_browser(
         create_posted: true,
         ..SharedState::default()
     }));
+    create_hidden_browser(state, waker, parent_hwnd, url, tab_id, &shared);
+}
+
+/// Create a CEF browser for an extension popup at `EXT_POPUP_RECT`,
+/// shown on creation. The popup's `SharedState` is published into
+/// `CefState` so show/hide can find it without the engine tab table.
+fn create_popup_browser(
+    state: &Arc<CefState>,
+    waker: &UiWaker,
+    parent_hwnd: isize,
+    url: &str,
+    ext: ExtKey,
+) {
+    let tab_id = popup_tab_id(ext);
+    let shared = Arc::new(Mutex::new(SharedState {
+        bounds: Some(EXT_POPUP_RECT),
+        visible: true,
+        create_posted: true,
+        ..SharedState::default()
+    }));
+    {
+        let mut slot = crate::engine::cef_state::lock(&state.ext_popup_shared);
+        *slot = Some(Arc::clone(&shared));
+    }
+    create_hidden_browser(state, waker, parent_hwnd, url, tab_id, &shared);
+    // Show once created (apply paints at EXT_POPUP_RECT).
+    super::creation::apply_tab_window(tab_id, &shared);
+}
+
+fn create_hidden_browser(
+    state: &Arc<CefState>,
+    waker: &UiWaker,
+    parent_hwnd: isize,
+    url: &str,
+    tab_id: u64,
+    shared: &Arc<Mutex<SharedState>>,
+) {
     let (runtime, window_info) = {
         let window_info = WindowInfo {
             runtime_style: RuntimeStyle::ALLOY,
@@ -324,7 +384,7 @@ fn create_background_browser(
     let _ = runtime;
     let mut client = CefClient::new(
         tab_id,
-        Arc::clone(&shared),
+        Arc::clone(shared),
         waker.clone(),
         url.to_owned(),
         parent_hwnd,
@@ -341,6 +401,98 @@ fn create_background_browser(
         None,
     );
     let _ = &shared;
+}
+
+wrap_task! {
+    pub(super) struct ExtPopupVisibilityTask {
+        state: Arc<CefState>,
+        show: bool,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            set_ext_popup_visible(&self.state, self.show);
+        }
+    }
+}
+
+/// Show/hide the popup child through the standard apply path
+/// (`SW_SHOWNOACTIVATE` / `SW_HIDE` only).
+fn set_ext_popup_visible(state: &Arc<CefState>, show: bool) {
+    let shared = {
+        let slot = crate::engine::cef_state::lock(&state.ext_popup_shared);
+        slot.clone()
+    };
+    let Some(shared) = shared else {
+        return;
+    };
+    {
+        let mut guard = super::lock_state(&shared);
+        guard.visible = show;
+    }
+    // Tab id for apply: derive from the published shared via the
+    // browser map is engine-owned; use the popup band key stored by
+    // `open_extension_popup` in `ext_popup_tab_id`.
+    let tab_id = state
+        .ext_popup_tab_id
+        .load(std::sync::atomic::Ordering::Acquire);
+    if tab_id != 0 {
+        super::creation::apply_tab_window(tab_id, &shared);
+    }
+}
+
+/// Engine seam (Task 7): open the first enabled extension's action
+/// popup (uBOLite in practice). Returns false — honestly — when no
+/// enabled extension with a popup exists yet.
+pub(crate) fn open_extension_popup(state: &Arc<CefState>, ops: &mut CefOps) -> bool {
+    let handle = ensure_host(state);
+    let mut guard = crate::engine::cef_state::lock(&handle);
+    for ext in guard.extensions() {
+        if !ext.enabled {
+            continue;
+        }
+        // `action_clicked` returns the popup URL when the action has
+        // one (and fires onClicked otherwise).
+        if let Some(url) = guard.action_clicked(ext.key, None, ops) {
+            state
+                .ext_popup_tab_id
+                .store(popup_tab_id(ext.key), std::sync::atomic::Ordering::Release);
+            let (waker, parent) = (ops.waker.clone(), ops.parent_hwnd);
+            drop(guard);
+            let mut task = CreatePopupTask::new(Arc::clone(state), waker, parent, url, ext.key);
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+            return true;
+        }
+    }
+    false
+}
+
+/// Engine seam (Task 7): hide the extension popup child.
+pub(crate) fn close_extension_popup(state: &Arc<CefState>) {
+    let mut task = ExtPopupVisibilityTask::new(Arc::clone(state), false);
+    let _ = post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    pub(super) struct CreatePopupTask {
+        state: Arc<CefState>,
+        waker: UiWaker,
+        parent_hwnd: isize,
+        url: String,
+        ext: ExtKey,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            create_popup_browser(
+                &self.state,
+                &self.waker,
+                self.parent_hwnd,
+                &self.url,
+                self.ext,
+            );
+        }
+    }
 }
 
 /// Answer a bridge `prompt()` synchronously (Task 4 transport (a)).
