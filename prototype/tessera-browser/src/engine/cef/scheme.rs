@@ -1337,6 +1337,23 @@ mod tests {
     }
 
     #[test]
+    fn shipped_page_done_screen_has_indulge_without_restart_preview() {
+        let html = super::WELCOME_HTML;
+        assert!(
+            html.contains("id=\"openBtn\">Indulge</button>"),
+            "done screen keeps Indulge verbatim"
+        );
+        assert!(
+            !html.contains("againBtn") && !html.contains("Restart preview"),
+            "owner override: no Restart preview button or listener"
+        );
+        assert!(
+            !html.contains("reset_preview"),
+            "no page path sends reset_preview any more"
+        );
+    }
+
+    #[test]
     fn shipped_page_has_import_preview_callback_and_honest_snapshot_copy() {
         let html = super::WELCOME_HTML;
         assert!(

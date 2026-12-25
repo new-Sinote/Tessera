@@ -471,7 +471,6 @@
             <div class="summary" id="summaryList"></div>
             <div class="actions-hero">
               <button type="button" class="btn btn--primary" id="openBtn">Indulge</button>
-              <button type="button" class="btn btn--ghost" id="againBtn">Restart preview</button>
             </div>
             <p class="demo-status" id="demoStatus" aria-live="polite"></p>
           </section>
@@ -1139,22 +1138,6 @@
   el("wizard").addEventListener("submit", function (ev) { ev.preventDefault(); });
   el("openBtn").addEventListener("click", function () {
     notifyHost("open_new_tab");
-  });
-  el("againBtn").addEventListener("click", function () {
-    notifyHost("reset_preview");
-    el("wizard").reset();
-    document.querySelectorAll('input[name="essential"]').forEach(function (i) {
-      if (i.value.indexOf("custom-") === 0) i.closest("label").remove();
-    });
-    skipped = false;
-    resetImportPreviewView();
-    navStack = [];
-    el("essentialInput").value = "";
-    el("addHint").textContent = "";
-    el("presetLede").textContent = PRESET_BLURBS.balanced;
-    updateEssentialCount();
-    syncBrowserCopy();
-    show(0, false);
   });
   /* The Esc key is single-owned by the shell: the page never handles
      it. The Skip button above sends the skip action via skip(). */
