@@ -7,6 +7,25 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 
 ---
 
+## 2026-12-25 — IME live test (owner screenshot: literal `kon`, no candidates)
+
+### Japanese IME composition never engages in the address bar
+- **Status:** confirmed (open)
+- **Found:** 2026-12-25, owner screenshot `{2C3CCC3F-...}.png` —
+  omnibox focused (orange ring), typed `kon`, text stays literal
+  Latin, no composing underline, no candidate window.
+- **Environment:** Microsoft Japanese IME installed (`ja` +
+  IME keyboard, tray menu shows Hiragana/IME Pad/etc.). Omnibox is
+  gpui-kit's `Input` (`shell/sidebar.rs:173-188`,
+  `shell/mod.rs:928,1079`).
+- **Expected:** typing `kon` composes (`こん`), Space/Enter converts
+  to candidates (`今`…), final Enter navigates.
+- **Next step:** determine whether gpui-kit `Input` on Windows
+  receives IME composition events in this GPUI version, or whether
+  focus/mouse handling consumes keystrokes before the IME; fix in
+  the shell (or track as upstream limitation). Re-verify with a
+  composition capture.
+
 ## 2026-12-25 — Right-click page menu renders as full-width top bar (owner screenshot)
 
 ### Right-click opens a full-width top menu bar instead of a cursor context menu
