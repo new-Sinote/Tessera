@@ -285,6 +285,51 @@ function Shot([string]$name) {
     $bmp.Dispose()
     Write-Output "SHOT $name $($size -join 'x')"
 }
+function Get-Pixel([string]$file, [int]$x, [int]$y) {
+    $bmp = [System.Drawing.Bitmap]::FromFile((Join-Path $OutDir $file))
+    try { $c = $bmp.GetPixel($x, $y); return @([int]$c.R, [int]$c.G, [int]$c.B) }
+    finally { $bmp.Dispose() }
+}
+function Test-IsLightPixel($rgb) {
+    return ($rgb[0] -ge 150 -and $rgb[1] -ge 150 -and $rgb[2] -ge 150)
+}
+function Get-ShotState([string]$file) {
+    # 'wizard' = the welcome CTA (#cbd0d4) or Fresh-start button is
+    # lit. Exact-CTA match (not just "light") so a bright desktop
+    # photo behind a closed wizard cannot false-positive. The first
+    # click into the CEF child can advance a step, so state (not
+    # step index) is the assertion.
+    $cta = Get-Pixel $file 635 588
+    if ($cta[0] -eq 203 -and $cta[1] -eq 208 -and $cta[2] -eq 212) { return 'wizard' }
+    $fresh = Get-Pixel $file 1210 700
+    if ($fresh[0] -eq 203 -and $fresh[1] -eq 208 -and $fresh[2] -eq 212) { return 'wizard' }
+    return 'other'
+}
+function Get-RowBandHeight([string]$file) {
+    # Distance between the centres of the two sidebar tab rows at
+    # x=135: the selected row is a brighter segment than the row
+    # below it, so the step between segment middles equals the row
+    # height: comfortable 36px, compact 28px (1536x1095). This is
+    # colour-independent (Acrylic photo backgrounds shift absolute
+    # values). Returns -1 when no two segments are found
+    # (wrong resolution/state). Probed Task 9, re-probed fix 1.
+    $bmp = [System.Drawing.Bitmap]::FromFile((Join-Path $OutDir $file))
+    try {
+        $segs = @()
+        $prev = -1.0; $start = 150
+        for ($y = 150; $y -le 240; $y++) {
+            $c = $bmp.GetPixel(135, $y)
+            $lum = ([int]$c.R + [int]$c.G + [int]$c.B) / 3.0
+            if ($prev -lt 0) { $prev = $lum; continue }
+            if ([Math]::Abs($lum - $prev) -ge 8) {
+                if ($y - $start -ge 12) { $segs += [pscustomobject]@{ Start = $start; Mid = [int](($start + $y - 1) / 2) } }
+                $start = $y; $prev = $lum
+            }
+        }
+        if ($segs.Count -lt 2) { return -1 }
+        return [int]($segs[1].Mid - $segs[0].Mid)
+    } finally { $bmp.Dispose() }
+}
 function GoUrl([string]$url) {
     DoClick 110 58
     Start-Sleep -Milliseconds 250
@@ -317,6 +362,10 @@ try {
     $isoProfile = Join-Path $OutDir ('profile-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force $isoProfile | Out-Null
     $env:TESSERA_PROFILE_DIR = $isoProfile
+    # Opaque backdrop: the Acrylic photo blur shifts the sidebar
+    # band colours run-to-run; the opaque ground is the probed
+    # condition for the row-band assertions below.
+    $env:TESSERA_BACKDROP = 'opaque'
     $proc = Start-Process -FilePath $Exe -ArgumentList '--engine=cef' -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $null = $proc.Handle
     for ($i = 0; $i -lt 150; $i++) {
@@ -348,30 +397,48 @@ try {
     Shot '00b-welcome-500ms'
     Start-Sleep -Milliseconds 1500
     Shot '00c-welcome-settled'
-    # First-frame polish: the page-card sample must not be white
-    # (browser background == card ground #1f1f1f == html background).
-    $sample = $null
-    try {
-        $bmp = [System.Drawing.Bitmap]::FromFile((Join-Path $OutDir '00c-welcome-settled.png'))
-        $px = $bmp.GetPixel(900, 100)
-        $bmp.Dispose()
-        $sample = "r=$($px.R) g=$($px.G) b=$($px.B)"
-    } catch { $sample = "sample failed: $_" }
-    Check 'welcome first frame is not white (settled card sample 900,100)' ($sample -match '^r=(\d+) g=\1 b=\1$' -and [int]([regex]::Match($sample, 'r=(\d+)').Groups[1].Value) -lt 80) $sample
+    # First-frame polish (Task 9 fix round 1): EVERY early shot must
+    # be wizard-state and its card ground must be dark #1f1f1f —
+    # browser background (scheme-aware helper) == --card == html
+    # background. Any white frame fails here. Card points sit in
+    # card-only areas, valid on step 0 and step 1 alike.
+    foreach ($shot in @('00-welcome-first.png', '00b-welcome-500ms.png', '00c-welcome-settled.png')) {
+        $state = Get-ShotState $shot
+        Check "$shot is wizard-open (CTA/Fresh pixel lit)" ($state -eq 'wizard') $state
+        $ok = $true; $detail = ''
+        foreach ($pt in @(@(900, 100), @(400, 100), @(900, 1000))) {
+            $rgb = Get-Pixel $shot $pt[0] $pt[1]
+            $detail += "$($pt[0]),$($pt[1])=$($rgb -join ',') "
+            if (-not ($rgb[0] -eq 31 -and $rgb[1] -eq 31 -and $rgb[2] -eq 31)) { $ok = $false }
+        }
+        Check "$shot card ground is exactly 31,31,31 (no white first frame)" $ok $detail
+    }
     # First click only focuses the CEF child; click the button again.
     [void](DoClick $welcomeStartBtn[0] $welcomeStartBtn[1])
     Start-Sleep -Milliseconds 700
     [void](DoClick $welcomeStartBtn[0] $welcomeStartBtn[1])
     Start-Sleep -Milliseconds 1000
     Shot '00d-welcome-browser-step'
-    [void](DoClick $welcomeFreshBtn[0] $welcomeFreshBtn[1])
-    Start-Sleep -Milliseconds 1000
+    $stateD = Get-ShotState '00d-welcome-browser-step.png'
+    Check '00d is wizard-open after Choose clicks' ($stateD -eq 'wizard') $stateD
+    # Fresh start advances to the preset step unless a stray click
+    # already did; click only while still on the browser step.
+    if ((Get-ShotState '00d-welcome-browser-step.png') -eq 'wizard') {
+        $fresh = Get-Pixel '00d-welcome-browser-step.png' 1210 700
+        if (Test-IsLightPixel $fresh) {
+            [void](DoClick $welcomeFreshBtn[0] $welcomeFreshBtn[1])
+            Start-Sleep -Milliseconds 1000
+        }
+    }
     Shot '00e-welcome-preset-step'
+    $bandBefore = Get-RowBandHeight '00e-welcome-preset-step.png'
+    Check 'preset entry shows comfortable row band (~36px step)' ($bandBefore -ge 30 -and $bandBefore -le 40) "band=$bandBefore"
     [void](DoClick $welcomeCalmRow[0] $welcomeCalmRow[1])
     Start-Sleep -Milliseconds 1200
     ParkCursor
     Shot '00f-welcome-calm-compact'
-    Check 'Calm click previews on the real sidebar (screenshot 00f)' $true 'compact rows expected beside the wizard'
+    $bandAfter = Get-RowBandHeight '00f-welcome-calm-compact.png'
+    Check 'Calm compacts the real sidebar row band (~36px->~28px step)' ($bandAfter -ge 22 -and $bandAfter -le 32 -and $bandAfter -lt $bandBefore) "before=$bandBefore after=$bandAfter"
     [void](DoClick $welcomeContinueBtn[0] $welcomeContinueBtn[1])
     Start-Sleep -Milliseconds 1000
     Shot '00g-welcome-essentials-step'
@@ -380,7 +447,9 @@ try {
     [void](DoClick $welcomeFinishBtn[0] $welcomeFinishBtn[1])
     Start-Sleep -Milliseconds 1800
     Shot '01b-after-welcome-finish'
-    Check 'Finish persists welcome_completed before relaunch' (Test-Path (Join-Path $isoProfile 'settings.json')) $isoProfile
+    $stateAfter = Get-ShotState '01b-after-welcome-finish.png'
+    Check 'Finish closes the wizard (CTA pixel dark)' ($stateAfter -ne 'wizard') $stateAfter
+    Check 'settings.json exists after Finish (content asserted at step 14)' (Test-Path (Join-Path $isoProfile 'settings.json')) $isoProfile
 
     # 1. Navigate to local interaction page via omnibox paste (HTTP loopback).
     GoUrl 'http://127.0.0.1:8765/test-page-stage1b.html'
@@ -549,7 +618,10 @@ try {
     Write-Output "FOCUS_RELAUNCH=$(Focus)"
     ParkCursor
     Shot '15-relaunch-no-welcome'
-    Check 'relaunch title is Tessera (no wizard gate)' ([Native]::Title($hwnd) -eq 'Tessera') ([Native]::Title($hwnd))
+    $relaunchState = Get-ShotState '15-relaunch-no-welcome.png'
+    Check 'relaunch shows no wizard (CTA/Fresh pixels dark)' ($relaunchState -ne 'wizard') $relaunchState
+    $bandRelaunch = Get-RowBandHeight '15-relaunch-no-welcome.png'
+    Check 'relaunch keeps compact row band (~28px step)' ($bandRelaunch -ge 22 -and $bandRelaunch -le 32) "band=$bandRelaunch"
     DoClick 255 21
     $exited = $proc.WaitForExit(20000)
     Check 'relaunch close exits clean' ($exited -and $proc.ExitCode -eq 0) ("exited=$exited code=$(if ($exited) { $proc.ExitCode } else { 'n/a' })")

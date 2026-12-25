@@ -4075,7 +4075,7 @@ impl BrowserShell {
         let mut create_refused = false;
         if let Some(engine) = self.engine.as_mut() {
             if let Some(rect) = welcome_rect {
-                create_refused = !engine.create_welcome_browser(rect);
+                create_refused = !engine.create_welcome_browser(rect, self.dark_mode);
             }
             engine.sync_space_keys(&keys);
             engine.reconcile(&valid_tabs, active_ref, &panes);

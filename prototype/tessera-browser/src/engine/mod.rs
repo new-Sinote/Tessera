@@ -564,10 +564,12 @@ impl Engine {
     }
 
     /// Create (or reposition) the dedicated welcome browser serving
-    /// `tessera://welcome` in the given physical page rect. Not a session
+    /// `tessera://welcome` in the given physical page rect. `dark`
+    /// is the shell's current appearance; it selects the first-frame
+    /// background that matches the page card ground. Not a session
     /// tab: never persisted, never reconciled by tab id.
-    pub fn create_welcome_browser(&mut self, bounds: (i32, i32, i32, i32)) -> bool {
-        self.inner.create_welcome_browser(bounds)
+    pub fn create_welcome_browser(&mut self, bounds: (i32, i32, i32, i32), dark: bool) -> bool {
+        self.inner.create_welcome_browser(bounds, dark)
     }
 
     /// Destroy the dedicated welcome browser (existing close-task path).

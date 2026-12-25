@@ -226,6 +226,11 @@ pub(crate) struct SharedState {
     /// Dedicated welcome browser (not a session tab): set at creation;
     /// gates the `tessera://welcome` browse/scheme exceptions.
     welcome: bool,
+    /// Shell appearance deadline for the welcome browser's first-frame
+    /// background (dark = card #1f1f1f, light = #ffffff), published by
+    /// `create_welcome_browser` before the create task is posted and
+    /// read by `creation.rs` on the CEF UI thread.
+    welcome_dark: bool,
 }
 
 impl Default for SharedState {
@@ -272,6 +277,7 @@ impl Default for SharedState {
             icon_url: None,
             dev_tools_open: false,
             welcome: false,
+            welcome_dark: true,
             js_eval_results: std::collections::HashMap::new(),
         }
     }
@@ -569,7 +575,7 @@ impl CefEngine {
     /// calling again with the same rect is a no-op once created; a new
     /// rect repositions via the existing apply path. Returns false only
     /// when shutting down or the creation task could not be queued.
-    pub fn create_welcome_browser(&mut self, bounds: (i32, i32, i32, i32)) -> bool {
+    pub fn create_welcome_browser(&mut self, bounds: (i32, i32, i32, i32), dark: bool) -> bool {
         if self.shutting_down {
             return false;
         }
@@ -592,6 +598,7 @@ impl CefEngine {
                         let created = state.created;
                         state.bounds = Some(bounds);
                         state.visible = true;
+                        state.welcome_dark = dark;
                         // NOTE (fix round 1): error_suspended is NOT
                         // cleared here. A load failure recorded before
                         // this reposition must survive until the shell
@@ -619,6 +626,7 @@ impl CefEngine {
                     state.create_posted = true;
                     state.bounds = Some(bounds);
                     state.visible = true;
+                    state.welcome_dark = dark;
                     // Genuine recreate (not a reposition): a stale
                     // load failure from the dead attempt is superseded
                     // by the new attempt, so clearing here is safe.
@@ -645,6 +653,7 @@ impl CefEngine {
         }
         let shared = Arc::new(Mutex::new(SharedState {
             welcome: true,
+            welcome_dark: dark,
             bounds: Some(bounds),
             visible: true,
             create_posted: true,
