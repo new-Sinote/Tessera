@@ -490,13 +490,17 @@
   /* `detected` is provided by the host's existence-only detector;
      empty means none found. The first detected browser is preselected. */
   var DETECTED = [];
-  var BROWSERS = [
-    { id: "arczen", name: "Arc / Zen", desc: "Vertical tabs and workspaces" },
-    { id: "chromeedge", name: "Chrome / Edge", desc: "Classic tab and address bar habits" },
-    { id: "firefoxfloorp", name: "Firefox / Floorp", desc: "Familiar shortcuts, privacy-first feel" },
-    { id: "vivaldi", name: "Vivaldi", desc: "Panel-first layout" },
-    { id: "braveprivacy", name: "Brave / Privacy", desc: "Strict blocking by default" }
-  ];
+  /* Familiar-layout descriptions by origin group (several exact
+     detected browsers can share one group). Each detected browser
+     still gets its own row + exact id; only the layout offer is
+     grouped. */
+  var ORIGIN_DESC = {
+    arczen: "Vertical tabs and workspaces",
+    chromeedge: "Classic tab and address bar habits",
+    firefoxfloorp: "Familiar shortcuts, privacy-first feel",
+    vivaldi: "Panel-first layout",
+    braveprivacy: "Strict blocking by default"
+  };
   var IMPORTS = [
     { id: "bookmarks", name: "Bookmarks", desc: "Preview the list before copying", checked: true },
     { id: "history", name: "History", desc: "Recent history, within your retention setting" },
@@ -764,31 +768,35 @@
 
   function renderDetected() {
     var line = el("detectedLine");
-    if (DETECTED.length === 0) {
+    var names = DETECTED.map(function (e) { return e.name; }).filter(Boolean);
+    if (names.length === 0) {
       line.textContent = "No other browser was detected on this PC.";
     } else {
-      line.textContent = "Detected on this PC: " + DETECTED.join(", ") + ".";
+      line.textContent = "Detected on this PC: " + names.join(", ") + ".";
     }
   }
-  function detectedGroupId(name) {
-    var s = name.toLowerCase();
-    if (s.indexOf("zen") !== -1) return "arczen";
-    if (s.indexOf("chrome") !== -1 || s.indexOf("edge") !== -1) return "chromeedge";
-    if (s.indexOf("firefox") !== -1 || s.indexOf("floorp") !== -1) return "firefoxfloorp";
-    if (s.indexOf("vivaldi") !== -1) return "vivaldi";
-    if (s.indexOf("brave") !== -1) return "braveprivacy";
-    return "";
+  /* Exact id -> origin group for the familiar-layout offer. The
+     detected entry carries its group; the table is the fallback for
+     a bare id (and for the legacy group ids themselves). */
+  function originOfExact(id) {
+    for (var i = 0; i < DETECTED.length; i++) {
+      if (DETECTED[i].id === id) return DETECTED[i].origin || "";
+    }
+    var table = { zen: "arczen", chrome: "chromeedge", edge: "chromeedge", brave: "braveprivacy", firefox: "firefoxfloorp", floorp: "firefoxfloorp", vivaldi: "vivaldi" };
+    return table[id] || "";
   }
   var browsersBound = false;
   function renderBrowsers() {
     var wrap = el("browserRows");
     wrap.innerHTML = "";
-    var ids = DETECTED.map(detectedGroupId).filter(Boolean);
-    el("browserFieldset").hidden = ids.length === 0;
+    el("browserFieldset").hidden = DETECTED.length === 0;
     var first = true;
-    BROWSERS.forEach(function (b) {
-      if (ids.indexOf(b.id) === -1) return;
-      wrap.appendChild(radioRow("browser", { id: b.id, name: b.name, desc: b.desc, badge: "Detected", checked: first }));
+    DETECTED.forEach(function (e) {
+      var desc = ORIGIN_DESC[e.origin] || "";
+      if (e.importable === false) {
+        desc = (desc ? desc + " · " : "") + "Import unavailable — no profile found";
+      }
+      wrap.appendChild(radioRow("browser", { id: e.id, name: e.name, desc: desc, badge: "Detected", checked: first }));
       first = false;
     });
     if (!browsersBound) {
@@ -800,14 +808,18 @@
       });
     }
   }
-  /* Host push (engine -> page): existence-only detected display
-     names after the welcome main-frame load. Names are untrusted
-     text here: rendered only via textContent in
-     renderDetected/radioRow. Idempotent — a second push (reload)
-     re-renders the same rows without duplicating listeners. */
-  window.__tesseraDetected = function (names) {
-    if (!Array.isArray(names)) return;
-    DETECTED = names.filter(function (n) { return typeof n === "string" && n !== ""; });
+  /* Host push (engine -> page): existence-only detected browsers
+     ({id, name, origin, importable}) after the welcome main-frame
+     load. Every field is untrusted text here: rendered only via
+     textContent in renderDetected/radioRow. Idempotent — a second
+     push (reload) re-renders the same rows without duplicating
+     listeners. */
+  window.__tesseraDetected = function (entries) {
+    if (!Array.isArray(entries)) return;
+    DETECTED = entries.filter(function (e) {
+      return e && typeof e === "object" && typeof e.id === "string" && e.id !== ""
+        && typeof e.name === "string" && e.name !== "";
+    });
     renderDetected();
     renderBrowsers();
     syncBrowserCopy();
@@ -829,7 +841,8 @@
     wrap.addEventListener("change", function (ev) {
       if (ev.target.value !== "familiar") return;
       var picked = checkedInput("browser");
-      if (picked) notifyHost("preview_origin", { origin: picked.value });
+      var origin = picked ? originOfExact(picked.value) : "";
+      if (origin) notifyHost("preview_origin", { origin: origin });
     });
   }
   var PRESET_BLURBS = {
@@ -984,6 +997,14 @@
     else if (step === 3) next = 4;
     else if (step === 4) {
       var choice = checkedInput("layout");
+      // Leaving with the familiar layout (checked by default, no
+      // change event) still previews its origin group, so Finish
+      // persists the layout the user saw.
+      if (!choice || choice.value === "familiar") {
+        var pickedBrowser = checkedInput("browser");
+        var pickedOrigin = pickedBrowser ? originOfExact(pickedBrowser.value) : "";
+        if (pickedOrigin) notifyHost("preview_origin", { origin: pickedOrigin });
+      }
       next = !choice || choice.value === "familiar" ? 7
         : choice.value === "explore" ? 5 : 6;
     }

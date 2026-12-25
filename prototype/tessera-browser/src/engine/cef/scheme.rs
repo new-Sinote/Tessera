@@ -262,27 +262,55 @@ fn valid_detected_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
 }
 
-/// Host-to-page push script for detected browser display names
-/// (existence-only detection; names only — no paths ever cross).
-/// The JSON array is parsed, every entry validated, and the array
-/// re-serialized before interpolation, mirroring the import-preview
-/// push. Malformed or oversize payloads are dropped whole.
+/// Exact per-browser ids the detected push may carry (one per
+/// detector spec; see `platform::browser_detect::stable_id_for`).
+const DETECTED_IDS: [&str; 7] = [
+    "zen", "chrome", "edge", "brave", "firefox", "floorp", "vivaldi",
+];
+/// Grouped origin ids the detected push may carry (familiar-layout
+/// mapping; several exact browsers share one group).
+const DETECTED_ORIGINS: [&str; 5] = [
+    "arczen",
+    "chromeedge",
+    "firefoxfloorp",
+    "vivaldi",
+    "braveprivacy",
+];
+
+/// Host-to-page push script for detected browsers (existence-only
+/// detection; exact id + display name + origin group + importable
+/// flag — no paths ever cross). The JSON array is parsed, every
+/// entry validated against the allowlists above, and rebuilt with
+/// only those four keys before re-serialization, mirroring the
+/// import-preview push. Malformed or oversize payloads drop whole.
 pub(super) fn welcome_detected_script(payload_json: &str) -> Option<String> {
     if payload_json.len() > MAX_DETECTED_PAYLOAD_BYTES {
         return None;
     }
     let value: serde_json::Value = serde_json::from_str(payload_json).ok()?;
-    let names = value.as_array()?;
-    if names.len() > 16 {
+    let entries = value.as_array()?;
+    if entries.len() > 16 {
         return None;
     }
-    let mut clean: Vec<&str> = Vec::with_capacity(names.len());
-    for name in names {
-        let name = name.as_str()?;
-        if !valid_detected_name(name) {
+    let mut clean: Vec<serde_json::Value> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let object = entry.as_object()?;
+        let id = object.get("id")?.as_str()?;
+        let name = object.get("name")?.as_str()?;
+        let origin = object.get("origin")?.as_str()?;
+        let importable = object.get("importable")?.as_bool()?;
+        if !DETECTED_IDS.contains(&id)
+            || !valid_detected_name(name)
+            || !DETECTED_ORIGINS.contains(&origin)
+        {
             return None;
         }
-        clean.push(name);
+        clean.push(serde_json::json!({
+            "id": id,
+            "name": name,
+            "origin": origin,
+            "importable": importable,
+        }));
     }
     let json = serde_json::to_string(&clean).ok()?;
     Some(format!("window.__tesseraDetected?.({json});"))
@@ -1047,39 +1075,43 @@ mod tests {
     }
 
     #[test]
-    fn welcome_detected_script_validates_names_before_interpolation() {
+    fn welcome_detected_script_validates_entries_before_interpolation() {
         use super::welcome_detected_script;
-        // Detector display names round-trip parse + re-serialize.
-        let ok =
-            welcome_detected_script(r#"["Google Chrome","Microsoft Edge"]"#).expect("valid names");
+        // Exact entries round-trip parse + re-serialize with only the
+        // four known keys (extra keys are dropped by the rebuild).
+        let ok = welcome_detected_script(
+            r#"[{"id":"chrome","name":"Google Chrome","origin":"chromeedge","importable":true,"path":"C:\\secret"}]"#,
+        )
+        .expect("valid entry");
         assert!(
             ok.starts_with("window.__tesseraDetected?.(") && ok.ends_with(");"),
             "{ok}"
         );
-        assert!(ok.contains("\"Google Chrome\""), "{ok}");
+        assert!(ok.contains("\"id\":\"chrome\""), "{ok}");
+        assert!(ok.contains("\"importable\":true"), "{ok}");
+        assert!(!ok.contains("secret"), "no profile paths cross: {ok}");
         // Empty list is the honest no-browsers push.
         assert_eq!(
             welcome_detected_script("[]").as_deref(),
             Some("window.__tesseraDetected?.([]);")
         );
-        // Non-arrays, non-strings, quotes/markup, non-ASCII, and empty
-        // or overlong entries are refused whole.
+        // Non-arrays, non-objects, unknown ids/origins, bad names, and
+        // non-bool importable are refused whole.
         for bad in [
             "{}",
             "[1]",
-            "[\"a\\\"b\"]",
-            "[\"<script>\"]",
-            "[\"\"]",
-            "[\"München\"]",
+            "[\"Google Chrome\"]",
+            r#"[{"id":"evil","name":"Google Chrome","origin":"chromeedge","importable":true}]"#,
+            r#"[{"id":"chrome","name":"Google Chrome","origin":"evil","importable":true}]"#,
+            r#"[{"id":"chrome","name":"a\"b","origin":"chromeedge","importable":true}]"#,
+            r#"[{"id":"chrome","name":"Google Chrome","origin":"chromeedge","importable":"yes"}]"#,
+            r#"[{"id":"chrome","name":"Google Chrome","origin":"chromeedge"}]"#,
         ] {
             assert_eq!(welcome_detected_script(bad), None, "{bad}");
         }
-        let overlong = format!("[\"{}\"]", "a".repeat(33));
-        assert_eq!(welcome_detected_script(&overlong), None);
-        let too_many = format!(
-            "[{}]",
-            (0..17).map(|_| "\"Firefox\"").collect::<Vec<_>>().join(",")
-        );
+        let entry =
+            r#"{"id":"chrome","name":"Google Chrome","origin":"chromeedge","importable":true}"#;
+        let too_many = format!("[{}]", vec![entry; 17].join(","));
         assert_eq!(welcome_detected_script(&too_many), None);
         let oversize = format!(
             "{{\"names\":{}}}",

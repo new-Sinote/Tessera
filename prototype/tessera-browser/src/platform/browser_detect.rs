@@ -20,6 +20,33 @@ pub enum BrowserKind {
     Firefox,
 }
 
+/// Stable per-browser id for a detected browser (exact import
+/// source): unique per display name, across origin groups.
+pub fn stable_id_for(display_name: &str) -> &'static str {
+    match display_name {
+        "Zen Browser" => "zen",
+        "Google Chrome" => "chrome",
+        "Microsoft Edge" => "edge",
+        "Brave" => "brave",
+        "Firefox" => "firefox",
+        "Floorp" => "floorp",
+        "Vivaldi" => "vivaldi",
+        _ => "",
+    }
+}
+
+/// Grouped origin id for a browser origin (familiar-layout packs):
+/// several exact browsers can share one group.
+pub const fn origin_group_id(origin: BrowserOrigin) -> &'static str {
+    match origin {
+        BrowserOrigin::ArcZen => "arczen",
+        BrowserOrigin::ChromeEdge => "chromeedge",
+        BrowserOrigin::FirefoxFloorp => "firefoxfloorp",
+        BrowserOrigin::Vivaldi => "vivaldi",
+        BrowserOrigin::BravePrivacy => "braveprivacy",
+    }
+}
+
 /// One detected browser (existence evidence only).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedBrowser {
@@ -30,6 +57,14 @@ pub struct DetectedBrowser {
     pub profile_dir: Option<PathBuf>,
     /// Static profile family for this browser (importer dispatch).
     pub kind: BrowserKind,
+}
+
+impl DetectedBrowser {
+    /// Exact stable id for this browser (see [`stable_id_for`]).
+    #[must_use]
+    pub fn stable_id(&self) -> &'static str {
+        stable_id_for(self.display_name)
+    }
 }
 
 fn existing(candidate: &Path) -> Option<PathBuf> {
@@ -298,6 +333,48 @@ mod tests {
                 "Vivaldi"
             ]
         );
+    }
+
+    #[test]
+    fn stable_ids_and_origin_groups_are_exact_per_browser() {
+        let roots = TempRoots::new("stable");
+        for rel in [
+            r"Zen Browser\zen.exe",
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"Mozilla Firefox\firefox.exe",
+            r"Floorp\floorp.exe",
+        ] {
+            roots.touch(&roots.program_files.join(rel));
+        }
+        roots.touch(&roots.local.join(r"Vivaldi\Application\vivaldi.exe"));
+        let found = roots.detect();
+        let ids: Vec<&str> = found.iter().map(|b| b.stable_id()).collect();
+        assert_eq!(
+            ids,
+            ["zen", "chrome", "edge", "brave", "firefox", "floorp", "vivaldi"],
+            "each detected browser carries its own stable id"
+        );
+        let groups: Vec<&str> = found.iter().map(|b| origin_group_id(b.origin)).collect();
+        assert_eq!(
+            groups,
+            [
+                "arczen",
+                "chromeedge",
+                "chromeedge",
+                "braveprivacy",
+                "firefoxfloorp",
+                "firefoxfloorp",
+                "vivaldi"
+            ],
+            "grouped origin mapping stays available for familiar-layout purposes"
+        );
+        // Ids are unique per browser within one detection.
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "stable ids never collide: {ids:?}");
     }
 
     #[test]

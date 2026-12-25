@@ -82,13 +82,36 @@ pub fn welcome_action_allowed(frame_url: &str, browser_is_welcome: bool) -> bool
     browser_is_welcome && is_welcome_document_url(frame_url)
 }
 
-const BROWSER_IDS: [&str; 6] = [
+const BROWSER_IDS: [&str; 12] = [
     "arczen",
     "chromeedge",
     "firefoxfloorp",
     "vivaldi",
     "braveprivacy",
     "fresh",
+    // Exact per-browser stable ids (one detected browser each);
+    // `vivaldi` above doubles as its exact id (sole group member).
+    "zen",
+    "chrome",
+    "edge",
+    "brave",
+    "firefox",
+    "floorp",
+];
+/// Import-preview sources: exact ids plus legacy origin groups
+/// (back-compat). `fresh` has nothing to preview.
+const IMPORT_SOURCE_IDS: [&str; 11] = [
+    "arczen",
+    "chromeedge",
+    "firefoxfloorp",
+    "vivaldi",
+    "braveprivacy",
+    "zen",
+    "chrome",
+    "edge",
+    "brave",
+    "firefox",
+    "floorp",
 ];
 const ORIGIN_IDS: [&str; 5] = [
     "arczen",
@@ -168,10 +191,10 @@ pub fn parse_welcome_action(event: &str, query: &str) -> Result<WelcomeAction, S
         "import_preview_request" => {
             let params = parse_params(query)?;
             reject_unknown(&params, &["browser"])?;
-            // Origin groups only (`fresh` has nothing to preview).
+            // Exact ids + origin groups (`fresh` has nothing to preview).
             Ok(WelcomeAction::ImportPreviewRequest(enum_value(
                 required(&params, "browser")?,
-                &ORIGIN_IDS,
+                &IMPORT_SOURCE_IDS,
             )?))
         }
         "import_confirm" => {
@@ -444,6 +467,44 @@ mod tests {
                 "cookies".to_owned(),
                 "passwords".to_owned()
             ]))
+        );
+    }
+
+    #[test]
+    fn exact_browser_ids_select_and_preview_but_origin_stays_grouped() {
+        // Each detected browser's own stable id selects + previews.
+        for exact in [
+            "zen", "chrome", "edge", "brave", "firefox", "floorp", "vivaldi",
+        ] {
+            assert_eq!(
+                parse_welcome_action("select_browser", &format!("browser={exact}")),
+                Ok(WelcomeAction::SelectBrowser(exact.to_owned())),
+                "{exact} must select"
+            );
+            assert_eq!(
+                parse_welcome_action("import_preview_request", &format!("browser={exact}")),
+                Ok(WelcomeAction::ImportPreviewRequest(exact.to_owned())),
+                "{exact} must preview its exact source"
+            );
+            // Familiar-layout origin stays a group id, never an exact
+            // id — except `vivaldi`, whose exact id IS its group id
+            // (sole member), so it serves both roles there.
+            if exact == "vivaldi" {
+                assert_eq!(
+                    parse_welcome_action("preview_origin", "origin=vivaldi"),
+                    Ok(WelcomeAction::PreviewOrigin("vivaldi".to_owned()))
+                );
+            } else {
+                assert!(
+                    parse_welcome_action("preview_origin", &format!("origin={exact}")).is_err(),
+                    "{exact} is not an origin group"
+                );
+            }
+        }
+        // Legacy group ids keep working for select/preview (back-compat).
+        assert_eq!(
+            parse_welcome_action("select_browser", "browser=chromeedge"),
+            Ok(WelcomeAction::SelectBrowser("chromeedge".to_owned()))
         );
     }
 

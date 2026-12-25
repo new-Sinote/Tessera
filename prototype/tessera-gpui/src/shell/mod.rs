@@ -5315,6 +5315,46 @@ mod tests {
     }
 
     #[test]
+    fn welcome_import_preview_exact_id_resolves_exact_source(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Two browsers sharing the ChromeEdge origin: the exact id
+        // (`edge`) must resolve the Edge profile, not the first
+        // ChromeEdge entry (Chrome). The legacy group id still
+        // resolves by origin (first match).
+        let (mut shell, root) = import_fixture_shell("exactedge")?;
+        let edge_root = root.join("Edge User Data");
+        std::fs::create_dir_all(&edge_root)?;
+        if let Some(state) = &mut shell.welcome {
+            state
+                .browsers
+                .push(tessera_browser::platform::browser_detect::DetectedBrowser {
+                    origin: BrowserOrigin::ChromeEdge,
+                    display_name: "Microsoft Edge",
+                    exe_found: false,
+                    profile_dir: Some(edge_root.clone()),
+                    kind: tessera_browser::platform::browser_detect::BrowserKind::Chromium,
+                });
+        }
+        shell.request_welcome_import_preview("edge");
+        poll_until_import_preview(&mut shell);
+        let preview = shell
+            .welcome_preview
+            .as_ref()
+            .expect("welcome open")
+            .import_preview
+            .as_ref()
+            .expect("preview built");
+        assert_eq!(
+            preview.source.display_name, "Microsoft Edge",
+            "exact id resolves its own source"
+        );
+        assert_eq!(preview.source.profile_dir, edge_root);
+        shell.profile = None;
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
     fn welcome_preview_custom_reset_and_origin() -> Result<(), Box<dyn std::error::Error>> {
         let initial = Settings {
             welcome_completed: true, // re-run welcome

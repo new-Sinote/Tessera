@@ -181,15 +181,26 @@ wrap_task! {
     // the load handler's welcome main-frame load-end so the page JS
     // exists; the frame URL is re-checked here before executing, and
     // the script is built only through the validated scheme builder
-    // (names only — profile paths never cross to the page).
+    // (exact ids/names/flags only — profile paths never cross).
     pub(super) struct WelcomeDetectedTask {}
 
     impl Task {
         fn execute(&self) {
             let detected =
                 crate::platform::browser_detect::detect_installed_browsers_env();
-            let names: Vec<&str> = detected.iter().map(|b| b.display_name).collect();
-            let payload = serde_json::json!(names).to_string();
+            let entries: Vec<serde_json::Value> = detected
+                .iter()
+                .filter(|b| !b.stable_id().is_empty())
+                .map(|b| {
+                    serde_json::json!({
+                        "id": b.stable_id(),
+                        "name": b.display_name,
+                        "origin": crate::platform::browser_detect::origin_group_id(b.origin),
+                        "importable": b.profile_dir.is_some(),
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!(entries).to_string();
             let Some(script) = super::scheme::welcome_detected_script(&payload) else {
                 return;
             };

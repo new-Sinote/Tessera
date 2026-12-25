@@ -290,11 +290,18 @@ impl BrowserShell {
     /// to the detected profile with that origin. `None` when the
     /// detector found no profile dir for it (nothing to snapshot).
     fn resolve_import_source(&self, browser_id: &str) -> Option<BrowserProfileSource> {
-        let origin = welcome_origin_id(browser_id)?;
-        let detected = self
-            .welcome
-            .as_ref()
-            .and_then(|state| state.browsers.iter().find(|b| b.origin == origin))?;
+        // Exact stable id first (each detected browser is its own
+        // source); legacy origin-group ids fall back to the first
+        // detected browser in that group.
+        let state = self.welcome.as_ref()?;
+        let detected = state
+            .browsers
+            .iter()
+            .find(|b| b.stable_id() == browser_id)
+            .or_else(|| {
+                let origin = welcome_origin_id(browser_id)?;
+                state.browsers.iter().find(|b| b.origin == origin)
+            })?;
         BrowserProfileSource::from_detected(detected)
     }
 
