@@ -1,0 +1,92 @@
+# Problems — Tessera (living list)
+
+Tracker for bugs, missing features, and verification gaps found during
+live testing and analysis. Update as issues are found/confirmed/fixed.
+Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
+`wontfix/blocked`.
+
+---
+
+## 2026-12-25 — 150% DPI live test (owner screenshots)
+
+### Maximized bottom-edge clipping hides sidebar footer
+- **Status:** confirmed (open)
+- **Found:** 2026-12-25, owner screenshots `{238ABACF-...}.png`,
+  `{A850C98A-...}.png` + live rect measurement.
+- **Evidence:** maximized borderless window rect `-7,-7 .. 1714,968`
+  vs work area `0,0 .. 1707,960` at 150% DPI (window DPI 144).
+  Overlap: 7 px right, 8 px bottom, 7 px top/left. The sidebar
+  footer (gear, Space dots, add/downloads) sits at the very bottom
+  edge and is obscured by the taskbar when maximized.
+- **Expected:** maximized window stays inside the work area; footer
+  always visible/clickable.
+- **Next step:** clamp maximized placement to the work area (or inset
+  the shell content by the border bleed) in `tessera-gpui` startup;
+  re-verify with a maximized capture showing the full footer.
+
+### 150% DPI rendering itself
+- **Status:** verified-ok (no issue)
+- **Evidence:** window DPI reports 144, matching the monitor; text
+  and icons are sharp (not bitmap-scaled), no clipping of
+  pill/tabs/welcome content in owner screenshots.
+- Caveat: system/taskbar overall scale is 100% while the window is
+  150%, so relative sizes vs the taskbar look off — expected for a
+  per-window DPI test, not a Tessera defect.
+
+---
+
+## Tessera missing / blocked (from CONTEXT.md, carried in)
+
+### Cosmetic filtering — generic + procedural rules not applied
+- **Status:** partial (host rules shipped 2026-12-25, `101381a`)
+- Hostname EasyList `##`/`###` rules inject at load end; generic
+  class/id rules need a JS↔engine bridge (no V8 handler in this CEF
+  binding); procedural/scriptlet (`+js`) rules are never executed.
+  Shields copy states host-rules only.
+
+### Extensions runtime
+- **Status:** blocked — pinned CEF exposes no extension loading API.
+  UI honestly reports no runtime.
+
+### WebAuthn / passkeys, Widevine
+- **Status:** blocked by pinned CEF 158 surface / DRM licensing open.
+
+### Horizontal tab bar, Glance/peek
+- **Status:** not built. Tabs stay sidebar-only; welcome copy says so.
+
+### In-page autofill UI/capture incomplete
+- **Status:** partial — vault + HTTP-auth done; full in-page autofill
+  and save-on-submit capture not complete.
+
+### Developer tools live window unproven
+- **Status:** blocked — CEF distribution lacks `devtools_resources.pak`;
+  no CDP test client.
+
+### Multi-window, installer/updater/signing
+- **Status:** not built. Installer choice recorded: **NSIS** (owner,
+  2026-12-25). Signing keys are owner-held.
+
+### Screen-reader page tree + shell keyboard focus gaps
+- **Status:** not built / partial. No AccessKit page tree.
+
+### HTML welcome import preview payload not populated
+- **Status:** partial — GPUI fallback detector works; the CEF welcome
+  page's detected-browser list stays empty, so import steps are
+  unreachable in the CEF flow. GPUI overlay kept as fallback (owner
+  working on the HTML side).
+
+### SF Pro font distribution paperwork
+- **Status:** open with R7 — owner approved SF Pro use 2026-12-25;
+  subsetting/licence paperwork still tracked for release.
+
+### Borderless window follow-ups (live checks outstanding)
+- **Status:** open — sidebar-hidden CEF top-Y offset, snap-popup
+  behavior, mica/mica-alt contrast, bundle exe icon (CEF bootstrap's).
+  Drag-over footer-dot highlight shipped (CONTEXT corrected).
+
+### Hardware verification outstanding (owner-gated)
+- **Status:** open — CJK IME composition, Narrator/NVDA walkthrough,
+  Windows Hello live prompts, real-site login fills, Windows 10,
+  multi-monitor behavior, live H.264/AAC decode (treat as unsupported
+  until measured). Verified so far: one Windows 11 machine at 100%
+  scaling + 150% DPI window render (above).
