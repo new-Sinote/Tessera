@@ -4,15 +4,15 @@
 
 **Goal:** Port Ren's WebExtension stack (core/bridge/host) onto CEF, bundle uBlock Origin Lite unpacked, open its popup from the sidebar shield icon, then remove the built-in blocker.
 
-**Architecture:** Copy Ren's three engine-agnostic crates into `tessera-browser` as MPL-2.0 modules behind the existing `BrowserOps` trait; implement that trait over CEF (`tessera-extension://` scheme, hidden background browsers, renderer-injected content scripts, DNR in the resource-request handler, popup as anchored CEF child). Execution method chosen by owner rule (AGENTS.md autonomous, Native inline) — recorded here since no subagent dispatch was requested.
+**Architecture:** Copy Ren's three engine-agnostic crates into a new `tessera-extensions` crate (edition 2024 — Ren's code uses let-chains; `tessera-browser` stays edition 2021 and re-exports it as `crate::extensions`); implement the host's `BrowserOps` trait over CEF (`tessera-extension://` scheme, hidden background browsers, renderer-injected content scripts, DNR in the resource-request handler, popup as anchored CEF child). Execution method chosen by owner rule (AGENTS.md autonomous, Native inline) — recorded here since no subagent dispatch was requested.
 
-**Tech Stack:** Rust 2021 (crate edition), CEF `=158.1.1` pinned bindings, GPUI shell, Ren `ren-ext-core`/`ren-ext-bridge`/`ren-ext-host` (MPL-2.0) as source.
+**Tech Stack:** Rust 2021 (`tessera-browser`, `tessera-gpui`) + Rust 2024 (`tessera-extensions` only), CEF `=158.1.1` pinned bindings, GPUI shell, Ren `ren-ext-core`/`ren-ext-bridge`/`ren-ext-host` (MPL-2.0) as source.
 
 **Spec:** `docs/superpowers/specs/2026-12-25-ren-extensions-ublock-design.md`
 
 ## Global Constraints
 
-- MPL-2.0 headers preserved on every ported file; Ren `LICENSE` text copied to `src/extensions/LICENSE`; `NOTICE` entry added. Tessera-original glue stays Apache-2.0.
+- MPL-2.0 headers preserved on every ported file; Ren `LICENSE` text copied to `prototype/tessera-extensions/LICENSE`; `NOTICE` entry added. Tessera-original glue stays Apache-2.0. Edition 2024 only inside `tessera-extensions`.
 - No new network endpoints: uBO Lite is bundled unpacked and installed offline; `core/network.rs` inventory unchanged.
 - Full uBO (MV2/blocking webRequest) is out of scope; only uBO Lite (MV3/DNR) must work.
 - CEF invariants: `preflight()` first in every process; UI-thread affinity via posted tasks + `UiWaker`; child windows `SW_SHOWNOACTIVATE`/`SW_HIDE` only; flush DB/session before shutdown wait; GPUI teardown before `cef::shutdown()`.
