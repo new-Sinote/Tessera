@@ -7,16 +7,16 @@ disagree, current code and Git win.
 
 ## Snapshot
 
-- Date basis: 2026-12-23.
+- Date basis: 2026-12-25.
 - Working branch: `agent/overnight-2026-12-20`.
 - `main` is at `2354711` (unchanged). The agent branch carries the
   overnight queue slices A–D committed and pushed.
-- Last full Rust gate: browser 287/287, GPUI 121/121 (welcome-HTML
-  Tasks 1–9, 2026-12-23), fmt/clippy clean, plain + sandbox release
-  builds and bundle assembly passed; in-repo E2E harness 29/29 live
-  on an isolated profile (includes the fresh-profile HTML welcome
-  scenario + relaunch persistence). Rerun the gate before citing
-  counts after the next code change.
+- Last full Rust gate: browser 301/301, GPUI 124/124 (welcome
+  finishing items checkpoint–9, 2026-12-25), fmt/clippy clean,
+  release builds passed in both crates. Rerun the gate before citing
+  counts after the next code change. (Earlier gate: browser 287/287,
+  GPUI 121/121 for welcome-HTML Tasks 1–9, 2026-12-23, with in-repo
+  E2E harness 29/29 live on an isolated profile.)
 - Two untracked research files may exist locally
   (`docs/research/GUI_FRAMEWORK_COMPARISON.md`,
   `docs/research/PAINT_PATH_COMPARISON.md`); they are not part of the
@@ -150,12 +150,23 @@ Build a calm, fast, private Windows desktop browser in Rust:
   Essentials pin/unpin create real pinned tabs; custom-host favicons
   are fetched via CEF `download_image` on the welcome browser,
   cached memory-only, served at `/favicon/<host>`, and pushed to the
-  page with `execute_javascript`. Served fonts are Latin WOFF2
-  subsets (Display/Text/Mono Regular+Medium, 101,908 B total;
-  Display/Text 80,308 B) generated dev-time by
-  `scripts/subset-welcome-fonts.py` from the mockup OTFs — the full
-  OTFs are not shipped; SF Pro distribution approved by owner
-  2026-12-25 (subsetting/licence paperwork still tracked with R7).
+  page with `execute_javascript`. After the welcome main frame
+  loads, the engine runs existence-only detection
+  (`detect_installed_browsers_env`) and pushes exact per-browser
+  entries (`{id, name, origin, importable}` — no profile paths) to
+  `window.__tesseraDetected`; each detected browser is its own row
+  and import source (stable ids `zen/chrome/edge/brave/firefox/
+  floorp/vivaldi`), while the familiar-layout offer stays on the
+  grouped origin id. Completion is host-confirmed: the shell
+  pushes `__tesseraSaveResult` (complete/skip success or failure)
+  and the page shows its done screen (or re-enables Finish) only
+  from that push; the welcome browser is retained until Indulge.
+  The done screen has a single Indulge button (Restart preview
+  removed per owner override). Served fonts are Latin WOFF2
+  subsets of the shell's bundled Geist TTFs (Regular/Medium/
+  SemiBold + Geist Mono Regular, 40,640 B total) generated
+  dev-time by `scripts/subset-welcome-fonts.py`; the former SF
+  subsets were removed and their names fail closed (404).
   First frame: welcome `BrowserSettings`
   background `0xFF1F1F1F` == `--card: #1f1f1f` == HTML `html`
   background (live pixel sample 31,31,31, no white frame).
@@ -166,13 +177,17 @@ Build a calm, fast, private Windows desktop browser in Rust:
   persists `welcome_completed` + compact density, relaunch keeps
   both, clean exit 0, no orphans; favicon `execute_javascript`
   push proven live: 404 → download 200 → cached → push → re-request
-  200). Kept because (a) the import-preview push *payload* is still
-  not live-exercised — the HTML page's detected-browser list is
-  never populated by the host (`DETECTED` stays empty in the page),
-  so the import steps are unreachable in the CEF flow today, and
-  (b) the overlay is the only no-blank-pane degrade path when the
+  200). Since Task 9 the host populates the detected list and
+  every push payload is unit-tested, and the importer was verified
+  against a synthetic fixture profile (preview 3 bookmarks + 2
+  history, apply idempotent, source bytes unchanged — see the
+  finishing report in the session temp dir). The overlay is kept
+  because (a) the in-app CDP import/visual runs were not completed
+  (a running owner instance held the session-wide single-instance
+  mutex, so a second app could not launch without disturbing it),
+  and (b) it remains the only no-blank-pane degrade path when the
   welcome browser fails to load. Revisit removal once the import
-  path is live-proven in the page.
+  path is live-proven in the running app.
 - Settings includes Appearance, Performance, Privacy, Features, Spaces,
   Extensions, Engine, and About.
 - Feature Catalog exposes the registry-backed features with honest badges for
@@ -317,12 +332,15 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
 - Cosmetic filtering host-rules only shipment (see above): generic
   and procedural/scriptlet rules remain unapplied; no toggle beyond
   the per-site relax layer is offered or claimed.
-- HTML welcome import path: the page's detected-browser list is not
-  populated by the host yet, so import preview/confirm is unreachable
-  in the CEF welcome flow (GPUI fallback detector still works on its
-  own path); the import-preview `execute_javascript` transport is
-  proven live via the favicon push, but the payload itself is only
-  unit-tested today.
+- HTML welcome in-app verification: the detected-browsers push,
+  exact-id import resolution, confirmed completion, fonts, and the
+  visual pass are implemented and unit/DOM-verified, but the
+  isolated-app CDP runs (real import in the running app; every
+  screen screenshot in the app) were blocked by a running owner
+  Tessera instance holding the session-wide single-instance mutex
+  (`Local\Tessera.SingleInstance`, no env bypass). Headless-Chrome
+  DOM/screenshot evidence stands in; rerun in-app once no owner
+  instance is running.
 - Glance/peek is not implemented.
 - Developer tools are environment-gated and the live DevTools window is
   unproven because the CEF distribution lacks `devtools_resources.pak`;
