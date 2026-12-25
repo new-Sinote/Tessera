@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 use cef::rc::Rc;
 use cef::{
     browser_host_create_browser, post_task, wrap_resource_handler, wrap_scheme_handler_factory,
-    wrap_task, Browser, BrowserSettings, Callback, CefString, Frame, ImplFrame, ImplRequest,
-    ImplResourceHandler, ImplResponse, ImplSchemeHandlerFactory, ImplTask, Rect, Request,
-    ResourceHandler, ResourceReadCallback, Response, RuntimeStyle, SchemeHandlerFactory, Task,
-    ThreadId, WindowInfo, WrapResourceHandler, WrapSchemeHandlerFactory, WrapTask,
+    wrap_task, Browser, BrowserSettings, Callback, CefString, Frame, ImplBrowser, ImplFrame,
+    ImplRequest, ImplResourceHandler, ImplResponse, ImplSchemeHandlerFactory, ImplTask, Rect,
+    Request, ResourceHandler, ResourceReadCallback, Response, RuntimeStyle, SchemeHandlerFactory,
+    Task, ThreadId, WindowInfo, WrapResourceHandler, WrapSchemeHandlerFactory, WrapTask,
 };
 use tessera_extensions::core::dnr::{Outcome, RedirectTarget, ResourceType};
 use tessera_extensions::host::{BrowserOps, ExtKey, TabInfo, TabUpdate, ViewId};
@@ -183,15 +183,35 @@ impl BrowserOps for CefOps {
     }
 
     fn evaluate(&mut self, view: ViewId, script: String, reply: Option<u64>) {
-        let _ = (view, script, reply);
+        // Fire-and-forget main-frame JS. The bridge relays results
+        // itself (`__reply` prompt calls → `handle_prompt`), so the
+        // host's `script_result` path is only for dev-probe parity;
+        // `reply` ids arriving here are answered by the shim's own
+        // reply call (async) or not at all (fire-and-forget paths).
+        let tab_id = match view {
+            ViewId::Tab(id) => match u64::try_from(id) {
+                Ok(tab_id) => tab_id,
+                Err(_) => return,
+            },
+            ViewId::Background(key) | ViewId::Popup(key) => background_tab_id(key),
+        };
+        if reply.is_some() {
+            // Recorded for parity with Ren's scripting completion;
+            // the completion value returns through the shim reply
+            // channel (see bridge `execute_script_code`).
+            let _ = reply;
+        }
+        let mut task = ExtEvalTask::new(tab_id, script);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
     }
 
-    fn start_background(&mut self, _ext: ExtKey, url: &str) {
+    fn start_background(&mut self, ext: ExtKey, url: &str) {
         let mut task = CreateBackgroundTask::new(
             Arc::clone(&self.state),
             self.waker.clone(),
             self.parent_hwnd,
             url.to_owned(),
+            ext,
         );
         let _ = post_task(ThreadId::UI, Some(&mut task));
     }
@@ -217,13 +237,54 @@ wrap_task! {
         waker: UiWaker,
         parent_hwnd: isize,
         url: String,
+        ext: ExtKey,
     }
 
     impl Task {
         fn execute(&self) {
-            create_background_browser(&self.state, &self.waker, self.parent_hwnd, &self.url);
+            create_background_browser(
+                &self.state,
+                &self.waker,
+                self.parent_hwnd,
+                &self.url,
+                self.ext,
+            );
         }
     }
+}
+
+wrap_task! {
+    pub(super) struct ExtEvalTask {
+        tab_id: u64,
+        script: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let browser = super::BROWSERS.with(|browsers| {
+                browsers.borrow().get(&self.tab_id).cloned()
+            });
+            let Some(browser) = browser else {
+                return;
+            };
+            let Some(frame) = browser.main_frame() else {
+                return;
+            };
+            frame.execute_java_script(
+                Some(&CefString::from(self.script.as_str())),
+                None,
+                0,
+            );
+        }
+    }
+}
+
+/// Deterministic synthetic tab id for an extension's background (and,
+/// until Task 7 gives popups their own, popup) browser: top-down from
+/// `u64::MAX` by extension key so session ids (from 1) and the
+/// welcome (0) can never collide.
+fn background_tab_id(key: ExtKey) -> u64 {
+    u64::MAX - (key.0 as u64) - 1
 }
 
 /// Create a hidden (bounds 1x1, never shown) CEF browser for an
@@ -235,10 +296,9 @@ fn create_background_browser(
     waker: &UiWaker,
     parent_hwnd: isize,
     url: &str,
+    ext: ExtKey,
 ) {
-    static NEXT_BG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let n = NEXT_BG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tab_id = u64::MAX - n;
+    let tab_id = background_tab_id(ext);
     let shared = Arc::new(Mutex::new(SharedState {
         bounds: Some((0, 0, 1, 1)),
         visible: false,
