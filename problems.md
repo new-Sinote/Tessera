@@ -92,11 +92,13 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
   H.264/AAC decode (treat as unsupported until measured). Verified so
   far: one Windows 11 machine at 100% scaling + 150% DPI window render
   (above).
-- **Codec probe (2026-12-25, owner screenshot):**
-  `Big_Buck_Bunny_720_10s_1MB.mp4` (H.264) loaded a native video
-  element with controls at `0:00` in Tessera — no black/failed player.
-  Playback-with-sound confirmation still pending owner press-play;
-  do not mark H.264/AAC supported until that lands.
+- **Codec probe (2026-12-25, owner screenshots): FAIL.**
+  `Big_Buck_Bunny_720_10s_1MB.mp4` (H.264) renders only the empty
+  grey `<video>` placeholder at `0:00` — no frame, play does nothing.
+  The file never decoded, consistent with the documented status:
+  H.264/AAC live decode unverified/unsupported in this CEF build.
+  Treat H.264/AAC as unsupported until a sample actually plays frame
+  + sound.
 - Narrator/NVDA owner testing **removed from scope 2026-12-25 by owner**
   (low expected usage). Session accessibility remains partial (no
   AccessKit page tree, shell keyboard-focus gaps) — recorded here as an
