@@ -7,6 +7,27 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 
 ---
 
+## 2026-12-25 — Right-click page menu renders as full-width top bar (owner screenshot)
+
+### Right-click opens a full-width top menu bar instead of a cursor context menu
+- **Status:** confirmed (open)
+- **Found:** 2026-12-25, owner screenshot `{BA17074A-...}.png`
+  (DuckDuckGo search page `kon at DuckDuckGo`).
+- **Evidence:** right-clicking the page shows a full-width horizontal
+  bar pinned to the top of the window — `Page menu: <url>` on the
+  left, then `Back · Forward · Reload · Pin tab · Open in split view ·
+  Duplicate Tab · Close Other Tabs · Forget this site · View source ·
+  Dismiss` — instead of a small context menu at the cursor. The page
+  itself renders below it.
+- **Expected (owner):** a normal cursor-anchored context menu; the
+  full-width bar is wrong for a rarely-used action — owner suggests an
+  infrequent key (e.g. a Function key) if right-click must stay, or
+  move it off right-click entirely.
+- **Next step:** inspect the page context-menu rendering path
+  (`shell/dialogs.rs` / context-menu handling); anchor the menu at the
+  click point (and clamp inside the window), or rebind the trigger
+  per owner direction. Re-verify with a right-click capture.
+
 ## 2026-12-25 — 150% DPI live test (owner screenshots)
 
 ### Maximized bottom-edge clipping hides sidebar footer
