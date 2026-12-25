@@ -8,4 +8,5 @@
 //!
 //! Edition 2024 is required: the ported code uses let-chains.
 
+pub mod bridge;
 pub mod core;
