@@ -60,21 +60,50 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 ## 2026-12-25 — IME live test (owner screenshot: literal `kon`, no candidates)
 
 ### Japanese IME composition never engages in the address bar
-- **Status:** confirmed (open)
+- **Status:** verified-ok — not a Tessera defect (OS Japanese IME was in
+  direct/A mode); resolved-as-environmental 2026-12-25.
 - **Found:** 2026-12-25, owner screenshot `{2C3CCC3F-...}.png` —
   omnibox focused (orange ring), typed `kon`, text stays literal
   Latin, no composing underline, no candidate window.
 - **Environment:** Microsoft Japanese IME installed (`ja` +
   IME keyboard, tray menu shows Hiragana/IME Pad/etc.). Omnibox is
-  gpui-kit's `Input` (`shell/sidebar.rs:173-188`,
-  `shell/mod.rs:928,1079`).
-- **Expected:** typing `kon` composes (`こん`), Space/Enter converts
-  to candidates (`今`…), final Enter navigates.
-- **Next step:** determine whether gpui-kit `Input` on Windows
-  receives IME composition events in this GPUI version, or whether
-  focus/mouse handling consumes keystrokes before the IME; fix in
-  the shell (or track as upstream limitation). Re-verify with a
-  composition capture.
+  gpui-kit's `Input` (now the centered overlay in `shell/mod.rs`
+  `render_omnibox_overlay`).
+- **Live A/B on current centered overlay (`c8b6774`, isolated copy):**
+  in a fresh process the first omnibox focus has Win32
+  `ImmGetOpenStatus == 0` (direct/A input) and typing `kon` leaves
+  literal `kon` — matching the owner screenshot. Toggling the OS IME
+  open (`Alt+~`) sets `open=1`; the same window then composes
+  underlined `こん`, Space converts to `紺`, Enter commits, and a
+  second Enter navigates to DuckDuckGo results for `紺` (`duckduckgo.com`,
+  tab `紺 at DuckDuckGo`). The open state persists across omnibox
+  close/reopen and navigation.
+- **Parity / root cause:** stock WinForms `TextBox` on this host
+  behaves identically in a fresh process (`has_ctx=1 open=0`, literal
+  `kon`; after `ImmSetOpenStatus(1)` it composes/converts/commits).
+  `ImmAssociateContextEx(hwnd, NULL, 0)` followed by `IACE_DEFAULT`
+  preserves `open=1`, so GPUI's IME enable/disable association is not
+  the cause. Upstream `gpui_platform_windows 0.3.0`
+  (`events.rs:698-726`) wires IME association/notifications and
+  `gpui-kit`'s `Input` receives composition correctly once the OS IME
+  is open. This host's fresh-process default is direct/A (tray shows
+  `A`, not `あ`), which is why the first `kon` stays Latin.
+- **Owner workaround / check:** make sure Microsoft Japanese IME is
+  in Hiragana input mode (tray shows `あ`; `Alt+~` toggles it, or
+  pick Hiragana from the tray / use `Win+Space` for the Japanese
+  keyboard). No Tessera code change is needed or shipped; no
+  diagnostics remain in the tree.
+- **Evidence:** `%TEMP%/opencode/tessera-fix-ime-HEAD-baseline-kon-literal.png`
+  (literal `kon`, `open=0`), `tessera-fix-ime-HEAD-A-open1-kon.png`
+  (underlined `こん`), `tessera-fix-ime-HEAD-A-open1-space.png`
+  (`紺`), `tessera-fix-ime-HEAD-A-open1-enter-commit.png`,
+  `tessera-fix-ime-HEAD-A-open1-enter-navigate.png` (DuckDuckGo
+  results), `%TEMP%/opencode/tessera-fix-ime-profile/ime-diag.log`;
+  WinForms parity `ime-winforms-probe2.ps1` / `.log`.
+- **Limits:** the OS candidate-list popup window was not separately
+  captured (inline composition underline, Space conversion, Enter
+  commit, and navigation were); Chinese/Korean IMEs and 150% DPI IME
+  candidate placement remain untested.
 
 ## 2026-12-25 — Right-click page menu renders as full-width top bar (owner screenshot)
 
@@ -247,11 +276,13 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
   Drag-over footer-dot highlight shipped (CONTEXT corrected).
 
 ### Hardware verification outstanding (owner-gated)
-- **Status:** open — CJK IME composition, Windows Hello live prompts,
-  real-site login fills, Windows 10, multi-monitor behavior, live
-  H.264/AAC decode (treat as unsupported until measured). Verified so
-  far: one Windows 11 machine at 100% scaling + 150% DPI window render
-  (above).
+- **Status:** open — Windows Hello live prompts, real-site login
+  fills, Windows 10, multi-monitor behavior, live H.264/AAC decode
+  (treat as unsupported until measured); Chinese/Korean IMEs untested
+  (Japanese IME omnibox composition/conversion/navigation live-verified
+  2026-12-25 once the OS IME is in Hiragana mode — see IME entry).
+  Verified so far: one Windows 11 machine at 100% scaling + 150% DPI
+  window render (above).
 - **Codec probe (2026-12-25, owner screenshots): FAIL.**
   `Big_Buck_Bunny_720_10s_1MB.mp4` (H.264) renders only the empty
   grey `<video>` placeholder at `0:00` — no frame, play does nothing.
