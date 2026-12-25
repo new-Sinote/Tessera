@@ -4295,6 +4295,23 @@ impl Render for BrowserShell {
         }
         body = body.child(right_column);
 
+        // Maximized windows bleed past the monitor work area (upstream
+        // `gpui_platform_windows` adds frame thickness without clamping), and
+        // an auto-hidden taskbar overlaps the bottom edge. Inset the shell
+        // content so the sidebar footer and page card stay clear of the
+        // taskbar; windowed windows keep their exact layout.
+        let clip_insets = if window.is_maximized() {
+            match extract_win32_hwnd(window) {
+                Ok(hwnd) => crate::window_clip::maximized_insets_for_hwnd(
+                    hwnd,
+                    f64::from(window.scale_factor()),
+                ),
+                Err(_) => crate::window_clip::WorkAreaInsets::default(),
+            }
+        } else {
+            crate::window_clip::WorkAreaInsets::default()
+        };
+
         div()
             .key_context("BrowserShell")
             .when_some(self.root_focus.clone(), |this, handle| {
@@ -4433,6 +4450,10 @@ impl Render for BrowserShell {
             .flex()
             .flex_col()
             .size_full()
+            .pl(px(clip_insets.left))
+            .pt(px(clip_insets.top))
+            .pr(px(clip_insets.right))
+            .pb(px(clip_insets.bottom))
             .bg(crate::theme::window_ground(background))
             .text_color(foreground)
             .child(body)

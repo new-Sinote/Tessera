@@ -10,6 +10,7 @@ pub mod assets;
 pub mod shell;
 mod tarn_icon;
 pub mod theme;
+pub mod window_clip;
 
 use std::borrow::Cow;
 

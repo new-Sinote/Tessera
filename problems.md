@@ -73,19 +73,43 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 ## 2026-12-25 — 150% DPI live test (owner screenshots)
 
 ### Maximized bottom-edge clipping hides sidebar footer
-- **Status:** confirmed (open)
+- **Status:** fixed (2026-12-25)
 - **Found:** 2026-12-25, owner screenshots `{238ABACF-...}.png`,
   `{A850C98A-...}.png` + live rect measurement.
 - **Evidence:** maximized borderless window rect `-7,-7 .. 1714,968`
   vs work area `0,0 .. 1707,960` at 150% DPI (window DPI 144).
   Overlap: 7 px right, 8 px bottom, 7 px top/left. The sidebar
   footer (gear, Space dots, add/downloads) sits at the very bottom
-  edge and is obscured by the taskbar when maximized.
-- **Expected:** maximized window stays inside the work area; footer
-  always visible/clickable.
-- **Next step:** clamp maximized placement to the work area (or inset
-  the shell content by the border bleed) in `tessera-gpui` startup;
-  re-verify with a maximized capture showing the full footer.
+  edge and is obscured by the taskbar when maximized. Reproduced live
+  at 150% on 2560x1440: physical window rect `(-11,-11)-(2571,1451)`,
+  client `(0,0)-(2560,1440)`, auto-hidden taskbar hidden
+  `(0,1438)-(2560,1510)` / revealed `(0,1368)-(2560,1440)` (48 logical
+  px thick); a desktop capture with the taskbar revealed showed the
+  entire footer hidden behind it.
+- **Root cause:** upstream `gpui_platform_windows 0.3.0`
+  (`events.rs:779-800`, `handle_calc_client_size`) restores the saved
+  client top and adds frame thickness only to the top while maximized,
+  never clamping to the work area. Windows also keeps `rcWork` at the
+  full monitor while the taskbar is auto-hidden, so the content bottom
+  sits under the revealed taskbar.
+- **Fix:** new `prototype/tessera-gpui/src/window_clip.rs` trims a
+  docked overlapping taskbar band from the monitor work area, computes
+  maximized content insets from physical rects + window scale factor
+  (mixed-DPI safe, ceiled to whole logical px), and `shell/mod.rs`
+  applies them as root padding only while `window.is_maximized()`;
+  windowed windows are never inset. Taskbar/monitor geometry uses
+  read-only Win32 queries through the existing `windows-sys` dependency
+  (features `Win32_Foundation`, `Win32_Graphics_Gdi` added), all
+  `unsafe` blocks SAFETY-commented; the upstream crate is not forked.
+- **Verification:** RED tests first (5 failing in `window_clip`), then
+  `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D
+  warnings`, `cargo test --offline`: **137 passed / 0 failed** (9 new
+  `window_clip` tests). Own-build isolated live check at 150% maximized
+  (own profile, own PID): footer drawn with content bottom at logical
+  `912` / physical `1368` (taskbar top), full footer visible above the
+  revealed taskbar; synthetic click at footer gear physical `(34,1331)`
+  opened Settings; windowed 100% restore rect matched baseline
+  `(529,194)-(2081,1297)` with no inset.
 
 ### 150% DPI rendering itself
 - **Status:** verified-ok (no issue)
