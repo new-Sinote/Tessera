@@ -156,23 +156,20 @@ wrap_jsdialog_handler! {
                 && dialog_type.get_raw() == 2
                 && message.starts_with(tessera_extensions::bridge::PROMPT_PREFIX)
             {
-                let view = if origin.starts_with("tessera-extension://") {
-                    // Extension-page prompt: the host matches it by
-                    // URL + token kind (page/background), not by tab.
-                    // Background vs popup is indistinguishable here;
-                    // the host's kind check (`url.starts_with(ext.url)`)
-                    // accepts either view for page-kind tokens, and
-                    // content-kind tokens are rejected for non-tabs.
-                    tessera_extensions::host::ViewId::Tab(0)
-                } else {
-                    tessera_extensions::host::ViewId::Tab(
-                        i64::try_from(self.tab_id).unwrap_or(0),
-                    )
-                };
+                // Background and popup browsers use their synthetic
+                // band ids; route by that band so the host records the
+                // real `Background(key)` / `Popup(key)` view (message
+                // replies are addressed back to the originating view).
+                // Extension pages in regular tabs stay `Tab(tab_id)`.
+                let view = super::extensions::extension_view_for_tab(self.tab_id)
+                    .unwrap_or_else(|| {
+                        tessera_extensions::host::ViewId::Tab(
+                            i64::try_from(self.tab_id).unwrap_or(0),
+                        )
+                    });
                 let mut ops = super::extensions::CefOps::new(
                     Arc::clone(&self.state),
                     self.waker.clone(),
-                    0,
                 );
                 if let Some(reply) = super::extensions::answer_bridge_prompt(
                     &self.state, &mut ops, view, &origin, &message,

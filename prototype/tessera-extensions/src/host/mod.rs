@@ -277,6 +277,12 @@ impl Resources {
 // The host
 // -------------------------------------------------------------------------------------------
 
+struct PendingChunk {
+    total: usize,
+    next: usize,
+    data: String,
+}
+
 pub struct Host {
     root: PathBuf,
     storage: PathBuf,
@@ -287,6 +293,7 @@ pub struct Host {
     engine: Engine,
     next: u32,
     serial: u64,
+    chunks: HashMap<(String, String), PendingChunk>,
 }
 
 impl Host {
@@ -312,6 +319,7 @@ impl Host {
             engine: Engine::new(),
             next: 0,
             serial: 0,
+            chunks: HashMap::new(),
         };
         let mut all: Vec<_> = install::load_installed(&h.root)
             .into_iter()
@@ -454,6 +462,82 @@ impl Host {
         self.exts.values().find(|e| e.host == host).map(|e| e.key)
     }
 
+    fn handle_chunk(
+        &mut self,
+        view: ViewId,
+        url: &str,
+        chunk: bridge::Chunk,
+        ops: &mut dyn BrowserOps,
+    ) -> Option<String> {
+        // Chunks only carry the token, so mirror the capability and
+        // origin checks that `handle_prompt` applies after parsing a
+        // whole call.
+        let allowed = self.exts.values().any(|e| {
+            e.enabled()
+                && e.tokens
+                    .iter()
+                    .position(|t| *t == chunk.token)
+                    .is_some_and(|kind| {
+                        !((kind == 0 && !matches!(view, ViewId::Tab(_)))
+                            || (kind != 0 && !url.starts_with(&e.url(""))))
+                    })
+        });
+        if !allowed {
+            return None;
+        }
+        let key = (chunk.token.clone(), chunk.iid.clone());
+        if chunk.index == 0 {
+            // Bound partial buffers from abandoned or hostile streams.
+            if self.chunks.len() >= 64 {
+                self.chunks.clear();
+            }
+            if chunk.total == 1 {
+                let full = format!("{}{}", bridge::PROMPT_PREFIX, chunk.data);
+                return self.handle_prompt(view, url, &full, ops);
+            }
+            let mut data = String::with_capacity(chunk.total.min(64) * 1024);
+            data.push_str(&chunk.data);
+            self.chunks.insert(
+                key,
+                PendingChunk {
+                    total: chunk.total,
+                    next: 1,
+                    data,
+                },
+            );
+            return Some(bridge::chunk_ack());
+        }
+        let mut error = None;
+        let mut complete = false;
+        if let Some(pending) = self.chunks.get_mut(&key) {
+            if pending.total != chunk.total || pending.next != chunk.index {
+                error = Some("Bridge request chunk out of sequence");
+            } else if pending.data.len().saturating_add(chunk.data.len())
+                > bridge::MAX_REQUEST_BYTES
+            {
+                error = Some("Bridge request too large");
+            } else {
+                pending.data.push_str(&chunk.data);
+                pending.next += 1;
+                complete = pending.next == pending.total;
+            }
+        } else {
+            error = Some("Bridge request chunk out of sequence");
+        }
+        if let Some(message) = error {
+            self.chunks.remove(&key);
+            return Some(bridge::err_reply(message));
+        }
+        if !complete {
+            return Some(bridge::chunk_ack());
+        }
+        let Some(pending) = self.chunks.remove(&key) else {
+            return Some(bridge::err_reply("Bridge request chunk missing"));
+        };
+        let full = format!("{}{}", bridge::PROMPT_PREFIX, pending.data);
+        self.handle_prompt(view, url, &full, ops)
+    }
+
     /// A `window.prompt()` call made in `view` by a document at `url`. Returns `None` if the
     /// message is not a bridge call (or has an unknown token); the browser then shows a normal
     /// prompt dialog. Otherwise returns the reply string (`ok_reply` / `err_reply` /
@@ -465,6 +549,15 @@ impl Host {
         message: &str,
         ops: &mut dyn BrowserOps,
     ) -> Option<String> {
+        if message
+            .strip_prefix(bridge::PROMPT_PREFIX)
+            .is_some_and(|rest| rest.starts_with(bridge::CHUNK_MARKER))
+        {
+            let Some(chunk) = bridge::parse_chunk(message) else {
+                return Some(bridge::err_reply("Bridge request chunk invalid"));
+            };
+            return self.handle_chunk(view, url, chunk, ops);
+        }
         let c = bridge::parse_call(message)?;
         let (e, kind) = self
             .exts

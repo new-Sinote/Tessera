@@ -531,3 +531,75 @@ fn reset_during_background_startup() {
     f.h.background_loaded(KEY, &mut f.b);
     assert!(f.b.eval.is_empty());
 }
+#[test]
+fn chunked_requests_reassemble_across_prompts() {
+    let mut f = fixture();
+    let token = f.ext().tokens[1].clone();
+    let url = f.ext().url("popup.html");
+    let hello = format!(
+        "{}{}",
+        bridge::PROMPT_PREFIX,
+        json!({"t":token,"i":"chunky","f":0,"c":"__hello","a":[url]})
+    );
+    let reply =
+        f.h.handle_prompt(ViewId::Popup(KEY), &url, &hello, &mut f.b)
+            .unwrap();
+    assert!(reply.contains("\"ok\""));
+    let big = "x".repeat(5000);
+    let request = format!(
+        "{{\"t\":{},\"i\":\"chunky\",\"f\":0,\"c\":\"storage.local.set\",\"a\":[{{\"big\":{}}}]}}",
+        json!(token),
+        json!(big)
+    );
+    let chunks: Vec<&str> = request
+        .as_bytes()
+        .chunks(700)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    assert!(chunks.len() > 1);
+    let mut last = Value::Null;
+    for (p, data) in chunks.iter().enumerate() {
+        let msg = format!(
+            "{}{}{}",
+            bridge::PROMPT_PREFIX,
+            bridge::CHUNK_MARKER,
+            json!({"t":token,"i":"chunky","p":p,"n":chunks.len(),"d":data})
+        );
+        let reply =
+            f.h.handle_prompt(ViewId::Popup(KEY), &url, &msg, &mut f.b)
+                .unwrap();
+        last = serde_json::from_str(&reply).unwrap();
+        if p + 1 < chunks.len() {
+            assert_eq!(last, json!({"chunk": true}));
+        }
+    }
+    assert_eq!(last, json!({"ok": null}));
+    f.hello(1);
+    let got = f.call(1, "storage.local.get", json!(["big"]));
+    assert_eq!(got["ok"]["big"], json!(big));
+    let stray = format!(
+        "{}{}{}",
+        bridge::PROMPT_PREFIX,
+        bridge::CHUNK_MARKER,
+        json!({"t":token,"i":"stray","p":1,"n":2,"d":"x"})
+    );
+    let reply =
+        f.h.handle_prompt(ViewId::Popup(KEY), &url, &stray, &mut f.b)
+            .unwrap();
+    let stray_reply: Value = serde_json::from_str(&reply).unwrap();
+    assert!(
+        stray_reply["err"]
+            .as_str()
+            .is_some_and(|s| s.contains("out of sequence"))
+    );
+    let unknown = format!(
+        "{}{}{}",
+        bridge::PROMPT_PREFIX,
+        bridge::CHUNK_MARKER,
+        json!({"t":"nope","i":"iid","p":0,"n":2,"d":"x"})
+    );
+    assert!(
+        f.h.handle_prompt(ViewId::Popup(KEY), &url, &unknown, &mut f.b)
+            .is_none()
+    );
+}

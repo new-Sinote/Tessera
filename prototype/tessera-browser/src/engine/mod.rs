@@ -437,6 +437,7 @@ pub enum ShellShortcut {
     ZoomReset,
     Print,
     CloseFind,
+    CloseExtPopup,
     NewPrivateTab,
     ReopenClosedTab,
 }

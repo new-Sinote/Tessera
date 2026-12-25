@@ -14,16 +14,17 @@ use std::sync::{Arc, Mutex};
 use cef::rc::Rc;
 use cef::{
     browser_host_create_browser, post_task, wrap_resource_handler, wrap_scheme_handler_factory,
-    wrap_task, Browser, BrowserSettings, Callback, CefString, Frame, ImplBrowser, ImplFrame,
-    ImplRequest, ImplResourceHandler, ImplResponse, ImplSchemeHandlerFactory, ImplTask, Rect,
-    Request, ResourceHandler, ResourceReadCallback, Response, RuntimeStyle, SchemeHandlerFactory,
-    Task, ThreadId, WindowInfo, WrapResourceHandler, WrapSchemeHandlerFactory, WrapTask,
+    wrap_task, Browser, BrowserSettings, Callback, CefString, Frame, ImplBrowser, ImplBrowserHost,
+    ImplFrame, ImplRequest, ImplResourceHandler, ImplResponse, ImplSchemeHandlerFactory, ImplTask,
+    Rect, Request, ResourceHandler, ResourceReadCallback, Response, RuntimeStyle,
+    SchemeHandlerFactory, Task, ThreadId, WindowInfo, WrapResourceHandler,
+    WrapSchemeHandlerFactory, WrapTask,
 };
 use tessera_extensions::core::dnr::{Outcome, RedirectTarget, ResourceType};
 use tessera_extensions::host::{BrowserOps, ExtKey, TabInfo, TabUpdate, ViewId};
 
 use super::handlers::CefClient;
-use super::{userfree_to_string, SharedState, UiWaker};
+use super::{lock_state, userfree_to_string, SharedState, UiWaker};
 use crate::engine::cef_state::CefState;
 
 type HostHandle = Arc<Mutex<tessera_extensions::host::Host>>;
@@ -33,6 +34,23 @@ type HostHandle = Arc<Mutex<tessera_extensions::host::Host>>;
 /// from `on_context_initialized` (see `handlers.rs`).
 pub(super) fn ensure_host_started(state: &Arc<CefState>, ops: &mut CefOps) {
     let handle = ensure_host(state);
+    // Domain-scoped factories (Task 7 fix): CEF only honored the
+    // match-all factory for top-level navigations, not subresources,
+    // so the popup rendered as view-source. Installed dir names in
+    // the profile extensions dir ARE the 32-hex hosts.
+    if let Ok(dir) = crate::platform::extensions_dir() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(host) = name.to_str() else {
+                    continue;
+                };
+                if extension_scheme_host_allowed(host) {
+                    let _ = register_extension_factory_for_host(state, host);
+                }
+            }
+        }
+    }
     let mut guard = crate::engine::cef_state::lock(&handle);
     guard.startup(ops);
 }
@@ -144,7 +162,8 @@ pub(crate) struct CefOps {
 }
 
 impl CefOps {
-    pub(super) fn new(state: Arc<CefState>, waker: UiWaker, parent_hwnd: isize) -> Self {
+    pub(super) fn new(state: Arc<CefState>, waker: UiWaker) -> Self {
+        let parent_hwnd = state.parent_hwnd.load(std::sync::atomic::Ordering::Acquire);
         Self {
             state,
             waker,
@@ -153,7 +172,7 @@ impl CefOps {
     }
 
     fn tab_infos(&self) -> Vec<TabInfo> {
-        Vec::new()
+        crate::engine::cef_state::lock(&self.state.ext_tab_snapshot).clone()
     }
 }
 
@@ -193,7 +212,8 @@ impl BrowserOps for CefOps {
                 Ok(tab_id) => tab_id,
                 Err(_) => return,
             },
-            ViewId::Background(key) | ViewId::Popup(key) => background_tab_id(key),
+            ViewId::Background(key) => background_tab_id(key),
+            ViewId::Popup(key) => popup_tab_id(key),
         };
         if reply.is_some() {
             // Recorded for parity with Ren's scripting completion;
@@ -219,9 +239,6 @@ impl BrowserOps for CefOps {
     fn stop_background(&mut self, _ext: ExtKey) {}
 
     fn open_popup(&mut self, ext: ExtKey, url: &str) {
-        self.state
-            .ext_popup_tab_id
-            .store(popup_tab_id(ext), std::sync::atomic::Ordering::Release);
         let mut task = CreatePopupTask::new(
             Arc::clone(&self.state),
             self.waker.clone(),
@@ -307,6 +324,58 @@ fn popup_tab_id(key: ExtKey) -> u64 {
     (u64::MAX / 2) - (key.0 as u64) - 1
 }
 
+/// Inverse of [`background_tab_id`]: recover the extension key from a
+/// synthetic background browser tab id. Session tabs (and welcome 0)
+/// live far below the upper band and return `None`.
+pub(super) fn background_key_for_tab(tab_id: u64) -> Option<ExtKey> {
+    if tab_id <= u64::MAX / 2 {
+        return None;
+    }
+    let key = u64::MAX - tab_id - 1;
+    u32::try_from(key).ok().map(ExtKey)
+}
+
+/// Inverse of [`popup_tab_id`]: recover the extension key from a
+/// synthetic popup browser tab id (second band, just below the
+/// midpoint but far above any session tab id).
+pub(super) fn popup_key_for_tab(tab_id: u64) -> Option<ExtKey> {
+    if !(u64::MAX / 4..u64::MAX / 2).contains(&tab_id) {
+        return None;
+    }
+    let key = (u64::MAX / 2) - tab_id - 1;
+    u32::try_from(key).ok().map(ExtKey)
+}
+
+/// Host `ViewId` for an extension-owned synthetic browser (background
+/// or action popup). Session tabs and the welcome browser return
+/// `None` and are handled as [`ViewId::Tab`] by the caller.
+pub(super) fn extension_view_for_tab(tab_id: u64) -> Option<ViewId> {
+    if let Some(key) = background_key_for_tab(tab_id) {
+        Some(ViewId::Background(key))
+    } else {
+        popup_key_for_tab(tab_id).map(ViewId::Popup)
+    }
+}
+
+/// A new main-frame document is starting in an extension background or
+/// popup browser: forget the previous document's shim instances and
+/// fail pending replies to them.
+pub(super) fn reset_extension_view(state: &Arc<CefState>, waker: &UiWaker, view: ViewId) {
+    let handle = ensure_host(state);
+    let mut guard = crate::engine::cef_state::lock(&handle);
+    let mut ops = CefOps::new(Arc::clone(state), waker.clone());
+    guard.view_reset(view, false, &mut ops);
+}
+
+/// The extension background page finished loading its main frame:
+/// flush messages queued while the background was starting.
+pub(super) fn notify_background_loaded(state: &Arc<CefState>, waker: &UiWaker, key: ExtKey) {
+    let handle = ensure_host(state);
+    let mut guard = crate::engine::cef_state::lock(&handle);
+    let mut ops = CefOps::new(Arc::clone(state), waker.clone());
+    guard.background_loaded(key, &mut ops);
+}
+
 /// Popup anchor rect in physical pixels (Task 7 v1: fixed under the
 /// sidebar shield area; shell-measured anchoring refines later).
 /// Kept in one place so the shell/engine agree on the size.
@@ -331,10 +400,65 @@ fn create_background_browser(
     create_hidden_browser(state, waker, parent_hwnd, url, tab_id, &shared);
 }
 
-/// Create a CEF browser for an extension popup at `EXT_POPUP_RECT`,
-/// shown on creation. The popup's `SharedState` is published into
-/// `CefState` so show/hide can find it without the engine tab table.
-fn create_popup_browser(
+/// What an extension popup open request should do with the popup
+/// slot. Pure so the reuse/leak rule is unit-tested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupOpenAction {
+    /// Show (and refresh) the already-created popup browser.
+    Reuse,
+    /// Creation is already in flight; only make it visible.
+    WaitForCreate,
+    /// No live popup browser exists: create a fresh one.
+    Create,
+}
+
+fn popup_open_action(
+    same_slot: bool,
+    closed: bool,
+    created: bool,
+    create_posted: bool,
+) -> PopupOpenAction {
+    if !same_slot || closed {
+        PopupOpenAction::Create
+    } else if created {
+        PopupOpenAction::Reuse
+    } else if create_posted {
+        PopupOpenAction::WaitForCreate
+    } else {
+        PopupOpenAction::Create
+    }
+}
+
+/// Raise the popup child to the top of its siblings (the active tab
+/// child is created earlier and would otherwise paint over it).
+pub(super) fn raise_ext_popup_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: `hwnd` is this popup's live CEF child handle (stored at
+    // creation). Z-order only; NOACTIVATE keeps keyboard focus put.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        let _ = SetWindowPos(
+            hwnd as *mut core::ffi::c_void,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Create/sync the single extension popup browser. Reopening reuses
+/// the hidden browser (refresh inside the same child) instead of
+/// creating a second CEF browser under the same synthetic tab id —
+/// that leaked hidden popup children/renderers and let a stale
+/// `on_before_close` evict the newer popup entry.
+fn open_or_create_popup_browser(
     state: &Arc<CefState>,
     waker: &UiWaker,
     parent_hwnd: isize,
@@ -342,19 +466,118 @@ fn create_popup_browser(
     ext: ExtKey,
 ) {
     let tab_id = popup_tab_id(ext);
+    let current_tab_id = state
+        .ext_popup_tab_id
+        .load(std::sync::atomic::Ordering::Acquire);
+    let existing = {
+        let slot = crate::engine::cef_state::lock(&state.ext_popup_shared);
+        slot.as_ref().cloned()
+    };
+    if let Some(shared) = existing {
+        let (closed, created, create_posted) = {
+            let guard = lock_state(&shared);
+            (guard.closed, guard.created, guard.create_posted)
+        };
+        match popup_open_action(current_tab_id == tab_id, closed, created, create_posted) {
+            PopupOpenAction::Reuse => {
+                show_existing_popup_browser(waker, &shared, tab_id, url);
+                return;
+            }
+            PopupOpenAction::WaitForCreate => {
+                let mut guard = lock_state(&shared);
+                guard.visible = true;
+                drop(guard);
+                super::creation::apply_tab_window(tab_id, &shared);
+                waker.engine_wake();
+                return;
+            }
+            PopupOpenAction::Create => {
+                destroy_ext_popup_browser(state, &shared, current_tab_id);
+            }
+        }
+    }
     let shared = Arc::new(Mutex::new(SharedState {
         bounds: Some(EXT_POPUP_RECT),
         visible: true,
         create_posted: true,
+        ext_popup: true,
         ..SharedState::default()
     }));
     {
         let mut slot = crate::engine::cef_state::lock(&state.ext_popup_shared);
         *slot = Some(Arc::clone(&shared));
     }
+    state
+        .ext_popup_tab_id
+        .store(tab_id, std::sync::atomic::Ordering::Release);
+    // No apply here: the browser does not exist yet. `on_after_created`
+    // (lifespan) applies bounds/visibility from SharedState and raises
+    // the popup above any tab child.
     create_hidden_browser(state, waker, parent_hwnd, url, tab_id, &shared);
-    // Show once created (apply paints at EXT_POPUP_RECT).
-    super::creation::apply_tab_window(tab_id, &shared);
+}
+
+/// Show the existing hidden popup browser, raise it, and reload the
+/// popup page against current tab state.
+fn show_existing_popup_browser(
+    waker: &UiWaker,
+    shared: &Arc<Mutex<SharedState>>,
+    tab_id: u64,
+    url: &str,
+) {
+    {
+        let mut guard = lock_state(shared);
+        guard.visible = true;
+    }
+    super::creation::apply_tab_window(tab_id, shared);
+    let hwnd = { lock_state(shared).hwnd };
+    if let Some(hwnd) = hwnd {
+        raise_ext_popup_window(hwnd);
+    }
+    let browser = super::BROWSERS.with(|browsers| browsers.borrow().get(&tab_id).cloned());
+    if let Some(browser) = browser {
+        if let Some(frame) = browser.main_frame() {
+            frame.load_url(Some(&CefString::from(url)));
+        }
+    }
+    waker.engine_wake();
+}
+
+/// Tear down a stale/replaced popup browser's shared state and close
+/// its CEF browser (if one is live) so its hidden child cannot leak.
+fn destroy_ext_popup_browser(state: &Arc<CefState>, shared: &Arc<Mutex<SharedState>>, tab_id: u64) {
+    {
+        let mut guard = lock_state(shared);
+        guard.closed = true;
+        guard.visible = false;
+    }
+    {
+        let mut slot = crate::engine::cef_state::lock(&state.ext_popup_shared);
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, shared))
+        {
+            *slot = None;
+        }
+    }
+    if tab_id != 0
+        && state
+            .ext_popup_tab_id
+            .load(std::sync::atomic::Ordering::Acquire)
+            == tab_id
+    {
+        state
+            .ext_popup_tab_id
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+    if tab_id == 0 {
+        return;
+    }
+    let browser = super::BROWSERS.with(|browsers| browsers.borrow().get(&tab_id).cloned());
+    if let Some(browser) = browser {
+        if let Some(host) = browser.host() {
+            host.close_browser(1);
+        }
+    }
 }
 
 fn create_hidden_browser(
@@ -427,7 +650,7 @@ fn set_ext_popup_visible(state: &Arc<CefState>, show: bool) {
         return;
     };
     {
-        let mut guard = super::lock_state(&shared);
+        let mut guard = lock_state(&shared);
         guard.visible = show;
     }
     // Tab id for apply: derive from the published shared via the
@@ -438,6 +661,15 @@ fn set_ext_popup_visible(state: &Arc<CefState>, show: bool) {
         .load(std::sync::atomic::Ordering::Acquire);
     if tab_id != 0 {
         super::creation::apply_tab_window(tab_id, &shared);
+        if show {
+            // Raise above sibling CEF children. NOACTIVATE keeps
+            // focus where it is (opening the popup must not steal
+            // keyboard focus from the shell).
+            let hwnd = { lock_state(&shared).hwnd };
+            if let Some(hwnd) = hwnd {
+                raise_ext_popup_window(hwnd);
+            }
+        }
     }
 }
 
@@ -454,9 +686,6 @@ pub(crate) fn open_extension_popup(state: &Arc<CefState>, ops: &mut CefOps) -> b
         // `action_clicked` returns the popup URL when the action has
         // one (and fires onClicked otherwise).
         if let Some(url) = guard.action_clicked(ext.key, None, ops) {
-            state
-                .ext_popup_tab_id
-                .store(popup_tab_id(ext.key), std::sync::atomic::Ordering::Release);
             let (waker, parent) = (ops.waker.clone(), ops.parent_hwnd);
             drop(guard);
             let mut task = CreatePopupTask::new(Arc::clone(state), waker, parent, url, ext.key);
@@ -484,7 +713,7 @@ wrap_task! {
 
     impl Task {
         fn execute(&self) {
-            create_popup_browser(
+            open_or_create_popup_browser(
                 &self.state,
                 &self.waker,
                 self.parent_hwnd,
@@ -583,13 +812,15 @@ wrap_scheme_handler_factory! {
                 .and_then(|s| url::Url::parse(&s).ok());
             let resources = extension_resources(&self.state)?;
             match resources.load(&host, &path_and_query, initiator.as_ref()) {
-                Ok(served) => Some(ExtensionResourceHandler::new(
-                    200,
-                    "OK".to_owned(),
-                    served.mime,
-                    served.body,
-                    Arc::new(Mutex::new(0)),
-                )),
+                Ok(served) => {
+                    Some(ExtensionResourceHandler::new(
+                        200,
+                        "OK".to_owned(),
+                        served.mime,
+                        served.body,
+                        Arc::new(Mutex::new(0)),
+                    ))
+                }
                 Err(tessera_extensions::host::LoadError::NotFound) => {
                     Some(not_found_handler())
                 }
@@ -650,7 +881,18 @@ wrap_resource_handler! {
             };
             response.set_status(self.status);
             response.set_status_text(Some(&CefString::from(self.status_text.as_str())));
-            response.set_mime_type(Some(&CefString::from(self.mime.as_str())));
+            // CEF's set_mime_type takes a bare MIME type; parameters
+            // (`; charset=...`) appear to make it fall back to
+            // text/plain sniffing (Task 7 live diagnosis: popup
+            // rendered as view-source with charset, welcome's bare
+            // `text/html` renders). Strip parameters here; the
+            // document's own <meta charset> still applies.
+            let bare_mime = self.mime.split(';').next().unwrap_or(self.mime.as_str()).trim();
+            response.set_mime_type(Some(&CefString::from(bare_mime)));
+            // NOTE: no header map on purpose — matches the working
+            // welcome handler shape. (A Content-Type map entry was
+            // tried during Task 7 diagnosis; it was not the cause —
+            // the charset-parameterized MIME type was.)
             if let Some(response_length) = response_length {
                 *response_length = i64::try_from(self.body.len()).unwrap_or(-1);
             }
@@ -694,11 +936,34 @@ wrap_resource_handler! {
 
 /// Register the `tessera-extension` scheme factory. Called from
 /// `on_context_initialized` (UI thread). Returns CEF's result code.
+///
+/// `domain_name = None` (match-all) was tried first (Task 7): the
+/// *document* served correctly (status 200, `text/html`), but
+/// subresources (css/js) never reached the factory and the page
+/// rendered as view-source — CEF only matches domain-less factories
+/// for the top-level navigation in practice. The working welcome
+/// factory registers an explicit domain, so we register one factory
+/// per known extension host instead (plus a match-all fallback).
 pub(super) fn register_extension_factory(state: &Arc<CefState>) -> i32 {
+    // Match-all fallback (top-level navigations for hosts installed
+    // after startup). Per-host domain factories are registered in
+    // `ensure_host_started` — CEF only matches those for subresources.
     let mut factory = ExtensionSchemeFactory::new(Arc::clone(state));
     cef::register_scheme_handler_factory(
         Some(&CefString::from("tessera-extension")),
         None,
+        Some(&mut factory),
+    )
+}
+
+/// Register a domain-scoped factory for one extension host (the
+/// subresource-matching path CEF actually honors). Called after the
+/// host loads its extensions.
+pub(super) fn register_extension_factory_for_host(state: &Arc<CefState>, host: &str) -> i32 {
+    let mut factory = ExtensionSchemeFactory::new(Arc::clone(state));
+    cef::register_scheme_handler_factory(
+        Some(&CefString::from("tessera-extension")),
+        Some(&CefString::from(host)),
         Some(&mut factory),
     )
 }
@@ -1015,5 +1280,59 @@ mod tests {
         assert!(!extension_scheme_host_allowed(
             "0123456789abcdef0123456789abcdef00"
         ));
+    }
+
+    #[test]
+    fn synthetic_extension_tab_ids_round_trip_to_views() {
+        use super::{
+            background_key_for_tab, background_tab_id, extension_view_for_tab, popup_key_for_tab,
+            popup_tab_id,
+        };
+        use tessera_extensions::host::{ExtKey, ViewId};
+        let key = ExtKey(7);
+        assert_eq!(background_key_for_tab(background_tab_id(key)), Some(key));
+        assert_eq!(popup_key_for_tab(popup_tab_id(key)), Some(key));
+        assert_eq!(
+            extension_view_for_tab(background_tab_id(key)),
+            Some(ViewId::Background(key))
+        );
+        assert_eq!(
+            extension_view_for_tab(popup_tab_id(key)),
+            Some(ViewId::Popup(key))
+        );
+        for ordinary in [0, 1, 42, u64::MAX / 4 - 1] {
+            assert_eq!(extension_view_for_tab(ordinary), None);
+        }
+    }
+
+    #[test]
+    fn popup_open_reuses_live_slot_and_recreates_dead_one() {
+        use super::{popup_open_action, PopupOpenAction};
+        // Normal reopen: same extension slot, browser alive and shown
+        // or hidden -> reuse (never create a second browser under the
+        // same synthetic tab id).
+        assert_eq!(
+            popup_open_action(true, false, true, true),
+            PopupOpenAction::Reuse
+        );
+        // Creation still in flight -> just mark visible.
+        assert_eq!(
+            popup_open_action(true, false, false, true),
+            PopupOpenAction::WaitForCreate
+        );
+        // Different extension slot -> replace.
+        assert_eq!(
+            popup_open_action(false, false, true, true),
+            PopupOpenAction::Create
+        );
+        // Closed or never-created-but-not-posted slot -> recreate.
+        assert_eq!(
+            popup_open_action(true, true, true, true),
+            PopupOpenAction::Create
+        );
+        assert_eq!(
+            popup_open_action(true, false, false, false),
+            PopupOpenAction::Create
+        );
     }
 }

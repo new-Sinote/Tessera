@@ -93,6 +93,22 @@ pub(super) fn browse_scheme_allowed(scheme: &str) -> bool {
     )
 }
 
+/// Extension-page exception: only the extension popup/background
+/// browsers may navigate within their own `tessera-extension://`
+/// origin. Background ids sit at `u64::MAX - key - 1` (top band);
+/// popup ids at `u64::MAX/2 - key - 1` (second band, just below the
+/// midpoint). Session tab ids start at 1 and the welcome is 0, so
+/// both bands are far above every real tab. Regular tabs can never
+/// navigate there (this check + the factory gate both fail closed).
+pub(super) fn extension_browse_allowed(scheme: &str, tab_id: u64) -> bool {
+    if scheme != "tessera-extension" {
+        return false;
+    }
+    // Background band: u64::MAX - key - 1 for small keys.
+    // Popup band: u64::MAX/2 - key - 1 (just below the midpoint).
+    tab_id > (u64::MAX / 2) - 1_000_000
+}
+
 /// Fields of one `on_before_browse` observation, grouped so the probe
 /// line builder stays a single pure function.
 #[derive(Default)]
@@ -354,7 +370,9 @@ wrap_request_handler! {
                     frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
                     lock_state(&self.shared).welcome,
                 );
-            let allowed = browse_scheme_allowed(&scheme) || welcome_ok;
+            let allowed = browse_scheme_allowed(&scheme)
+                || welcome_ok
+                || extension_browse_allowed(&scheme, self.tab_id);
             // F8: a host whose certificate was refused earlier this
             // session never reaches Chromium again — cancel here and
             // show the typed TLS error page. Never silently continued,

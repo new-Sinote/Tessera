@@ -16,11 +16,38 @@
     const errorText = e => String(e?.message ?? e);
     const report = e => console.error(cfg.manifest.name || cfg.id, e);
     const warn = e => console.warn("Unchecked runtime.lastError: " + errorText(e));
+    // CEF caps one prompt message at 10,240 code units. Requests whose
+    // JSON exceeds INLINE_LIMIT are sent as ordered chunks and reassembled
+    // by the browser; each chunk is acknowledged with {"chunk":true}, and
+    // the final chunk carries the real reply.
+    const INLINE_LIMIT = 2048, CHUNK_UNITS = 2048, CHUNK_PREFIX = prefix + "\u0002";
     function wire(c, a) {
         // Like Chrome's messaging: undefined arguments become null, undefined properties vanish.
         const request = stringify({ t: cfg.token, i: iid, f: frame, c, a });
         let r;
-        try { r = parse(prompt(prefix + request)); } catch {}
+        try {
+            if (request.length <= INLINE_LIMIT) {
+                r = parse(prompt(prefix + request));
+            } else {
+                const chunks = [];
+                for (let p = 0; p < request.length;) {
+                    let end = Math.min(request.length, p + CHUNK_UNITS);
+                    // Never split a surrogate pair across chunks.
+                    if (end < request.length && (request.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--;
+                    chunks.push(request.slice(p, end));
+                    p = end;
+                }
+                for (let p = 0; p < chunks.length; p++) {
+                    r = parse(prompt(CHUNK_PREFIX + stringify({
+                        t: cfg.token, i: iid, p, n: chunks.length, d: chunks[p]
+                    })));
+                    if (p + 1 < chunks.length) {
+                        if (!r || r.chunk !== true) break;
+                        r = undefined;
+                    }
+                }
+            }
+        } catch {}
         if (r && typeof r === "object" && ("ok" in r || "err" in r || Number.isInteger(r.pending))) return r;
         return { err: unavailable };
     }

@@ -10,6 +10,18 @@ use serde_json::{Value, json};
 
 /// Marker used to distinguish bridge requests from ordinary prompt dialogs.
 pub const PROMPT_PREFIX: &str = "\u{1}REN-EXT\u{1}";
+/// Marker after [`PROMPT_PREFIX`] for one chunk of a large request. CEF caps
+/// a single prompt message at 10,240 code units, so `shim.js` splits larger
+/// request JSON into ordered chunks; each intermediate chunk is answered with
+/// [`chunk_ack`], and the final chunk is answered with the real bridge reply.
+pub const CHUNK_MARKER: &str = "\u{2}";
+/// Maximum raw request units per chunk (matches `CHUNK_UNITS` in `shim.js`).
+pub const CHUNK_UNITS: usize = 2048;
+/// Maximum chunks accepted for one bridge call (uBO Lite's first dynamic
+/// rule update is ~2.4 MB, so allow several thousand chunks).
+pub const MAX_CHUNKS: usize = 4096;
+/// Maximum reassembled request size in bytes.
+pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const SHIM: &str = include_str!("../js/shim.js");
 const CONTENT: &str = include_str!("../js/content.js");
 const TAG: &str = r#"<script src="/__ren/shim.js"></script>"#;
@@ -348,6 +360,45 @@ pub struct Call {
     pub args: Vec<Value>,
 }
 
+/// One ordered slice of a bridge request that was too large for a single
+/// prompt message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    pub token: String,
+    pub iid: String,
+    pub index: usize,
+    pub total: usize,
+    pub data: String,
+}
+
+/// Decode a chunked bridge prompt, rejecting malformed envelopes or sizes.
+pub fn parse_chunk(prompt_message: &str) -> Option<Chunk> {
+    #[derive(Deserialize)]
+    struct Wire {
+        t: String,
+        i: String,
+        p: usize,
+        n: usize,
+        d: String,
+    }
+    let body = prompt_message
+        .strip_prefix(PROMPT_PREFIX)?
+        .strip_prefix(CHUNK_MARKER)?;
+    let w: Wire = serde_json::from_str(body).ok()?;
+    (w.n > 0 && w.n <= MAX_CHUNKS && w.p < w.n && w.d.len() <= CHUNK_UNITS * 4).then_some(Chunk {
+        token: w.t,
+        iid: w.i,
+        index: w.p,
+        total: w.n,
+        data: w.d,
+    })
+}
+
+/// Reply acknowledging an intermediate chunk; the shim keeps sending.
+pub fn chunk_ack() -> String {
+    json!({"chunk":true}).to_string()
+}
+
 /// Decode a bridge prompt, rejecting unrelated or malformed messages.
 pub fn parse_call(prompt_message: &str) -> Option<Call> {
     #[derive(Deserialize)]
@@ -442,5 +493,50 @@ mod tests {
             "window.chrome assignment stays behind the page-context guard"
         );
         assert!(bundle.contains("tessera-extension:"));
+    }
+
+    #[test]
+    fn chunk_envelopes_decode_and_reject_invalid_bounds() {
+        let ok = format!(
+            "{}{}{}",
+            PROMPT_PREFIX,
+            CHUNK_MARKER,
+            json!({"t":"tok","i":"iid","p":1,"n":3,"d":"abc"})
+        );
+        assert_eq!(
+            parse_chunk(&ok),
+            Some(Chunk {
+                token: "tok".into(),
+                iid: "iid".into(),
+                index: 1,
+                total: 3,
+                data: "abc".into(),
+            })
+        );
+        let normal = format!(
+            "{}{}",
+            PROMPT_PREFIX,
+            json!({"t":"tok","i":"iid","f":0,"c":"__hello","a":[]})
+        );
+        assert_eq!(parse_chunk(&normal), None);
+        for bad in [
+            json!({"t":"tok","i":"iid","p":3,"n":3,"d":""}),
+            json!({"t":"tok","i":"iid","p":0,"n":0,"d":""}),
+            json!({"t":"tok","i":"iid","p":0,"n":MAX_CHUNKS + 1,"d":""}),
+            json!({"t":"tok","i":"iid","p":0,"n":1,"d":"x".repeat(CHUNK_UNITS * 4 + 1)}),
+        ] {
+            let msg = format!("{PROMPT_PREFIX}{CHUNK_MARKER}{bad}");
+            assert_eq!(parse_chunk(&msg), None);
+        }
+        assert_eq!(chunk_ack(), r#"{"chunk":true}"#);
+    }
+
+    #[test]
+    fn shim_chunk_limits_match_host_parser() {
+        assert!(SHIM.contains(&format!(
+            "INLINE_LIMIT = {CHUNK_UNITS}, CHUNK_UNITS = {CHUNK_UNITS}"
+        )));
+        assert!(SHIM.contains(r#"CHUNK_PREFIX = prefix + "\u0002""#));
+        assert!(SHIM.contains("r.chunk !== true"));
     }
 }

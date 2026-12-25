@@ -16,6 +16,7 @@
 //! reports `false` so engine callers roll back per their contracts.
 
 mod dialogs;
+mod ext_popup;
 mod find;
 mod pages;
 mod sidebar;
@@ -899,6 +900,13 @@ impl FocusTransfer {
     pub fn may_be_page_click(&self) -> bool {
         self.chrome_had_focus && self.owner == FocusOwner::Chrome
     }
+
+    /// A press handled by GPUI chrome (sidebar/toolbar/click-away):
+    /// keyboard ownership stays with Chrome and no page click is pending.
+    pub fn chrome_pressed(&mut self) {
+        self.owner = FocusOwner::Chrome;
+        self.chrome_had_focus = false;
+    }
 }
 
 impl Default for FocusTransfer {
@@ -1014,7 +1022,8 @@ pub struct BrowserShell {
     find_input: Option<Entity<InputState>>,
     find_visible: bool,
     /// Extension popup (uBO Lite) open state: the CEF popup child is
-    /// shown while true; Esc (top priority) or shield re-click closes.
+    /// shown while true; Esc (top priority), a click outside the popup,
+    /// or a shield re-click closes (`shell/ext_popup.rs`).
     ext_popup_open: bool,
     _find_subscription: Option<Subscription>,
     /// Toast strips (Orbit `show_toast`/`render_toast` pattern),
@@ -2662,6 +2671,7 @@ impl BrowserShell {
             ShellShortcut::ToggleSidebar => self.toggle_sidebar(),
             ShellShortcut::Find => self.open_find(window, cx),
             ShellShortcut::CloseFind => self.close_find(window, cx),
+            ShellShortcut::CloseExtPopup => self.close_ext_popup(window, cx),
             ShellShortcut::OpenSettings => {
                 self.open_internal_page("tessera://settings", window, cx);
             }
@@ -2783,41 +2793,6 @@ impl BrowserShell {
         }
         self.answer_visible_prompt(false);
         true
-    }
-
-    /// Shield click: toggle the extension popup. When no extension
-    /// popup URL is available (none installed/enabled, or the engine
-    /// is not running), say so honestly instead of faking a toggle.
-    fn toggle_ext_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ext_popup_open {
-            self.close_ext_popup(window, cx);
-            return;
-        }
-        let Some(engine) = self.engine.as_mut() else {
-            self.show_toast("uBO Lite is not available yet".to_owned());
-            return;
-        };
-        if engine.open_extension_popup() {
-            self.ext_popup_open = true;
-            cx.notify();
-        } else {
-            self.show_toast("uBO Lite popup unavailable".to_owned());
-        }
-    }
-
-    /// Close the extension popup: hide the CEF popup child, restore
-    /// the active tab child, and return focus to the shell root.
-    fn close_ext_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ext_popup_open {
-            return;
-        }
-        self.ext_popup_open = false;
-        if let Some(engine) = self.engine.as_mut() {
-            engine.close_extension_popup();
-        }
-        self.focus_root(window, cx);
-        self.reconcile_engine();
-        cx.notify();
     }
 
     /// Dismisses the visible context menu from a GPUI event: cancels
@@ -4339,6 +4314,7 @@ impl BrowserShell {
         if !self.focus.may_be_page_click()
             || self.omnibox_editing
             || self.find_visible
+            || self.ext_popup_open
             || !self.pending_prompts.is_empty()
             || self.engine.is_none()
         {
@@ -4849,6 +4825,9 @@ impl Render for BrowserShell {
                 self.render_context_menu_overlay(window, cx),
                 |this, overlay| this.child(overlay),
             )
+            .when_some(self.render_ext_popup_layer(cx), |this, overlay| {
+                this.child(overlay)
+            })
     }
 }
 
@@ -7208,6 +7187,22 @@ mod tests {
         assert_eq!(
             escape_route(false, false, false, true),
             EscapeRoute::CloseFind
+        );
+    }
+
+    #[test]
+    fn chrome_press_owns_keyboard_and_cancels_page_click_guess() {
+        let mut focus = FocusTransfer::new();
+        focus.omnibox_focused();
+        assert!(
+            focus.may_be_page_click(),
+            "omnibox focus arms page-click guess"
+        );
+        focus.chrome_pressed();
+        assert_eq!(focus.owner(), FocusOwner::Chrome);
+        assert!(
+            !focus.may_be_page_click(),
+            "a GPUI chrome press must not be mistaken for a page click"
         );
     }
 

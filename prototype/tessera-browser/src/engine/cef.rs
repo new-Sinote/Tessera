@@ -88,8 +88,9 @@ pub use self::init::{devtools_enabled, preflight, set_sandbox_info};
 use self::request::url_scheme;
 #[cfg(test)]
 use self::request::{
-    basetime_ymd, before_browse_probe_line, browse_scheme_allowed, cert_error_message, host_of_url,
-    open_urlfrom_tab_action, BrowseProbeFields, OpenUrlAction,
+    basetime_ymd, before_browse_probe_line, browse_scheme_allowed, cert_error_message,
+    extension_browse_allowed, host_of_url, open_urlfrom_tab_action, BrowseProbeFields,
+    OpenUrlAction,
 };
 use self::tasks::{
     ClearSiteDataTask, CloseDevToolsTask, CloseTabTask, ContextMenuAnswerTask, CreateTabTask,
@@ -228,6 +229,9 @@ pub(crate) struct SharedState {
     /// Dedicated welcome browser (not a session tab): set at creation;
     /// gates the `tessera://welcome` browse/scheme exceptions.
     welcome: bool,
+    /// Extension popup browser (Task 7): set at creation; Esc inside
+    /// this browser closes the popup via the shell.
+    ext_popup: bool,
     /// Shell appearance deadline for the welcome browser's first-frame
     /// background (dark = card #1f1f1f, light = #ffffff), published by
     /// `create_welcome_browser` before the create task is posted and
@@ -279,6 +283,7 @@ impl Default for SharedState {
             icon_url: None,
             dev_tools_open: false,
             welcome: false,
+            ext_popup: false,
             welcome_dark: true,
             js_eval_results: std::collections::HashMap::new(),
         }
@@ -502,6 +507,15 @@ pub struct CefEngine {
     parent_hwnd: isize,
     waker: UiWaker,
     tabs: HashMap<u64, CefTab>,
+    /// Ordered tab ids from the last reconcile, used to publish the
+    /// extension `BrowserOps::tabs()` snapshot with sidebar order
+    /// preserved between reconciles.
+    ext_tab_order: Vec<u64>,
+    /// Whether the extension action popup (Task 7) is open. While true
+    /// session tab children stay hidden (CEF child occlusion rule) and
+    /// do not take page focus; the popup child is the only CEF child
+    /// shown, so GPUI click-away can catch outside presses.
+    ext_popup_open: bool,
     /// Dedicated welcome browser beside the live sidebar (not a session
     /// tab; never reconciled, never persisted to the session).
     welcome: Option<CefTab>,
@@ -547,6 +561,10 @@ impl CefEngine {
         // Published before init so the scheme factory (registered from
         // `on_context_initialized`) can wake the shell for actions.
         *super::cef_state::lock(&state.waker) = Some(waker.clone());
+        // Published before init so extension backgrounds started from
+        // `on_context_initialized` (bundled install) parent to the real
+        // shell window.
+        state.parent_hwnd.store(parent_hwnd, Ordering::Release);
         ensure_initialized(&state)?;
         #[cfg(debug_assertions)]
         {
@@ -560,6 +578,8 @@ impl CefEngine {
             parent_hwnd,
             waker,
             tabs: HashMap::new(),
+            ext_tab_order: Vec::new(),
+            ext_popup_open: false,
             welcome: None,
             pending_private: Vec::new(),
             pending_space_keys: Vec::new(),
@@ -864,15 +884,38 @@ impl CefEngine {
                 create_posted: state.create_posted,
             }
         });
+        // Extension popup (Task 7): close its browser with the rest so
+        // shutdown never waits on an orphaned popup child. Its quota
+        // counts only when CEF actually created the browser.
+        let popup = {
+            let mut slot = crate::engine::cef_state::lock(&self.state.ext_popup_shared);
+            slot.take()
+        };
+        let mut popup_tab_id = 0;
+        let mut popup_created = false;
+        if let Some(shared) = popup {
+            let mut state = lock_state(&shared);
+            popup_created = state.created;
+            state.closed = true;
+            state.visible = false;
+            drop(state);
+            self.ext_popup_open = false;
+            popup_tab_id = self.state.ext_popup_tab_id.swap(0, Ordering::AcqRel);
+        }
         let do_close_base = self.state.lifecycle.do_close_count.load(Ordering::Acquire);
-        let expected_do_close =
-            do_close_base + welcome_shutdown_quota(tabs.len(), welcome_entry.as_ref());
+        let expected_do_close = do_close_base
+            + welcome_shutdown_quota(tabs.len(), welcome_entry.as_ref())
+            + usize::from(popup_created);
         if let Some(welcome) = welcome {
             {
                 let mut state = lock_state(&welcome.shared);
                 state.closed = true;
             }
             let mut task = CloseTabTask::new(WELCOME_TAB_ID, Arc::clone(&self.state));
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+        }
+        if popup_tab_id != 0 {
+            let mut task = CloseTabTask::new(popup_tab_id, Arc::clone(&self.state));
             let _ = post_task(ThreadId::UI, Some(&mut task));
         }
         for (id, tab) in tabs {
@@ -1218,6 +1261,7 @@ impl CefEngine {
             let mut state = lock_state(&tab.shared);
             let in_panes = panes.iter().any(|(pane_id, _, _)| pane_id == id);
             let desired_visible = is_web
+                && !self.ext_popup_open
                 && (Some(*id) == active_id || in_panes)
                 && !state.modal.is_active()
                 && !state.error_suspended;
@@ -1236,7 +1280,59 @@ impl CefEngine {
         if changed {
             self.request_redraw();
         }
+        self.ext_tab_order.clear();
+        self.ext_tab_order.extend_from_slice(valid_tabs);
+        self.publish_ext_tab_snapshot();
         changed
+    }
+
+    /// Publish the ordered session-tab snapshot for
+    /// `BrowserOps::tabs()` (Task 7): extension pages (uBOLite popup)
+    /// read hostname/title/active from here. Order = the last
+    /// reconcile's `valid_tabs` (sidebar order); ids are our tab ids
+    /// as `i64`. Fields the engine doesn't track
+    /// (pinned/discarded/width) stay honest defaults rather than
+    /// invented values.
+    fn publish_ext_tab_snapshot(&self) {
+        let active = self.active_tab;
+        let infos: Vec<tessera_extensions::host::TabInfo> = self
+            .ext_tab_order
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab_id)| {
+                let tab = self.tabs.get(tab_id)?;
+                let state = lock_state(&tab.shared);
+                let url = state
+                    .current_url
+                    .clone()
+                    .or_else(|| state.expected_url.clone())
+                    .unwrap_or_default();
+                Some(tessera_extensions::host::TabInfo {
+                    id: i64::try_from(*tab_id).ok()?,
+                    index: i64::try_from(index).unwrap_or(0),
+                    window_id: 1,
+                    active: Some(*tab_id) == active,
+                    pinned: false,
+                    highlighted: Some(*tab_id) == active,
+                    incognito: state.private,
+                    url,
+                    title: state.title.clone().unwrap_or_default(),
+                    fav_icon_url: state.icon_url.clone().unwrap_or_default(),
+                    status: if state.loading {
+                        "loading".to_owned()
+                    } else {
+                        "complete".to_owned()
+                    },
+                    discarded: state.discarded,
+                    audible: state.audible,
+                    muted_info: tessera_extensions::host::MutedInfo { muted: state.muted },
+                    width: 0,
+                    height: 0,
+                    last_accessed: 0.0,
+                })
+            })
+            .collect();
+        *super::cef_state::lock(&self.state.ext_tab_snapshot) = infos;
     }
 
     pub fn take_download_records(&mut self) -> Vec<crate::core::storage::DownloadRecord> {
@@ -1562,6 +1658,11 @@ impl CefEngine {
     /// icon). Icons are cloned out (<= cap each); the shell stores
     /// them keyed by tab and drops them on close.
     pub fn take_tab_feedback(&self) -> Vec<crate::engine::TabFeedback> {
+        // Keep the extension tab snapshot fresh on the same cadence
+        // the shell already polls feedback (url/title/loading drift
+        // without a reconcile lands here), preserving the sidebar
+        // order captured by the last reconcile.
+        self.publish_ext_tab_snapshot();
         self.tabs
             .iter()
             .map(|(tab_id, tab)| {
@@ -1727,16 +1828,18 @@ impl CefEngine {
     /// the shell calls this from GPUI (not a CEF handler), so ops
     /// posts its own UI-thread tasks for browser creation.
     pub fn open_extension_popup(&mut self) -> bool {
-        let mut ops = extensions::CefOps::new(
-            Arc::clone(&self.state),
-            self.waker.clone(),
-            self.parent_hwnd,
-        );
-        extensions::open_extension_popup(&self.state, &mut ops)
+        let mut ops = extensions::CefOps::new(Arc::clone(&self.state), self.waker.clone());
+        let opened = extensions::open_extension_popup(&self.state, &mut ops);
+        if opened {
+            self.ext_popup_open = true;
+        }
+        opened
     }
 
-    /// Hide the extension popup child (Task 7).
+    /// Hide the extension popup child and let the next reconcile
+    /// restore the hidden tab children and page focus (Task 7).
     pub fn close_extension_popup(&mut self) {
+        self.ext_popup_open = false;
         extensions::close_extension_popup(&self.state);
     }
 
@@ -1832,6 +1935,7 @@ impl CefEngine {
             // shell's dialog (prompt typing, Enter/Esc).
             let desired = Some(*id) == active_id
                 && page_keyboard
+                && !self.ext_popup_open
                 && !state.modal.blocks_page_focus()
                 && !state.error_suspended;
             if state.want_focus != desired {
@@ -2671,6 +2775,25 @@ mod tests {
         // Zero/negative are treated as unavailable, not 1601-01-01.
         assert_eq!(basetime_ymd(Basetime { val: 0 }), None);
         assert_eq!(basetime_ymd(Basetime { val: -1 }), None);
+    }
+
+    #[test]
+    fn extension_browse_gate_only_for_synthetic_extension_tabs() {
+        // Popup band (u64::MAX/2-key-1) and background band
+        // (u64::MAX-key-1) may navigate to their own scheme; session
+        // tabs (small ids) and the welcome (0) never may.
+        assert!(super::extension_browse_allowed(
+            "tessera-extension",
+            (u64::MAX / 2) - 2
+        ));
+        assert!(super::extension_browse_allowed(
+            "tessera-extension",
+            u64::MAX - 1
+        ));
+        assert!(!super::extension_browse_allowed("tessera-extension", 1));
+        assert!(!super::extension_browse_allowed("tessera-extension", 0));
+        assert!(!super::extension_browse_allowed("https", u64::MAX - 1));
+        assert!(!super::extension_browse_allowed("tessera", u64::MAX - 1));
     }
 
     #[test]

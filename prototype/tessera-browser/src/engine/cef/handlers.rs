@@ -641,6 +641,12 @@ wrap_load_handler! {
             if !is_main {
                 return;
             }
+            // Extension background/popup browsers: a new main-frame
+            // document invalidates the previous document's shim
+            // instances (the popup browser is reused across opens).
+            if let Some(view) = super::extensions::extension_view_for_tab(self.tab_id) {
+                super::extensions::reset_extension_view(&self.state, &self.waker, view);
+            }
             // L1 (audit): a new main-frame document invalidates any
             // in-flight favicon download from the previous page.
             {
@@ -674,6 +680,20 @@ wrap_load_handler! {
             // its page is first-party setup UI, not web content.
             // Small gate on the shared handler via the welcome flag.
             let is_welcome = lock_state(&self.shared).welcome;
+            // Extension background page finished loading: flush the
+            // messages queued while it was starting so popup/API
+            // replies can flow.
+            if frame.as_ref().is_some_and(|frame| frame.is_main() != 0) {
+                if let Some(tessera_extensions::host::ViewId::Background(key)) =
+                    super::extensions::extension_view_for_tab(self.tab_id)
+                {
+                    super::extensions::notify_background_loaded(
+                        &self.state,
+                        &self.waker,
+                        key,
+                    );
+                }
+            }
             // Detected browsers (welcome only): after the welcome
             // main-frame load, push existence-only detection names to
             // the page. Detection runs in the posted UI task, never
@@ -900,6 +920,21 @@ wrap_keyboard_handler! {
             // Esc closes the find bar (only while it is open on this
             // tab); otherwise Esc belongs to the page.
             const VK_ESCAPE: u32 = 0x1B;
+            // Esc closes the extension popup when this browser IS the
+            // popup (flagged at creation); the shell owns the close +
+            // focus restore.
+            if key == VK_ESCAPE
+                && !ctrl
+                && !alt
+                && !shift
+                && lock_state(&self.shared).ext_popup
+            {
+                self.waker.shortcut(ShellShortcut::CloseExtPopup);
+                if let Some(flag) = is_keyboard_shortcut {
+                    *flag = 1;
+                }
+                return 1;
+            }
             if key == VK_ESCAPE
                 && !ctrl
                 && !alt
@@ -1294,6 +1329,7 @@ wrap_app! {
                 // process like `tessera` (init.rs preflight note).
                 let ext_options = SchemeOptions::STANDARD.get_raw()
                     | SchemeOptions::SECURE.get_raw()
+                    | SchemeOptions::DISPLAY_ISOLATED.get_raw()
                     | SchemeOptions::CORS_ENABLED.get_raw()
                     | SchemeOptions::FETCH_ENABLED.get_raw();
                 registrar.add_custom_scheme(Some(&CefString::from("tessera-extension")), ext_options);
@@ -1392,11 +1428,7 @@ wrap_browser_process_handler! {
                         Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     )
                 });
-            let mut ops = super::extensions::CefOps::new(
-                Arc::clone(&self.state),
-                waker,
-                0,
-            );
+            let mut ops = super::extensions::CefOps::new(Arc::clone(&self.state), waker);
             super::extensions::install_bundled_extensions(&self.state, &mut ops);
             super::extensions::ensure_host_started(&self.state, &mut ops);
         }

@@ -68,6 +68,22 @@ const raw = prompt(PREFIX + JSON.stringify(call));
 Every async API must support **both** styles: it returns a Promise when no callback is given,
 and calls the callback when one is (Chrome style; `browser.*` is the same object).
 
+### Chunked calls
+
+CEF truncates a single `prompt()` message at 10,240 code units. When
+`PREFIX + JSON.stringify(call)` exceeds 2,048 UTF-16 code units (`INLINE_LIMIT`),
+`shim.js` splits the call JSON into ordered chunks of at most 2,048 units
+(`CHUNK_UNITS`) and sends each as:
+
+```js
+prompt(PREFIX + "\u0002" + JSON.stringify({ t: token, i: iid, p: index, n: total, d: chunk }))
+```
+
+The browser answers every intermediate chunk with `{"chunk": true}` and answers
+the final chunk with the real reply from the table above. A malformed or
+out-of-sequence chunk is answered with `{"err": "<message>"}`. The browser caps
+a call at 4,096 chunks and 8 MB of reassembled JSON.
+
 ## Events: browser to JS
 
 **Top-level documents.** The browser evaluates:

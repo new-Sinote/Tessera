@@ -160,7 +160,7 @@ impl ModalOwner {
     }
 }
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::cef::context_menu::ContextMenuRegistry;
@@ -221,6 +221,12 @@ pub(crate) struct CefState {
     pub(crate) ext_popup_shared: Mutex<Option<Arc<Mutex<super::cef::SharedState>>>>,
     /// Synthetic tab id of the live extension popup (0 = none).
     pub(crate) ext_popup_tab_id: AtomicU64,
+    /// Session-tab snapshot for `BrowserOps::tabs()` (Task 7): the
+    /// winit-thread engine publishes ordered `TabInfo`s here on every
+    /// reconcile/feedback pass; CEF-UI-thread host calls read it.
+    /// Empty until the first publish (extension pages then see no
+    /// tabs — honest, never faked).
+    pub(crate) ext_tab_snapshot: Mutex<Vec<tessera_extensions::host::TabInfo>>,
     /// Phase 6E: per-host Shields overrides (read-only snapshot
     /// synced from the shell at engine init; empty = defaults).
     /// The CEF UI thread only reads `disable_param_stripping`.
@@ -251,6 +257,12 @@ pub(crate) struct CefState {
     /// can wake the shell. `None` only in preflight helper states that
     /// never register the factory.
     pub(crate) waker: Mutex<Option<super::UiWaker>>,
+    /// Top-level shell parent HWND published before CEF init. CEF
+    /// handlers (context-initialized extension install, bridge prompt
+    /// answering) construct `CefOps` off this value so background/page
+    /// browsers they start parent to the real shell window instead of a
+    /// null HWND (which made background creation fail silently).
+    pub(crate) parent_hwnd: AtomicIsize,
 }
 
 impl Default for CefState {
@@ -268,6 +280,7 @@ impl Default for CefState {
             extension_resources: Mutex::new(None),
             ext_popup_shared: Mutex::new(None),
             ext_popup_tab_id: AtomicU64::new(0),
+            ext_tab_snapshot: Mutex::new(Vec::new()),
             shields: Mutex::new(std::collections::HashMap::new()),
             lifecycle: LifecycleCounters::default(),
             next_request_id: AtomicU64::new(1),
@@ -276,6 +289,7 @@ impl Default for CefState {
             welcome_favicons: Mutex::new(std::collections::HashMap::new()),
             welcome_favicon_inflight: Mutex::new(std::collections::HashMap::new()),
             waker: Mutex::new(None),
+            parent_hwnd: AtomicIsize::new(0),
         }
     }
 }
