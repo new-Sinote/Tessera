@@ -90,6 +90,7 @@
 **Interfaces:**
 - Consumes: Task 3 `Host` with a stub `BrowserOps` whose `evaluate` answers `storage.local` via the transport under test.
 - Produces: recorded decision — (a) `CefJSDialogHandler::OnJSDialog` prompt interception answered synchronously by host, or (b) V8 native fn + `CefProcessMessage` both ways. Decision + evidence-size note appended to `OVERNIGHT_LOG.md` and this plan's Task 5/6 steps updated to the winner.
+- **DECISION (2026-12-25): (a) wins.** Live proof: local HTTP page `prompt()` roundtripped synchronously (`SPIKE-REPLY:{"ok":"SPIKE-OK"}`), UI responsive, clean close. Tasks 5–6 answer bridge prompts in `on_jsdialog` via `Host::handle_prompt`; Task 5 removes the canned spike reply.
 
 - [ ] **Step 1: Failing check** — local test page whose content script calls `chrome.storage.local.set` then `get`; assert value round-trips (live, isolated profile). Baseline today: no answer (shim absent) → fail.
 - [ ] **Step 2: Implement (a)**; live-check with 5s UI-thread watchdog (window title/fps probe): if the UI thread stalls >2s or renderer hangs on prompt, abandon (a).

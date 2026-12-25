@@ -1371,7 +1371,17 @@ impl BrowserShell {
             engine_shutting_down: Arc::new(AtomicBool::new(false)),
             pending_prompts: VecDeque::new(),
         };
-        if show_welcome {
+        // SPIKE (extension transport, Task 4): deterministic startup
+        // navigation for live checks without fragile keystroke routing.
+        // Env-gated and removed with the spike; production builds ignore
+        // it because the var is unset.
+        if let Ok(url) = std::env::var("TESSERA_STARTUP_URL") {
+            if !url.trim().is_empty() {
+                shell.settings.welcome_completed = true;
+                shell.submit_omnibox_text(url.trim());
+            }
+        }
+        if show_welcome && !shell.settings.welcome_completed {
             // Set BEFORE create_engine so its initial reconcile
             // hides panes instead of loading a restored web tab
             // behind the overlay (no surprising network on welcome).

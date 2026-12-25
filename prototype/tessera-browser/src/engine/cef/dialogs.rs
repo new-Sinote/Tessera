@@ -108,6 +108,17 @@ pub(super) fn dialog_probe_enabled() -> bool {
     *DIALOG_PROBE.get_or_init(|| std::env::var_os("TESSERA_DIALOG_PROBE").is_some())
 }
 
+/// Extension-transport spike switch (`TESSERA_EXT_SPIKE=1`): answer
+/// bridge `prompt()` calls synchronously from this handler with a
+/// canned reply, proving the CEF prompt roundtrip cannot deadlock the
+/// UI thread. Removed once Task 5 wires the real host (see
+/// `docs/superpowers/plans/2026-12-25-ren-extensions-ublock-plan.md`).
+static EXT_SPIKE: OnceLock<bool> = OnceLock::new();
+
+pub(super) fn ext_spike_enabled() -> bool {
+    *EXT_SPIKE.get_or_init(|| std::env::var_os("TESSERA_EXT_SPIKE").is_some())
+}
+
 wrap_jsdialog_handler! {
     pub(super) struct CefJsDialogHandler {
         tab_id: u64,
@@ -137,6 +148,22 @@ wrap_jsdialog_handler! {
                     "DIALOG_PROBE jsdialog tab={} origin={} type={:?} message={} default={}",
                     self.tab_id, origin, dialog_type, message, default_text,
                 );
+            }
+            // Spike (Task 4): bridge prompt() roundtrip. The renderer is
+            // blocked in prompt() until we continue the callback; answering
+            // synchronously here is exactly the Ren transport semantics.
+            if ext_spike_enabled()
+                && dialog_type.get_raw() == 2
+                && message.starts_with(tessera_extensions::bridge::PROMPT_PREFIX)
+            {
+                if dialog_probe_enabled() {
+                    eprintln!("EXT_SPIKE answering bridge prompt synchronously");
+                }
+                if let Some(callback) = callback {
+                    let reply = CefString::from(r#"{"ok":"SPIKE-OK"}"#);
+                    callback.cont(1, Some(&reply));
+                }
+                return 1;
             }
             // Custom dialog: register the callback and hand the request to
             // the shell (return 1); the shell answers later and the CEF
