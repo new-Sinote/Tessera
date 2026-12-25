@@ -32,13 +32,14 @@ use std::sync::Arc;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use gpui_kit::actions;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::theme::ActiveTheme;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Pixels, Render, Styled, Subscription, Window, WindowControlArea,
+    KeyBinding, MouseButton, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowControlArea,
 };
 use tessera_browser::core::settings::{snap_ui_zoom, Density, Preset, Settings, SettingsStore};
 use tessera_browser::core::storage::{Bookmark, ProfileStore, Visit};
@@ -133,6 +134,78 @@ struct CommandRow {
     url: String,
     /// Tab id for SwitchTab rows.
     tab_id: Option<u64>,
+}
+
+/// Where an Escape press goes, in priority order: dismiss the
+/// topmost centered search overlay, abandon welcome, then close the
+/// find bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeRoute {
+    DismissOmnibox,
+    AbandonWelcome,
+    CloseFind,
+    Noop,
+}
+
+fn escape_route(welcome_open: bool, omnibox_editing: bool, find_visible: bool) -> EscapeRoute {
+    if omnibox_editing {
+        EscapeRoute::DismissOmnibox
+    } else if welcome_open {
+        EscapeRoute::AbandonWelcome
+    } else if find_visible {
+        EscapeRoute::CloseFind
+    } else {
+        EscapeRoute::Noop
+    }
+}
+
+/// Editable omnibox seed for a tab URL. Internal `tessera://` pages
+/// never put their raw URL into the search field, so clicking the
+/// search pill starts clean; real web URLs seed ready to replace.
+fn omnibox_seed_text(url: &str) -> String {
+    if Engine::is_internal(url) {
+        String::new()
+    } else {
+        url.to_owned()
+    }
+}
+
+/// Glyph for one ranked omnibox suggestion row.
+fn suggestion_glyph(kind: &str) -> crate::tarn_icon::Icon {
+    match kind {
+        "tab" => crate::tarn_icon::Icon::ArrowUpRight,
+        "bookmark" => crate::tarn_icon::Icon::Bookmark,
+        "history" => crate::tarn_icon::Icon::History,
+        "enable" => crate::tarn_icon::Icon::Gear,
+        _ => crate::tarn_icon::Icon::Search,
+    }
+}
+
+/// Trailing metadata for one suggestion row: open tabs advertise
+/// "Switch to Tab" (Zen), stored URLs show their host, and feature
+/// discovery rows show the enable action.
+fn suggestion_trailing(kind: &str, insert: &str) -> String {
+    match kind {
+        "tab" => "Switch to Tab".to_owned(),
+        "bookmark" | "history" => {
+            let host = tessera_browser::core::host_of(insert);
+            if host.is_empty() {
+                insert.to_owned()
+            } else {
+                host
+            }
+        }
+        "enable" => "Enable feature".to_owned(),
+        _ => insert.to_owned(),
+    }
+}
+
+fn suggestion_title<'a>(title: &'a str, insert: &'a str) -> &'a str {
+    if title.trim().is_empty() {
+        insert
+    } else {
+        title
+    }
 }
 
 /// Settings page sections (GPUI twin of the egui settings page).
@@ -1076,7 +1149,7 @@ impl BrowserShell {
                 }
                 Err(_) => (Settings::default(), None, None, false),
             };
-        let omnibox = cx.new(|cx| InputState::new(window, cx));
+        let omnibox = cx.new(|cx| InputState::new(window, cx).placeholder("Search..."));
         let find_input = cx.new(|cx| InputState::new(window, cx));
         let catalog_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search features"));
         let space_input = cx.new(|cx| InputState::new(window, cx).placeholder("Space name"));
@@ -1202,6 +1275,7 @@ impl BrowserShell {
                     cx.notify();
                 }
                 InputEvent::Blur => {
+                    let was_editing = this.omnibox_editing;
                     this.omnibox_editing = false;
                     this.focus.on_blur();
                     // Focus fell off the (about to unmount) Input;
@@ -1211,6 +1285,9 @@ impl BrowserShell {
                     // child blurs the same way — `detect_page_click`
                     // then hands the page its keyboard explicitly.
                     this.focus_root(window, cx);
+                    if was_editing {
+                        this.reconcile_engine();
+                    }
                     this.sync_engine_focus(false);
                     cx.notify();
                 }
@@ -1231,7 +1308,11 @@ impl BrowserShell {
                     this.sync_engine_focus(false);
                     cx.notify();
                 }
-                InputEvent::Change => {}
+                InputEvent::Change => {
+                    // Keep the centered overlay's ranked suggestion
+                    // rows in sync with the live query.
+                    cx.notify();
+                }
             }
         });
 
@@ -3165,6 +3246,31 @@ impl BrowserShell {
         false
     }
 
+    /// Activates the open tab whose URL matches `url` exactly; used by
+    /// the centered overlay's "Switch to Tab" rows.
+    fn activate_tab_by_url(&mut self, url: &str) -> bool {
+        let found = self
+            .session
+            .default_tabs
+            .iter()
+            .map(|tab| tab.id)
+            .chain(
+                self.session
+                    .spaces
+                    .iter()
+                    .flat_map(|space| space.tabs.iter().map(|tab| tab.id)),
+            )
+            .find(|id| {
+                self.session
+                    .tab_by_id(*id)
+                    .is_some_and(|tab| tab.url == url)
+            });
+        match found {
+            Some(id) => self.activate_tab_by_id(id),
+            None => false,
+        }
+    }
+
     pub fn close_tab_by_id(&mut self, id: u64) {
         self.session.close_tab_by_id(id);
         // D1: shed the closed tab's favicon (private icons are
@@ -3402,8 +3508,13 @@ impl BrowserShell {
     /// action must end with a focused element — the root handle
     /// or a still-mounted Input).
     fn leave_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_editing = self.omnibox_editing;
         self.omnibox_editing = false;
         self.focus_root(window, cx);
+        if was_editing {
+            // The centered search overlay hid CEF panes; restore them.
+            self.reconcile_engine();
+        }
     }
 
     /// Feeds the engine's host-focus seam (final-review
@@ -3811,6 +3922,7 @@ impl BrowserShell {
     }
 
     fn focus_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_editing = self.omnibox_editing;
         self.refresh_suggestions();
         self.omnibox_editing = true;
         self.focus.omnibox_focused();
@@ -3818,15 +3930,23 @@ impl BrowserShell {
             engine.focus_shell();
         }
         self.sync_engine_focus(true);
-        let url = self.session.active_url().to_owned();
+        let seed = omnibox_seed_text(self.session.active_url());
         if let Some(input) = &self.omnibox {
             input.clone().update(cx, |state, cx| {
-                if state.value() != url {
-                    state.set_value(url.clone(), window, cx);
+                if !already_editing {
+                    if state.value() != seed {
+                        state.set_value(seed.clone(), window, cx);
+                    }
+                    if !seed.is_empty() {
+                        state.select_all(window, cx);
+                    }
                 }
                 state.focus(window, cx);
             });
         }
+        // Hide the CEF child while the centered search overlay is open
+        // so the GPUI card is not painted under the native HWND.
+        self.reconcile_engine();
         cx.notify();
     }
 
@@ -3834,11 +3954,11 @@ impl BrowserShell {
     /// tab/space/history change. Engine-originated URL sync arrives
     /// with the Task 4 bridge.
     fn sync_omnibox_to_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.session.active_url().to_owned();
+        let seed = omnibox_seed_text(self.session.active_url());
         if let Some(input) = &self.omnibox {
             input.clone().update(cx, |state, cx| {
-                if state.value() != url {
-                    state.set_value(url, window, cx);
+                if state.value() != seed {
+                    state.set_value(seed.clone(), window, cx);
                 }
             });
         }
@@ -3861,10 +3981,11 @@ impl BrowserShell {
                     .flat_map(|space| space.tabs.iter().map(|tab| tab.id)),
             )
             .collect();
-        // Step 5: welcome overlay covers the page area — hide CEF
-        // children (no active tab, no panes) while keeping browsers
-        // alive in valid_tabs so dismissing restores instantly.
-        if self.welcome.is_some() {
+        // Step 5: welcome overlay or the centered search overlay
+        // covers the page area — hide CEF children (no active tab, no
+        // panes) while keeping browsers alive in valid_tabs so
+        // dismissing restores instantly.
+        if self.welcome.is_some() || self.omnibox_editing {
             return (valid_tabs, None, Vec::new());
         }
         let active = self
@@ -4158,6 +4279,127 @@ impl Drop for BrowserShell {
     }
 }
 
+impl BrowserShell {
+    /// Zen-style centered search overlay rendered over the page area
+    /// while the omnibox owns focus. `reconcile_inputs` hides the CEF
+    /// panes during edit mode so this GPUI card is never covered by
+    /// the native child HWND.
+    fn render_omnibox_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let Some(input) = &self.omnibox else {
+            return div().into_any_element();
+        };
+        let query = input.read(cx).value().to_owned();
+        let suggestions = self.current_suggestions(&query);
+        let mut card = v_flex()
+            .w_full()
+            .max_w(px(620.0))
+            .p_2()
+            .gap_1()
+            .rounded(px(crate::theme::RADIUS_PANEL))
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
+            .border_color(theme.border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        card = card.child(Input::new(input).large().cleanable(true).w_full().prefix(
+            crate::tarn_icon::icon(
+                crate::tarn_icon::Icon::Search,
+                crate::tarn_icon::ICON_MEDIUM,
+                theme.muted_foreground.into(),
+            ),
+        ));
+        if !suggestions.is_empty() {
+            let mut list = v_flex().gap_1().pt_1();
+            for suggestion in suggestions {
+                let insert = suggestion.insert.clone();
+                let kind = suggestion.kind;
+                let title = suggestion_title(&suggestion.title, &suggestion.insert);
+                let trailing = suggestion_trailing(kind, &suggestion.insert);
+                let glyph = suggestion_glyph(kind);
+                list = list.child(
+                    div()
+                        .id(format!("overlay-suggestion-{}", suggestion.insert))
+                        .h(px(40.0))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .rounded(px(crate::theme::RADIUS_ROW))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            if kind == "enable" {
+                                match this.enable_feature_by_id(&insert) {
+                                    Ok(summary) => this.show_toast(summary),
+                                    Err(err) => this.show_toast(format!("Not enabled: {err}")),
+                                }
+                                this.leave_omnibox(window, cx);
+                                this.sync_engine_focus(false);
+                            } else if kind == "tab" {
+                                // "Switch to Tab" rows activate the
+                                // existing tab instead of navigating a
+                                // duplicate URL into the active one.
+                                if this.activate_tab_by_url(&insert) {
+                                    this.sync_omnibox_to_active_tab(window, cx);
+                                }
+                                this.leave_omnibox(window, cx);
+                                this.sync_engine_host_focus();
+                            } else {
+                                this.enter_omnibox(&insert);
+                                this.leave_omnibox(window, cx);
+                                this.sync_engine_focus(false);
+                            }
+                            cx.notify();
+                        }))
+                        .child(crate::tarn_icon::icon(
+                            glyph,
+                            crate::tarn_icon::ICON,
+                            theme.muted_foreground.into(),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .child(title.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted_foreground)
+                                .child(trailing),
+                        ),
+                );
+            }
+            card = card.child(list);
+        }
+        div()
+            .id("omnibox-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_start()
+            .pt(px(96.0))
+            .px(px(24.0))
+            .bg(theme.overlay)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    this.leave_omnibox(window, cx);
+                    this.sync_engine_host_focus();
+                    cx.notify();
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+}
+
 impl Render for BrowserShell {
     fn render(
         &mut self,
@@ -4241,6 +4483,15 @@ impl Render for BrowserShell {
             // Space tint lives on the sidebar card only.
             (theme.background, theme.foreground)
         };
+        let mut page_stack = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.render_page_area(cx).into_any_element());
+        if self.omnibox_editing {
+            page_stack = page_stack.child(self.render_omnibox_overlay(cx).into_any_element());
+        }
         let right_column = v_flex()
             .flex_1()
             .min_w_0()
@@ -4285,7 +4536,7 @@ impl Render for BrowserShell {
             .child(self.render_prompt_strip(cx).into_any_element())
             .child(self.render_find_bar(cx).into_any_element())
             .child(self.render_toasts(cx).into_any_element())
-            .child(self.render_page_area(cx).into_any_element());
+            .child(page_stack);
         let mut body = h_flex().flex_1().min_h_0().w_full().items_stretch();
         if self.sidebar_visible {
             body = body.child(
@@ -4438,13 +4689,24 @@ impl Render for BrowserShell {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseFindAction, window, cx| {
-                if this.welcome.is_some() {
-                    // Esc priority: welcome abandon beats find close.
-                    // abandon_welcome restores the CEF seam.
-                    this.abandon_welcome();
-                    cx.notify();
-                } else if this.find_visible {
-                    this.close_find(window, cx);
+                match escape_route(
+                    this.welcome.is_some(),
+                    this.omnibox_editing,
+                    this.find_visible,
+                ) {
+                    EscapeRoute::AbandonWelcome => {
+                        // Esc priority: welcome abandon beats find close.
+                        // abandon_welcome restores the CEF seam.
+                        this.abandon_welcome();
+                        cx.notify();
+                    }
+                    EscapeRoute::DismissOmnibox => {
+                        this.leave_omnibox(window, cx);
+                        this.sync_engine_host_focus();
+                        cx.notify();
+                    }
+                    EscapeRoute::CloseFind => this.close_find(window, cx),
+                    EscapeRoute::Noop => {}
                 }
             }))
             .flex()
@@ -6521,6 +6783,128 @@ mod tests {
             "private queries never touch stored history"
         );
         assert!(shell.current_suggestions("  ").is_empty());
+    }
+
+    #[test]
+    fn internal_newtab_never_seeds_editable_omnibox_text() {
+        let shell = BrowserShell::new_for_test(Session::starter());
+        assert_eq!(
+            shell.session.active_url(),
+            tessera_browser::core::NEWTAB_URL,
+            "starter tab is the internal new-tab page"
+        );
+        assert_eq!(
+            omnibox_seed_text(shell.session.active_url()),
+            "",
+            "internal new-tab URL must leave the editable search clean"
+        );
+        assert_eq!(
+            omnibox_seed_text("tessera://settings"),
+            "",
+            "any internal tessera:// page leaves the editor empty"
+        );
+        assert_eq!(
+            omnibox_seed_text("https://example.com/a?b=1"),
+            "https://example.com/a?b=1",
+            "real web URLs still seed the address ready to replace"
+        );
+        assert_eq!(omnibox_seed_text(""), "", "empty URL stays empty");
+    }
+
+    #[test]
+    fn omnibox_overlay_hides_cef_panes_while_open() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        assert!(shell.submit_omnibox_text("https://example.com"));
+        let (_, active, _) = shell.reconcile_inputs();
+        assert!(active.is_some(), "web tab is exposed when overlay closed");
+        shell.omnibox_editing = true;
+        let (valid, active, panes) = shell.reconcile_inputs();
+        assert!(!valid.is_empty(), "tabs stay valid while editing");
+        assert!(
+            active.is_none() && panes.is_empty(),
+            "centered overlay hides CEF panes so the GPUI card is visible"
+        );
+        shell.omnibox_editing = false;
+        let (_, active, _) = shell.reconcile_inputs();
+        assert!(active.is_some(), "closing overlay restores the web pane");
+    }
+
+    #[test]
+    fn escape_routes_omnibox_then_welcome_then_find() {
+        assert_eq!(escape_route(false, false, false), EscapeRoute::Noop);
+        assert_eq!(
+            escape_route(false, true, true),
+            EscapeRoute::DismissOmnibox,
+            "topmost search overlay dismisses before find"
+        );
+        assert_eq!(
+            escape_route(true, false, true),
+            EscapeRoute::AbandonWelcome,
+            "welcome abandon beats find close when the search overlay is closed"
+        );
+        assert_eq!(
+            escape_route(true, true, true),
+            EscapeRoute::DismissOmnibox,
+            "search overlay is topmost over welcome too"
+        );
+        assert_eq!(escape_route(false, false, true), EscapeRoute::CloseFind);
+    }
+
+    #[test]
+    fn switch_to_tab_row_activates_existing_tab() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.new_tab();
+        let target = shell.session.active_area_tabs()[0].id;
+        assert_ne!(target, active_id(&shell));
+        assert!(shell.activate_tab_by_url(tessera_browser::core::NEWTAB_URL));
+        assert_eq!(active_id(&shell), target);
+        assert!(!shell.activate_tab_by_url("https://missing.example/"));
+    }
+
+    #[test]
+    fn suggestion_rows_map_kind_to_icon_and_trailing_label() {
+        assert_eq!(
+            suggestion_glyph("tab"),
+            crate::tarn_icon::Icon::ArrowUpRight
+        );
+        assert_eq!(
+            suggestion_glyph("bookmark"),
+            crate::tarn_icon::Icon::Bookmark
+        );
+        assert_eq!(suggestion_glyph("history"), crate::tarn_icon::Icon::History);
+        assert_eq!(
+            suggestion_trailing("tab", "https://youtube.com"),
+            "Switch to Tab"
+        );
+        assert_eq!(
+            suggestion_trailing("history", "https://en.wikipedia.org/wiki/Rust"),
+            "en.wikipedia.org"
+        );
+        assert_eq!(
+            suggestion_trailing("bookmark", "https://www.reddit.com/r/rust"),
+            "reddit.com"
+        );
+        assert_eq!(suggestion_trailing("enable", "reader"), "Enable feature");
+        assert_eq!(
+            suggestion_title("", "https://example.com"),
+            "https://example.com"
+        );
+        assert_eq!(
+            suggestion_title("Example", "https://example.com"),
+            "Example"
+        );
+    }
+
+    #[test]
+    fn omnibox_enter_closes_overlay_and_navigates() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        shell.omnibox_editing = true;
+        assert!(shell.enter_omnibox("example.com"));
+        assert!(
+            !shell.omnibox_editing,
+            "Enter dismisses the centered search overlay"
+        );
+        assert_eq!(shell.session.active_url(), "https://example.com");
     }
 
     #[test]

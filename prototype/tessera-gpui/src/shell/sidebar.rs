@@ -1,7 +1,6 @@
 //! Zen glass sidebar rendering (`render_sidebar`); session and sidebar
 //! state remain on `BrowserShell` in `shell/mod.rs`.
 
-use gpui_kit::component::input::Input;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -163,182 +162,99 @@ impl BrowserShell {
         column = column.child(header);
 
         // Search / URL pill (36px, borderless). Idle shows the
-        // active host; editing swaps in the shared Input plus
-        // ranked suggestions directly below (Option A).
-        if self.omnibox_editing {
-            if let Some(input) = &self.omnibox {
-                let query = input.read(cx).value().to_owned();
-                column = column.child(
-                    div()
-                        .id("sidebar-omnibox-input")
-                        .h(px(crate::theme::URLBAR_HEIGHT))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(crate::theme::URLBAR_ICON_GAP))
-                        .pl(px(crate::theme::URLBAR_PAD_LEFT))
-                        .pr(px(crate::theme::URLBAR_PAD_RIGHT))
-                        .rounded(px(crate::theme::URLBAR_RADIUS))
-                        .bg(gpui_kit::rgba(crate::theme::SURFACE_URLBAR))
-                        .child(crate::tarn_icon::icon(
-                            crate::tarn_icon::Icon::Search,
-                            crate::tarn_icon::ICON,
-                            theme.muted_foreground.into(),
-                        ))
-                        .child(div().flex_1().min_w_0().child(Input::new(input))),
-                );
-                let suggestions = self.current_suggestions(&query);
-                if !suggestions.is_empty() {
-                    let mut panel = v_flex()
-                        .mt(px(4.0))
-                        .gap_1()
-                        .p_1()
-                        .rounded(px(crate::theme::RADIUS_PANEL))
-                        .bg(theme.popover);
-                    for suggestion in suggestions {
-                        let insert = suggestion.insert.clone();
-                        panel = panel.child(
-                            div()
-                                .id(format!("suggestion-{}", suggestion.insert))
-                                .h(px(30.0))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_2()
-                                .rounded(px(crate::theme::RADIUS_ROW))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.sidebar_accent))
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    if suggestion.kind == "enable" {
-                                        // Discovery row: enable the
-                                        // feature, stay on this tab.
-                                        match this.enable_feature_by_id(&insert) {
-                                            Ok(summary) => this.show_toast(summary),
-                                            Err(err) => {
-                                                this.show_toast(format!("Not enabled: {err}"))
-                                            }
-                                        }
-                                        this.leave_omnibox(window, cx);
-                                        this.sync_engine_focus(false);
-                                    } else {
-                                        this.enter_omnibox(&insert);
-                                        this.leave_omnibox(window, cx);
-                                        this.sync_engine_focus(false);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.muted_foreground)
-                                        .child(suggestion.kind.to_owned()),
-                                )
-                                .child(div().flex_1().min_w_0().truncate().child(suggestion.title))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.muted_foreground)
-                                        .child(suggestion.insert),
-                                ),
-                        );
-                    }
-                    column = column.child(panel);
+        // active host; focusing opens the centered search overlay in
+        // the page area (never an inline sidebar edit showing the raw
+        // internal URL).
+        let host_label = match self.session.active_tab() {
+            Some(tab) if Engine::is_internal(&tab.url) => "Search or enter address".to_owned(),
+            Some(tab) => {
+                let host = tessera_browser::core::host_of(&tab.url);
+                if host.is_empty() {
+                    "Search or enter address".to_owned()
+                } else {
+                    host
                 }
             }
+            None => "Search or enter address".to_owned(),
+        };
+        let host_color = if host_label == "Search or enter address" {
+            theme.muted_foreground
         } else {
-            let host_label = match self.session.active_tab() {
-                Some(tab) if Engine::is_internal(&tab.url) => "Search or enter address".to_owned(),
-                Some(tab) => {
-                    let host = tessera_browser::core::host_of(&tab.url);
-                    if host.is_empty() {
-                        "Search or enter address".to_owned()
-                    } else {
-                        host
-                    }
-                }
-                None => "Search or enter address".to_owned(),
-            };
-            let host_color = if host_label == "Search or enter address" {
-                theme.muted_foreground
-            } else {
-                gpui_kit::rgba(crate::theme::TEXT_PRIMARY).into()
-            };
-            column = column.child(
-                div()
-                    .id("sidebar-search-pill")
-                    .h(px(crate::theme::URLBAR_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(crate::theme::URLBAR_ICON_GAP))
-                    .pl(px(crate::theme::URLBAR_PAD_LEFT))
-                    .pr(px(crate::theme::URLBAR_PAD_RIGHT))
-                    .rounded(px(crate::theme::URLBAR_RADIUS))
-                    .bg(gpui_kit::rgba(crate::theme::SURFACE_URLBAR))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.focus_omnibox(window, cx);
-                    }))
-                    .child(crate::tarn_icon::icon(
-                        crate::tarn_icon::Icon::Search,
-                        crate::tarn_icon::ICON,
-                        theme.muted_foreground.into(),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(host_color)
-                            .child(host_label),
-                    )
-                    .child(
-                        div()
-                            .id("origin-shield")
-                            .flex_none()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(crate::theme::RADIUS_ROW))
-                            .hover(|style| style.bg(theme.sidebar_accent))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.show_toast(
-                                    "Shield: Standard \u{2014} Site Settings".to_owned(),
-                                );
-                                cx.notify();
-                            }))
-                            .child(crate::tarn_icon::icon(
-                                crate::tarn_icon::Icon::Shield,
-                                crate::tarn_icon::ICON,
-                                theme.muted_foreground.into(),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("origin-star")
-                            .flex_none()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(crate::theme::RADIUS_ROW))
-                            .hover(|style| style.bg(theme.sidebar_accent))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.open_internal_page("tessera://bookmarks", window, cx);
-                            }))
-                            .child(crate::tarn_icon::icon(
-                                crate::tarn_icon::Icon::Star,
-                                crate::tarn_icon::ICON,
-                                theme.muted_foreground.into(),
-                            )),
-                    ),
-            );
-        }
+            gpui_kit::rgba(crate::theme::TEXT_PRIMARY).into()
+        };
+        column = column.child(
+            div()
+                .id("sidebar-search-pill")
+                .h(px(crate::theme::URLBAR_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::URLBAR_ICON_GAP))
+                .pl(px(crate::theme::URLBAR_PAD_LEFT))
+                .pr(px(crate::theme::URLBAR_PAD_RIGHT))
+                .rounded(px(crate::theme::URLBAR_RADIUS))
+                .bg(gpui_kit::rgba(crate::theme::SURFACE_URLBAR))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.focus_omnibox(window, cx);
+                }))
+                .child(crate::tarn_icon::icon(
+                    crate::tarn_icon::Icon::Search,
+                    crate::tarn_icon::ICON,
+                    theme.muted_foreground.into(),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(host_color)
+                        .child(host_label),
+                )
+                .child(
+                    div()
+                        .id("origin-shield")
+                        .flex_none()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(crate::theme::RADIUS_ROW))
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.show_toast("Shield: Standard \u{2014} Site Settings".to_owned());
+                            cx.notify();
+                        }))
+                        .child(crate::tarn_icon::icon(
+                            crate::tarn_icon::Icon::Shield,
+                            crate::tarn_icon::ICON,
+                            theme.muted_foreground.into(),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("origin-star")
+                        .flex_none()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(crate::theme::RADIUS_ROW))
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.open_internal_page("tessera://bookmarks", window, cx);
+                        }))
+                        .child(crate::tarn_icon::icon(
+                            crate::tarn_icon::Icon::Star,
+                            crate::tarn_icon::ICON,
+                            theme.muted_foreground.into(),
+                        )),
+                ),
+        );
 
         if !active_tabs.is_empty() {
             let (pinned_ids, today_ids) = sidebar_sections(active_tabs);

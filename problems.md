@@ -10,25 +10,52 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 ## 2026-12-25 — Clicking the search bar instantly shows `tessera://newtab` (owner report)
 
 ### Search-bar click instantly displays `tessera://newtab`; no Zen-style centered search
-- **Status:** confirmed (owner report + screenshot, open)
+- **Status:** fixed (2026-12-25)
 - **Found:** 2026-12-25, owner live use + screenshot
   `{C17BB126-...}.png` (Zen Browser reference).
 - **Repro:** open a new tab → click the search/omnibox bar → it
   instantly shows `tessera://newtab`, which interferes with trying to
   type anything. It also edits in place in the sidebar pill.
-- **Expected:** (a) clicking focuses cleanly with no internal
-  `tessera://newtab` text flashing in/getting in the way of typing;
-  (b) per owner/Zen reference — clicking search opens a **centered**
-  search panel over the page (rounded card, `Search...` field at top,
-  ranked results below with icons, e.g. `YouTube — Switch to Tab`,
-  `Welcome!`, `Wikipedia — wikipedia.org`, `Reddit — reddit.com`),
-  not an in-sidebar inline edit showing the raw internal URL.
-- **Next step:** inspect the omnibox focus/edit-entry path (what text
-  is seeded on focus for new-tab pages; the docked editing surface in
-  `shell/sidebar.rs`); fix seeding so typing starts clean, and
-  evaluate a centered search overlay (Zen-style) replacing/in front of
-  the inline sidebar edit. Re-verify: click search bar on a new tab,
-  confirm clean typing and the centered panel/results affordance.
+- **Root cause:** `focus_omnibox` and `sync_omnibox_to_active_tab` in
+  `shell/mod.rs` always seeded the omnibox `InputState` with
+  `session.active_url()`, which is `tessera://newtab` on a fresh tab,
+  and `shell/sidebar.rs` rendered that editor inline in the sidebar.
+- **Fix:** internal `tessera://` URLs now seed an empty field
+  (`omnibox_seed_text`), the placeholder is `Search...`, and the
+  sidebar search pill stays a pill (inline editor removed). Focusing
+  opens a Zen-style **centered search overlay** over the page area
+  (`render_omnibox_overlay` in `shell/mod.rs`): rounded card, large
+  search field, ranked existing suggestions with icons and trailing
+  labels (`Switch to Tab` for open tabs, host for bookmarks/history,
+  `Enable feature` for catalog discovery rows); clicking a
+  `Switch to Tab` row activates the open tab by URL
+  (`activate_tab_by_url`). CEF panes are hidden while the overlay is
+  open (`reconcile_inputs`). Escape priority is overlay → welcome →
+  find; backdrop click dismisses; Enter navigates (or enables a
+  discovery row / switches tab); blur restores CEF.
+- **Verification:** isolated copy `prototype/tessera-fix-omnibox`:
+  `cargo fmt --check` pass; `cargo clippy --offline --all-targets --
+  -D warnings` pass; `cargo test --offline` **130 passed / 0 failed**
+  (6 new tests: clean seed, CEF hide/restore, Escape routing,
+  overlay Enter, Switch-to-Tab activation, suggestion row
+  icons/labels). Release sandbox build + bundle pass. Live isolated
+  launch (own profile `%TEMP%/opencode/tessera-fix-omnibox-profile`,
+  `TESSERA_BACKDROP=opaque`, own PID 19532 in `OWNER-PID.txt`;
+  temporary unique single-instance mutex name in the isolated copy
+  only so the already-running shared-profile Tessera stayed
+  untouched): clicking the sidebar search pill on New Tab opens the
+  centered card with clean `Search...` (no `tessera://newtab`),
+  typing `new` shows the `New Tab` row with arrow icon + `Switch to
+  Tab`, clicking it closes the overlay, Esc and backdrop clicks
+  dismiss, WM_CLOSE exits 0 with no process leftover. Captures:
+  `%TEMP%/opencode/omnibox-fix/live-out2/01-welcome.png` …
+  `09-after-backdrop-click.png`.
+- **Limits / not live-verified:** the fresh profile had only the New
+  Tab entry, so bookmark/history rows and switching between populated
+  tabs are covered by unit tests, not live data; `reader` has no
+  catalog feature (`enableable_disabled_features` returns empty for
+  it), so the `Enable feature` row was unit-tested, not
+  live-captured.
 
 ## 2026-12-25 — IME live test (owner screenshot: literal `kon`, no candidates)
 
