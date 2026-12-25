@@ -110,6 +110,30 @@ pub(super) fn with_host<R>(
     f(&mut guard, ops)
 }
 
+/// Injection timing bucket for a content-script bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunBucket {
+    Start,
+    End,
+    Idle,
+}
+
+/// Classify a frame document URL for bundle filtering. Extension pages
+/// and internal pages never receive content scripts.
+pub(super) fn frame_injectable(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://")
+}
+
+/// Whether a bundle mentioning the given run-at phase should inject
+/// into a frame at the given lifecycle point. Pure â€” unit-tested.
+pub(super) fn run_at_matches(bucket: RunBucket, bundle_run_at: &str) -> bool {
+    match bucket {
+        RunBucket::Start => bundle_run_at == "document_start",
+        RunBucket::End => bundle_run_at == "document_end" || bundle_run_at == "document_idle",
+        RunBucket::Idle => bundle_run_at == "document_idle",
+    }
+}
+
 /// CEF-side `BrowserOps`. Holds only data needed to reach browsers:
 /// engine state, the shell waker, the host window handle, and the
 /// extension-tab id map (`Tab(i64)` ids are our tab ids as `i64`).
@@ -261,7 +285,7 @@ fn create_background_browser(
 
 /// Answer a bridge `prompt()` synchronously (Task 4 transport (a)).
 /// Returns `Some(reply)` when the message is a bridge call for a known
-/// extension; `None` means "not ours — show the normal dialog".
+/// extension; `None` means "not ours â€” show the normal dialog".
 pub(super) fn answer_bridge_prompt(
     state: &Arc<CefState>,
     ops: &mut CefOps,
@@ -504,7 +528,7 @@ pub(super) fn install_bundled_extensions(state: &Arc<CefState>, ops: &mut CefOps
 }
 
 /// Map a pinned-CEF `cef_resource_type_t` raw value (see
-/// `cef_types.h`: RT_MAIN_FRAME = 0 …) onto the DNR resource type.
+/// `cef_types.h`: RT_MAIN_FRAME = 0 â€¦) onto the DNR resource type.
 /// Unknown/raw values fail open to `Other` so a new CEF type never
 /// silently becomes a blocking type.
 pub(super) fn cef_resource_type_maps_to_dnr_type(raw: i32) -> ResourceType {
@@ -543,7 +567,7 @@ pub(super) enum DnrDecision {
     Allow,
     /// Redirect the request to this URL.
     Redirect(String),
-    /// Upgrade http→https per extension rules.
+    /// Upgrade httpâ†’https per extension rules.
     UpgradeScheme,
 }
 
@@ -738,6 +762,30 @@ mod tests {
         let info = build_request_info(&parts, &url, None);
         assert!(!info.third_party, "no initiator fails open first-party");
         assert_eq!(info.tab_id, Some(7));
+    }
+
+    #[test]
+    fn frame_injectable_only_web_and_file() {
+        use super::frame_injectable;
+        assert!(frame_injectable("https://example.com/"));
+        assert!(frame_injectable("http://127.0.0.1:18765/page.html"));
+        assert!(frame_injectable("file:///C:/page.html"));
+        assert!(!frame_injectable("tessera-extension://abc/popup.html"));
+        assert!(!frame_injectable("tessera://newtab"));
+        assert!(!frame_injectable("about:blank"));
+        assert!(!frame_injectable(""));
+    }
+
+    #[test]
+    fn run_at_matches_buckets() {
+        use super::{run_at_matches, RunBucket};
+        assert!(run_at_matches(RunBucket::Start, "document_start"));
+        assert!(!run_at_matches(RunBucket::Start, "document_idle"));
+        assert!(run_at_matches(RunBucket::End, "document_end"));
+        assert!(run_at_matches(RunBucket::End, "document_idle"));
+        assert!(!run_at_matches(RunBucket::End, "document_start"));
+        assert!(run_at_matches(RunBucket::Idle, "document_idle"));
+        assert!(!run_at_matches(RunBucket::Idle, "document_end"));
     }
 
     #[test]

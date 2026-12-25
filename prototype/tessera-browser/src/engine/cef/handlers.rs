@@ -17,11 +17,11 @@ use cef::{
     ImplKeyboardHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPrintHandler,
     ImplRunContextMenuCallback, ImplSchemeRegistrar, JsdialogHandler, KeyEvent, KeyEventType,
     KeyboardHandler, LifeSpanHandler, LoadHandler, MenuModel, PermissionHandler, PrintHandler,
-    Rect, RequestHandler, RunContextMenuCallback, SchemeOptions, SchemeRegistrar, ThreadId,
-    TransitionType, WrapApp, WrapAudioHandler, WrapBrowserProcessHandler, WrapClient,
-    WrapContextMenuHandler, WrapDialogHandler, WrapDisplayHandler, WrapDownloadImageCallback,
-    WrapDragHandler, WrapFindHandler, WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler,
-    WrapPrintHandler,
+    Rect, RenderProcessHandler, RequestHandler, RunContextMenuCallback, SchemeOptions,
+    SchemeRegistrar, ThreadId, TransitionType, WrapApp, WrapAudioHandler,
+    WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler, WrapDialogHandler,
+    WrapDisplayHandler, WrapDownloadImageCallback, WrapDragHandler, WrapFindHandler,
+    WrapFocusHandler, WrapKeyboardHandler, WrapLoadHandler, WrapPrintHandler,
 };
 
 use crate::engine::cef_state::CefState;
@@ -1355,6 +1355,10 @@ wrap_app! {
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(CefBrowserProcessHandler::new(Arc::clone(&self.state)))
+        }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(super::renderer::CefRenderProcessHandler::new())
         }
     }
 }

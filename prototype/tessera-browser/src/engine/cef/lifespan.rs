@@ -193,6 +193,17 @@ wrap_life_span_handler! {
                     .welcome_browser_id
                     .store(browser.identifier(), Ordering::Release);
             }
+            // WebExtension bundles (Task 6): push content-script bundles
+            // to this browser's renderer (process message; the renderer
+            // caches them). Background/popup browsers get them too.
+            {
+                let bundles = super::renderer::collect_bundles(&self.state);
+                if !bundles.is_empty() {
+                    if let Some(mut frame) = browser.main_frame() {
+                        super::renderer::push_bundles_to_frame(&mut frame, &bundles);
+                    }
+                }
+            }
             let Some(host) = browser.host() else {
                 // A browser object exists but has no host (contract-
                 // violating CEF path). Register it anyway and treat the

@@ -53,6 +53,7 @@ mod lifespan;
 pub(crate) mod network;
 pub(crate) mod permission;
 pub(crate) mod popup;
+pub(crate) mod renderer;
 pub(crate) mod request;
 pub(crate) mod scheme;
 mod tasks;
