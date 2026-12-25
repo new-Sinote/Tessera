@@ -7,6 +7,23 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 
 ---
 
+## 2026-12-25 — Clicking the search bar instantly shows `tessera://newtab` (owner report)
+
+### Search-bar click instantly displays `tessera://newtab` and disrupts typing
+- **Status:** confirmed (owner report, open)
+- **Found:** 2026-12-25, owner live use.
+- **Repro:** open a new tab → click the search/omnibox bar → it
+  instantly shows `tessera://newtab`, which interferes with trying to
+  type anything.
+- **Expected:** clicking the search bar focuses an editable field
+  cleanly (placeholder/empty or current text ready to replace),
+  without the internal `tessera://newtab` URL flashing in / getting
+  in the way of typing.
+- **Next step:** inspect the omnibox focus/edit-entry path for new-tab
+  pages (what text is seeded on focus and when it is cleared/replaced);
+  fix seeding so typing starts clean. Re-verify: click search bar on a
+  new tab and type immediately.
+
 ## 2026-12-25 — IME live test (owner screenshot: literal `kon`, no candidates)
 
 ### Japanese IME composition never engages in the address bar
