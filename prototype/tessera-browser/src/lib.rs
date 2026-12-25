@@ -13,4 +13,7 @@ pub mod core;
 pub mod engine;
 pub mod platform;
 
+/// WebExtension runtime (ported Ren stack, MPL-2.0 edition-2024 crate).
+pub use tessera_extensions as extensions;
+
 pub use engine::UserEvent;

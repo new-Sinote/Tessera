@@ -28,6 +28,8 @@ rusqlite = { version = "0.38.0", default-features = false, features = ["bundled"
 adblock = { version = "0.13.7", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 sha2 = "0.10.9"
 hmac = "0.12.1"
+# WebExtension runtime (Ren port, MPL-2.0; edition 2024 crate).
+tessera-extensions = { path = "../tessera-extensions" }
 
 [[package.metadata.packager.resources]]
 src = "../tessera-gpui/target/bundled-release/locales/*.pak"

@@ -1,0 +1,21 @@
+[package]
+name = "tessera-extensions"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Tessera WebExtension runtime: Ren Browser ren-ext-core/bridge/host ported (MPL-2.0), hosted on CEF by tessera-browser"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2.5"
+regex = "1"
+log = "0.4"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+base64 = "0.23"
+
+[profile.dev]
+debug = 0
