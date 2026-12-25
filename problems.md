@@ -79,23 +79,69 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 ## 2026-12-25 — Right-click page menu renders as full-width top bar (owner screenshot)
 
 ### Right-click opens a full-width top menu bar instead of a cursor context menu
-- **Status:** confirmed (open)
+- **Status:** fixed 2026-12-25 (anchored GPUI overlay; ported to main
+  from isolated worktree commit `0217a92`)
 - **Found:** 2026-12-25, owner screenshot `{BA17074A-...}.png`
   (DuckDuckGo search page `kon at DuckDuckGo`).
-- **Evidence:** right-clicking the page shows a full-width horizontal
-  bar pinned to the top of the window — `Page menu: <url>` on the
-  left, then `Back · Forward · Reload · Pin tab · Open in split view ·
-  Duplicate Tab · Close Other Tabs · Forget this site · View source ·
-  Dismiss` — instead of a small context menu at the cursor. The page
-  itself renders below it.
+- **Evidence (before):** right-clicking the page showed a full-width
+  horizontal bar pinned to the top of the window — `Page menu: <url>`
+  on the left, then `Back · Forward · Reload · Pin tab · Open in split
+  view · Duplicate Tab · Close Other Tabs · Forget this site · View
+  source · Dismiss` — instead of a small context menu at the cursor.
+  The page itself rendered below it.
 - **Expected (owner):** a normal cursor-anchored context menu; the
   full-width bar is wrong for a rarely-used action — owner suggests an
   infrequent key (e.g. a Function key) if right-click must stay, or
   move it off right-click entirely.
-- **Next step:** inspect the page context-menu rendering path
-  (`shell/dialogs.rs` / context-menu handling); anchor the menu at the
-  click point (and clamp inside the window), or rebind the trigger
-  per owner direction. Re-verify with a right-click capture.
+- **Root cause:** `shell/dialogs.rs::render_prompt_strip` rendered
+  every prompt as an in-flow horizontal strip and
+  `PendingPrompt::ContextMenu` never read `ContextMenuEvent.x/y`, so
+  all rows stacked across the top. CEF already carried `x`/`y`
+  (view-relative DIPs); the native CEF child HWND sits above GPUI, so
+  a GPUI overlay is only visible while the engine hides the child for
+  an active modal.
+- **Fix:** `shell/dialogs.rs`: context menu removed from the prompt
+  strip; compact panel (240 px, 28 px rows, `theme.popover`, 12 px
+  panel / 6.5 px row radii, scrollable rows) rendered as a full-window
+  click-away overlay (`render_context_menu_overlay`), placed by
+  `place_context_menu(page_origin, click, menu_size, window_size,
+  margin)` using `context_menu_page_origin` (measured logical
+  page-card origin + letterbox inset). Anchors at the click point and
+  shifts left/up at window edges; tiny windows narrow the panel and
+  cap its height. `shell/mod.rs`: `UserEvent::ContextMenu` focuses
+  root, reconciles engine and notifies; `EngineWake` reconciles after
+  `sync_from_engine` so the child returns once CEF resets the modal
+  slot; `ContextMenuCancelled` reconciles; Esc (`CloseFindAction`)
+  checks `dismiss_context_menu` first (before omnibox/welcome/find);
+  click-away layer and row clicks dismiss and restore root focus;
+  `take_visible_context_menu` only removes the active tab's request
+  (background-tab menus stay queued); replaced the two runtime
+  `.expect()` calls in this path with `Option` handling. No engine
+  changes, no new dependencies, no `unsafe`.
+- **Anchored vs fallback:** real click-anchored placement is used
+  (not a rebind or top-strip fallback). Documented limitation: while
+  the menu is open the engine hides the native CEF child (existing
+  modal contract), so the page area behind the menu shows the GPUI
+  placeholder and returns to the live page on dismiss.
+- **Verification:** RED first (new tests failed on missing
+  `dialogs::place_context_menu`), then GREEN. Isolated worktree gate:
+  fmt/clippy clean, **129 passed**. Ported to main and re-gated here:
+  fmt/clippy clean, **144 passed** (7 context-menu tests incl.
+  `context_menu_geometry_anchors_at_click_and_clamps_to_window`,
+  `context_menu_page_origin_accounts_for_letterbox_inset`,
+  `dismiss_visible_context_menu_cancels_active_menu_and_restores_focus`,
+  `dismiss_visible_context_menu_never_answers_other_prompts`,
+  `take_visible_context_menu_skips_background_requests`). Isolated
+  live proof (worktree bundle, own PID, clean exit): CEF probe at
+  click `(700,500)` → compact panel anchored at the click; Esc
+  dismissed and live page returned; second open + TogglePin persisted
+  `"pinned":true`; bottom-right click `(2490,1370)` clamped inside
+  the 2560x1440 window. Evidence:
+  `C:\Users\Me\AppData\Local\Temp\opencode\tessera-fix-menu-live\`.
+- **Remaining / unverified:** live proof at 100% DPI only; 150% DPI
+  mapping is unit-tested but not live-captured. Main-tree live
+  re-check pending a bundle rebuild (running main-profile instance
+  untouched).
 
 ## 2026-12-25 — 150% DPI live test (owner screenshots)
 

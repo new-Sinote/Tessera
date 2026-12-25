@@ -2351,6 +2351,11 @@ impl BrowserShell {
                 // welcome wizard's usual state).
                 self.drain_welcome_actions();
                 self.sync_from_engine(window, cx);
+                // A completed modal answer (context menu / dialog) resets
+                // the tab's modal slot on CEF's UI thread and wakes us.
+                // Reconcile here so the hidden native child is shown again;
+                // `sync_from_engine` early-returns while it is hidden.
+                self.reconcile_engine();
             }
             UserEvent::EngineShortcut(shortcut) => {
                 self.handle_engine_shortcut(shortcut, window, cx);
@@ -2430,11 +2435,29 @@ impl BrowserShell {
             }
             UserEvent::ContextMenu(event) => {
                 self.queue_prompt(PendingPrompt::ContextMenu(event));
+                if matches!(self.visible_prompt(), Some(PendingPrompt::ContextMenu(_))) {
+                    // The anchored menu is an overlay (no layout shift), so
+                    // the measured-bounds reconcile will not fire on its
+                    // own. Hide the native CEF child immediately and ensure
+                    // GPUI keyboard focus reaches the Esc action.
+                    self.focus_root(window, cx);
+                    self.reconcile_engine();
+                    cx.notify();
+                }
             }
             UserEvent::ContextMenuCancelled(request_id) => {
+                let existed = self.pending_prompts.iter().any(
+                    |prompt| matches!(prompt, PendingPrompt::ContextMenu(e) if e.request_id == request_id),
+                );
                 self.retain_prompts(|prompt| {
                     !matches!(prompt, PendingPrompt::ContextMenu(e) if e.request_id == request_id)
                 });
+                if existed {
+                    // CEF dismissed the menu itself: the modal slot is
+                    // already reset, so restore the page child now.
+                    self.reconcile_engine();
+                    cx.notify();
+                }
             }
             UserEvent::ProtocolConsent(event) => {
                 if self.pending_prompts.iter().any(
@@ -2717,11 +2740,52 @@ impl BrowserShell {
         else {
             return;
         };
-        let prompt = self.pending_prompts.remove(pos).expect("visible prompt");
+        let Some(prompt) = self.pending_prompts.remove(pos) else {
+            return;
+        };
         self.dispatch_prompt_answer(prompt, approve, input);
         self.prompt_text = None;
         if self.visible_prompt().is_none() {
             self.after_prompts_drained();
+        }
+    }
+
+    /// Cancels the active tab's visible context menu (Esc, click-away,
+    /// or any explicit dismiss path). Returns false when the visible
+    /// prompt is another kind (or a background tab's menu), so other
+    /// prompts keep their own answer flow.
+    fn dismiss_visible_context_menu(&mut self) -> bool {
+        if !matches!(self.visible_prompt(), Some(PendingPrompt::ContextMenu(_))) {
+            return false;
+        }
+        self.answer_visible_prompt(false);
+        true
+    }
+
+    /// Dismisses the visible context menu from a GPUI event: cancels
+    /// the engine callback, restores root focus, and reconciles the
+    /// page child (the EngineWake reconcile re-shows it after the
+    /// modal slot resets on CEF's UI thread).
+    fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.dismiss_visible_context_menu() {
+            return false;
+        }
+        self.focus_root(window, cx);
+        self.reconcile_engine();
+        cx.notify();
+        true
+    }
+
+    /// Takes the active tab's visible context menu from the queue,
+    /// leaving background tabs' requests untouched.
+    fn take_visible_context_menu(&mut self) -> Option<ContextMenuEvent> {
+        let active_id = self.session.active_tab()?.id;
+        let pos = self.pending_prompts.iter().position(
+            |prompt| matches!(prompt, PendingPrompt::ContextMenu(event) if event.tab_id == active_id),
+        )?;
+        match self.pending_prompts.remove(pos)? {
+            PendingPrompt::ContextMenu(event) => Some(event),
+            _ => None,
         }
     }
 
@@ -2976,12 +3040,7 @@ impl BrowserShell {
         cx: &mut Context<Self>,
         choice: ContextMenuChoice,
     ) {
-        let Some(PendingPrompt::ContextMenu(event)) = self
-            .pending_prompts
-            .iter()
-            .position(|p| matches!(p, PendingPrompt::ContextMenu(_)))
-            .map(|pos| self.pending_prompts.remove(pos).expect("context menu"))
-        else {
+        let Some(event) = self.take_visible_context_menu() else {
             return;
         };
         let tab_id = event.tab_id;
@@ -4689,28 +4748,33 @@ impl Render for BrowserShell {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseFindAction, window, cx| {
-                match escape_route(
-                    this.welcome.is_some(),
-                    this.omnibox_editing,
-                    this.find_visible,
-                ) {
-                    EscapeRoute::AbandonWelcome => {
-                        // Esc priority: welcome abandon beats find close.
-                        // abandon_welcome restores the CEF seam.
-                        this.abandon_welcome();
-                        cx.notify();
+                if this.dismiss_context_menu(window, cx) {
+                    // Context menu owns Esc while it is open.
+                } else {
+                    match escape_route(
+                        this.welcome.is_some(),
+                        this.omnibox_editing,
+                        this.find_visible,
+                    ) {
+                        EscapeRoute::AbandonWelcome => {
+                            // Esc priority: welcome abandon beats find close.
+                            // abandon_welcome restores the CEF seam.
+                            this.abandon_welcome();
+                            cx.notify();
+                        }
+                        EscapeRoute::DismissOmnibox => {
+                            this.leave_omnibox(window, cx);
+                            this.sync_engine_host_focus();
+                            cx.notify();
+                        }
+                        EscapeRoute::CloseFind => this.close_find(window, cx),
+                        EscapeRoute::Noop => {}
                     }
-                    EscapeRoute::DismissOmnibox => {
-                        this.leave_omnibox(window, cx);
-                        this.sync_engine_host_focus();
-                        cx.notify();
-                    }
-                    EscapeRoute::CloseFind => this.close_find(window, cx),
-                    EscapeRoute::Noop => {}
                 }
             }))
             .flex()
             .flex_col()
+            .relative()
             .size_full()
             .pl(px(clip_insets.left))
             .pt(px(clip_insets.top))
@@ -4719,6 +4783,10 @@ impl Render for BrowserShell {
             .bg(crate::theme::window_ground(background))
             .text_color(foreground)
             .child(body)
+            .when_some(
+                self.render_context_menu_overlay(window, cx),
+                |this, overlay| this.child(overlay),
+            )
     }
 }
 
@@ -6502,6 +6570,198 @@ mod tests {
         }));
         assert!(js.primary_approve, "confirm OK stays affirmative");
         assert_eq!(js.dismiss_label, Some("Cancel"));
+    }
+
+    fn context_menu_event(request_id: u64, tab_id: u64, x: i32, y: i32) -> ContextMenuEvent {
+        ContextMenuEvent {
+            request_id,
+            tab_id,
+            x,
+            y,
+            link_url: String::new(),
+            unfiltered_link_url: String::new(),
+            source_url: String::new(),
+            page_url: "https://example.com/".to_owned(),
+            selection_text: String::new(),
+            is_editable: false,
+            can_undo: false,
+            can_redo: false,
+            can_cut: false,
+            can_copy: false,
+            can_paste: false,
+            can_delete: false,
+            can_select_all: false,
+        }
+    }
+
+    #[test]
+    fn context_menu_geometry_anchors_at_click_and_clamps_to_window() {
+        // Mid-page click: the compact panel's top-left sits at the click
+        // point, translated into window coordinates through the page origin.
+        let mid = dialogs::place_context_menu(
+            Some((279.0, 8.0)),
+            (200, 150),
+            (240.0, 320.0),
+            (1280.0, 800.0),
+            8.0,
+        );
+        assert_eq!(mid.left, 479.0, "left edge follows the click point");
+        assert_eq!(mid.top, 158.0, "top edge follows the click point");
+        assert_eq!(mid.width, 240.0, "panel stays compact, not full-width");
+        assert_eq!(mid.max_height, 784.0, "scrollable height fits the window");
+
+        // Right edge: the menu shifts left instead of running off-screen.
+        let right = dialogs::place_context_menu(
+            Some((279.0, 8.0)),
+            (990, 100),
+            (240.0, 320.0),
+            (1280.0, 800.0),
+            8.0,
+        );
+        assert_eq!(right.left, 1032.0);
+        assert_eq!(right.top, 108.0);
+
+        // Bottom edge: the menu shifts up so all rows stay inside the window.
+        let bottom = dialogs::place_context_menu(
+            Some((279.0, 8.0)),
+            (200, 750),
+            (240.0, 320.0),
+            (1280.0, 800.0),
+            8.0,
+        );
+        assert_eq!(bottom.left, 479.0);
+        assert_eq!(bottom.top, 472.0);
+
+        // Top-left negative drift is clamped to the margin.
+        let corner = dialogs::place_context_menu(
+            Some((0.0, 0.0)),
+            (-20, -10),
+            (240.0, 320.0),
+            (1280.0, 800.0),
+            8.0,
+        );
+        assert_eq!(corner.left, 8.0);
+        assert_eq!(corner.top, 8.0);
+
+        // Tiny window: the panel narrows and gets a bounded scroll height.
+        let tiny = dialogs::place_context_menu(
+            Some((0.0, 0.0)),
+            (10, 10),
+            (240.0, 320.0),
+            (200.0, 150.0),
+            8.0,
+        );
+        assert_eq!(tiny.width, 184.0);
+        assert_eq!(tiny.left, 8.0);
+        assert_eq!(tiny.top, 8.0);
+        assert_eq!(tiny.max_height, 134.0);
+
+        // Missing page bounds fall back to window-relative coordinates.
+        let fallback =
+            dialogs::place_context_menu(None, (100, 90), (240.0, 320.0), (1280.0, 800.0), 8.0);
+        assert_eq!(fallback.left, 100.0);
+        assert_eq!(fallback.top, 90.0);
+        let fallback_clamped =
+            dialogs::place_context_menu(None, (5000, 5000), (240.0, 320.0), (1280.0, 800.0), 8.0);
+        assert_eq!(fallback_clamped.left, 1032.0);
+        assert_eq!(fallback_clamped.top, 472.0);
+    }
+
+    #[test]
+    fn context_menu_page_origin_accounts_for_letterbox_inset() {
+        let bounds = Some(Bounds {
+            origin: gpui_kit::point(px(10.0), px(20.0)),
+            size: gpui_kit::size(px(1000.0), px(500.0)),
+        });
+        assert_eq!(
+            dialogs::context_menu_page_origin(bounds, 1.0, false),
+            Some((10.0, 20.0))
+        );
+        assert_eq!(
+            dialogs::context_menu_page_origin(bounds, 1.0, true),
+            Some((10.0, 70.0)),
+            "letterbox inset moves the CEF view origin inside the page card"
+        );
+        assert_eq!(dialogs::context_menu_page_origin(None, 1.0, false), None);
+    }
+
+    #[test]
+    fn dismiss_visible_context_menu_cancels_active_menu_and_restores_focus() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let active = active_id(&shell);
+        shell.focus.submitted();
+        shell.queue_prompt(PendingPrompt::ContextMenu(context_menu_event(
+            1, active, 40, 50,
+        )));
+        assert_eq!(shell.focus.owner(), FocusOwner::Chrome);
+        assert!(shell.dismiss_visible_context_menu());
+        assert!(
+            shell.pending_prompts.is_empty(),
+            "Esc/click-away removes the active menu prompt"
+        );
+        assert!(shell.visible_prompt().is_none());
+        assert_eq!(
+            shell.focus.owner(),
+            FocusOwner::Page,
+            "dismissing restores prior page focus"
+        );
+        assert!(
+            !shell.dismiss_visible_context_menu(),
+            "no menu open is a no-op"
+        );
+    }
+
+    #[test]
+    fn dismiss_visible_context_menu_never_answers_other_prompts() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let active = active_id(&shell);
+        let other = active.wrapping_add(10_000);
+        // A background tab's context menu is not the visible prompt.
+        shell.queue_prompt(PendingPrompt::ContextMenu(context_menu_event(
+            1, other, 10, 10,
+        )));
+        assert!(!shell.dismiss_visible_context_menu());
+        assert_eq!(shell.pending_prompts.len(), 1);
+        // An active JS dialog also owns the prompt slot: Esc is not for
+        // the background context menu.
+        shell.queue_prompt(PendingPrompt::Js(JsDialogEvent {
+            request_id: 7,
+            tab_id: active,
+            kind: JsDialogKind::Alert,
+            message: "hello".to_owned(),
+            default_text: String::new(),
+            origin: "https://example.com".to_owned(),
+        }));
+        assert!(!shell.dismiss_visible_context_menu());
+        assert_eq!(shell.pending_prompts.len(), 2);
+    }
+
+    #[test]
+    fn take_visible_context_menu_skips_background_requests() {
+        let mut shell = BrowserShell::new_for_test(Session::starter());
+        let active = active_id(&shell);
+        let other = active.wrapping_add(10_000);
+        shell.queue_prompt(PendingPrompt::ContextMenu(context_menu_event(
+            1, other, 10, 10,
+        )));
+        shell.queue_prompt(PendingPrompt::ContextMenu(context_menu_event(
+            2, active, 80, 90,
+        )));
+        let taken = shell
+            .take_visible_context_menu()
+            .expect("active tab context menu is present");
+        assert_eq!(taken.request_id, 2);
+        assert_eq!(taken.tab_id, active);
+        assert_eq!(
+            shell.pending_prompts.len(),
+            1,
+            "background tab's menu stays queued"
+        );
+        assert!(matches!(
+            shell.pending_prompts.front(),
+            Some(PendingPrompt::ContextMenu(event)) if event.request_id == 1
+        ));
+        assert!(shell.take_visible_context_menu().is_none());
     }
 
     #[test]
