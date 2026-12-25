@@ -1376,6 +1376,57 @@ mod tests {
     }
 
     #[test]
+    fn shipped_page_motion_stays_under_250ms_with_reduced_motion_off() {
+        // Visual standard: motion under 250ms, none with reduced
+        // motion. The 320ms riseIn exceeded it; every animation/
+        // transition duration literal must now be <= 250ms except
+        // the 0.01ms reduced-motion kill switch, and the reduced
+        // media block must stay present.
+        let html = super::WELCOME_HTML;
+        assert!(
+            html.contains("@media (prefers-reduced-motion: reduce)"),
+            "reduced-motion block must stay"
+        );
+        assert!(
+            html.contains("animation: none"),
+            "reduced motion disables the rise animation"
+        );
+        for needle in ["320ms", "260ms"] {
+            assert!(
+                !html.contains(needle),
+                "over-budget motion literal {needle} must not ship"
+            );
+        }
+        assert!(html.contains("riseIn 240ms"), "rise retimed under budget");
+    }
+
+    #[test]
+    fn shipped_page_compacts_at_short_heights_so_actions_stay_visible() {
+        // Item 9 (900x600 screenshot): the actions row lives inside
+        // the scrolling column, so at short viewport heights it was
+        // pushed below the fold. A max-height compaction must exist
+        // (tighter column padding + heading) without changing sizes
+        // at normal heights.
+        let html = super::WELCOME_HTML;
+        assert!(
+            html.contains("@media (max-height: 700px)"),
+            "short-height compaction block must exist"
+        );
+        let anchor = html
+            .find("@media (max-height: 700px)")
+            .expect("compaction block present");
+        let window = &html[anchor..(anchor + 400).min(html.len())];
+        assert!(
+            window.contains(".column"),
+            "compaction tightens the column: {window}"
+        );
+        assert!(
+            window.contains("section h2"),
+            "compaction shrinks the heading: {window}"
+        );
+    }
+
+    #[test]
     fn shipped_page_done_screen_has_indulge_without_restart_preview() {
         let html = super::WELCOME_HTML;
         assert!(
