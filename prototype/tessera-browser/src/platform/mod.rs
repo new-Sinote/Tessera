@@ -78,6 +78,18 @@ pub fn profile_db_path() -> Result<PathBuf, String> {
     Ok(profile_dir()?.join("profile.db"))
 }
 
+/// Installed WebExtensions directory (`profile/extensions`), one
+/// subdir per extension host (Ren layout).
+pub fn extensions_dir() -> Result<PathBuf, String> {
+    Ok(profile_dir()?.join("extensions"))
+}
+
+/// Extension `storage.local`/`sync` data directory
+/// (`profile/extension-storage`).
+pub fn extension_storage_dir() -> Result<PathBuf, String> {
+    Ok(profile_dir()?.join("extension-storage"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

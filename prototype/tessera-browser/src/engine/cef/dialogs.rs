@@ -108,15 +108,13 @@ pub(super) fn dialog_probe_enabled() -> bool {
     *DIALOG_PROBE.get_or_init(|| std::env::var_os("TESSERA_DIALOG_PROBE").is_some())
 }
 
-/// Extension-transport spike switch (`TESSERA_EXT_SPIKE=1`): answer
-/// bridge `prompt()` calls synchronously from this handler with a
-/// canned reply, proving the CEF prompt roundtrip cannot deadlock the
-/// UI thread. Removed once Task 5 wires the real host (see
-/// `docs/superpowers/plans/2026-12-25-ren-extensions-ublock-plan.md`).
-static EXT_SPIKE: OnceLock<bool> = OnceLock::new();
+/// Extension bridge switch: `TESSERA_EXT_DISABLE=1` turns off
+/// synchronous bridge-prompt answering (escape hatch; normal
+/// page prompts are unaffected either way).
+static EXT_DISABLED: OnceLock<bool> = OnceLock::new();
 
-pub(super) fn ext_spike_enabled() -> bool {
-    *EXT_SPIKE.get_or_init(|| std::env::var_os("TESSERA_EXT_SPIKE").is_some())
+pub(super) fn ext_disabled() -> bool {
+    *EXT_DISABLED.get_or_init(|| std::env::var_os("TESSERA_EXT_DISABLE").is_some())
 }
 
 wrap_jsdialog_handler! {
@@ -149,21 +147,35 @@ wrap_jsdialog_handler! {
                     self.tab_id, origin, dialog_type, message, default_text,
                 );
             }
-            // Spike (Task 4): bridge prompt() roundtrip. The renderer is
-            // blocked in prompt() until we continue the callback; answering
-            // synchronously here is exactly the Ren transport semantics.
-            if ext_spike_enabled()
+            // Extension bridge (Task 4 transport (a), proven by spike):
+            // the renderer is blocked in prompt() until we continue the
+            // callback; answering synchronously from the host is exactly
+            // the Ren transport semantics. Non-bridge prompts fall
+            // through to the normal custom-dialog path below.
+            if !ext_disabled()
                 && dialog_type.get_raw() == 2
                 && message.starts_with(tessera_extensions::bridge::PROMPT_PREFIX)
             {
-                if dialog_probe_enabled() {
-                    eprintln!("EXT_SPIKE answering bridge prompt synchronously");
+                let view = tessera_extensions::host::ViewId::Tab(
+                    i64::try_from(self.tab_id).unwrap_or(0),
+                );
+                let mut ops = super::extensions::CefOps::new(
+                    Arc::clone(&self.state),
+                    self.waker.clone(),
+                    0,
+                );
+                if let Some(reply) = super::extensions::answer_bridge_prompt(
+                    &self.state, &mut ops, view, &origin, &message,
+                ) {
+                    if dialog_probe_enabled() {
+                        eprintln!("EXT answering bridge prompt synchronously");
+                    }
+                    if let Some(callback) = callback {
+                        let reply_cef = CefString::from(reply.as_str());
+                        callback.cont(1, Some(&reply_cef));
+                    }
+                    return 1;
                 }
-                if let Some(callback) = callback {
-                    let reply = CefString::from(r#"{"ok":"SPIKE-OK"}"#);
-                    callback.cont(1, Some(&reply));
-                }
-                return 1;
             }
             // Custom dialog: register the callback and hand the request to
             // the shell (return 1); the shell answers later and the CEF

@@ -33,11 +33,22 @@ Third-party components
   prototype/tessera-gpui/assets/icons/ are byte-identical copies from
   the Tarn reference snapshot (see reference/tarn-ui/).
 
+- WebExtension runtime: Ren Browser's `ren-ext-core` / `ren-ext-bridge` /
+  `ren-ext-host` crates, ported into `prototype/tessera-extensions` —
+  Mozilla Public License 2.0 (see prototype/tessera-extensions/LICENSE;
+  per-file MPL-2.0 headers preserved).
+- uBlock Origin Lite 2026.1223.54 (Firefox build), bundled unpacked
+  under assets/extensions/ublock-origin-lite/ — GNU General Public
+  License v3 (LICENSE.txt travels with the files; provenance and source
+  SHA-256 in assets/extensions/README.md). Bundled unmodified as a
+  separate extension payload, installed into the user profile on first
+  run; Tessera's own code remains Apache-2.0.
+
 No Widevine CDM or other proprietary media component is included. No
-EUPL/GPL-licensed project code is shipped as product code; crates whose
+EUPL-licensed project code is shipped as product code; crates whose
 metadata offers MIT/Apache-2.0 alternatives alongside other terms are
 used under the permissive alternatives above (enforced by cargo deny;
-see prototype/tessera-browser/deny.toml). Projects under EUPL/GPL were
+see prototype/tessera-browser/deny.toml). Projects under EUPL were
 studied for patterns only.
 
 The name "Tessera" is provisional pending a trademark search before

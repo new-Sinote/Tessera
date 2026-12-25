@@ -46,6 +46,7 @@ pub(crate) mod contexts;
 mod creation;
 pub(crate) mod dialogs;
 pub(crate) mod downloads;
+pub(crate) mod extensions;
 mod handlers;
 mod init;
 mod lifespan;
@@ -1705,6 +1706,21 @@ impl CefEngine {
     /// value, so this never touches `BrowserHost` on the winit thread
     /// (a manual close of the DevTools window shows up on the next
     /// call). Always false when DevTools is not enabled.
+    /// Requests blocked by extension DNR rules this session.
+    pub fn dnr_blocked_count(&self) -> u64 {
+        extensions::dnr_blocked_count()
+    }
+
+    /// Installed-extension summaries (Task 8 panel seam).
+    pub fn extension_summaries(&self) -> Vec<tessera_extensions::host::ExtSummary> {
+        extensions::extension_summaries(&self.state)
+    }
+
+    /// Whether the extension host has any installed extension.
+    pub fn extensions_installed(&self) -> bool {
+        extensions::extensions_installed(&self.state)
+    }
+
     pub fn dev_tools_open_active(&self) -> bool {
         if !devtools_enabled() {
             return false;

@@ -161,7 +161,7 @@ impl ModalOwner {
 }
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::cef::context_menu::ContextMenuRegistry;
 use super::cef::contexts::ContextRegistry;
@@ -207,6 +207,14 @@ pub(crate) struct CefState {
     pub(crate) contexts: ContextRegistry,
     pub(crate) certs: CertRegistry,
     pub(crate) adblock: AdblockRegistry,
+    /// WebExtension host (Task 5): the Ren-ported runtime. `None` until
+    /// the first `with_host`/`ensure_host` call on the CEF UI thread;
+    /// the `Mutex` only serializes construction — all host mutation
+    /// happens on the CEF UI thread (handler affinity), so the guard
+    /// is never held across CEF calls that could re-enter.
+    pub(crate) extensions: Mutex<Option<Arc<std::sync::Mutex<tessera_extensions::host::Host>>>>,
+    /// `tessera-extension://` resources shared with handler threads.
+    pub(crate) extension_resources: Mutex<Option<Arc<tessera_extensions::host::Resources>>>,
     /// Phase 6E: per-host Shields overrides (read-only snapshot
     /// synced from the shell at engine init; empty = defaults).
     /// The CEF UI thread only reads `disable_param_stripping`.
@@ -250,6 +258,8 @@ impl Default for CefState {
             contexts: ContextRegistry::default(),
             certs: CertRegistry::default(),
             adblock: AdblockRegistry::default(),
+            extensions: Mutex::new(None),
+            extension_resources: Mutex::new(None),
             shields: Mutex::new(std::collections::HashMap::new()),
             lifecycle: LifecycleCounters::default(),
             next_request_id: AtomicU64::new(1),

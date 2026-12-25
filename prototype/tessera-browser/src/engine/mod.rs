@@ -752,6 +752,21 @@ impl Engine {
         cef::adblock_blocked_count()
     }
 
+    /// Requests blocked by extension DNR rules this session.
+    pub fn dnr_blocked_count(&self) -> u64 {
+        self.inner.dnr_blocked_count()
+    }
+
+    /// Installed-extension summaries for the settings panel (Task 8).
+    pub fn extension_summaries(&self) -> Vec<tessera_extensions::host::ExtSummary> {
+        self.inner.extension_summaries()
+    }
+
+    /// Whether the extension host has any installed extension.
+    pub fn extensions_installed(&self) -> bool {
+        self.inner.extensions_installed()
+    }
+
     /// Snapshot of in-progress downloads for the downloads page.
     pub fn active_downloads(&self) -> Vec<cef::ActiveDownload> {
         self.inner.active_downloads()

@@ -1287,6 +1287,16 @@ wrap_app! {
                 | SchemeOptions::FETCH_ENABLED.get_raw();
             if let Some(registrar) = registrar {
                 registrar.add_custom_scheme(Some(&CefString::from("tessera")), options);
+                // Extension pages (`tessera-extension://<host>/...`):
+                // STANDARD host/path semantics + SECURE (extension
+                // pages are privileged) + FETCH_ENABLED (same-origin
+                // fetch from extension pages). Registered in EVERY
+                // process like `tessera` (init.rs preflight note).
+                let ext_options = SchemeOptions::STANDARD.get_raw()
+                    | SchemeOptions::SECURE.get_raw()
+                    | SchemeOptions::CORS_ENABLED.get_raw()
+                    | SchemeOptions::FETCH_ENABLED.get_raw();
+                registrar.add_custom_scheme(Some(&CefString::from("tessera-extension")), ext_options);
             }
         }
 
@@ -1363,6 +1373,28 @@ wrap_browser_process_handler! {
             if registered == 0 {
                 eprintln!("tessera: tessera scheme factory registration failed");
             }
+            let ext_registered = super::extensions::register_extension_factory(&self.state);
+            if ext_registered == 0 {
+                eprintln!("tessera: tessera-extension scheme factory registration failed");
+            }
+            // WebExtension host: construct + first-run bundled install +
+            // persistent-background startup (CEF UI thread). The shell
+            // waker was published into CefState before init.
+            let waker = crate::engine::cef_state::lock(&self.state.waker)
+                .clone()
+                .unwrap_or_else(|| {
+                    crate::engine::UiWaker::with_sender(
+                        Arc::new(|_| true),
+                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    )
+                });
+            let mut ops = super::extensions::CefOps::new(
+                Arc::clone(&self.state),
+                waker,
+                0,
+            );
+            super::extensions::install_bundled_extensions(&self.state, &mut ops);
+            super::extensions::ensure_host_started(&self.state, &mut ops);
         }
     }
 }

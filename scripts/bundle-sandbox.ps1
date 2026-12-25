@@ -49,6 +49,13 @@ if (-not (Test-Path $notices)) {
 if (Test-Path $notices) { Copy-Item $notices $OutDir -Force }
 $licenseSrc = Join-Path $repoRoot 'LICENSE'
 if (Test-Path $licenseSrc) { Copy-Item $licenseSrc $OutDir -Force }
+# Bundled WebExtension (uBO Lite unpacked, GPL-3.0; see assets/extensions/README.md).
+$extSrc = Join-Path $repoRoot 'assets\extensions\ublock-origin-lite'
+if (Test-Path $extSrc) {
+  $extDst = Join-Path $OutDir 'extensions\ublock-origin-lite'
+  New-Item -ItemType Directory -Force $extDst | Out-Null
+  Copy-Item (Join-Path $extSrc '*') $extDst -Recurse -Force
+}
 Copy-Item (Join-Path $root "target\$profile\$DllName") $OutDir -Force
 $pdbName = [System.IO.Path]::ChangeExtension($DllName, '.pdb')
 Copy-Item (Join-Path $root "target\$profile\$pdbName") $OutDir -Force -ErrorAction SilentlyContinue

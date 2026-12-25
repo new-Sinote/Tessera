@@ -644,6 +644,59 @@ wrap_resource_request_handler! {
                     }
                 }
             }
+            // Extension DNR (Task 5): evaluated BEFORE the built-in
+            // blocker. Block/Redirect/Upgrade are terminal; Allow
+            // overrides the built-in; Pass falls through to it.
+            // Extension-scheme requests themselves are never DNR'd.
+            if url_scheme(&url) != "tessera-extension" {
+                let resource = request.resource_type();
+                let resource_raw: cef::sys::cef_resource_type_t = *resource.as_ref();
+                let method = userfree_to_string(&request.method());
+                let method_lower = if method.is_empty() {
+                    "get".to_owned()
+                } else {
+                    method.to_ascii_lowercase()
+                };
+                let referrer = userfree_to_string(&request.referrer_url());
+                let initiator_owned: Option<String> = if !referrer.is_empty() {
+                    Some(referrer)
+                } else if self.request_initiator.is_empty() {
+                    None
+                } else {
+                    Some(self.request_initiator.clone())
+                };
+                let parts = super::extensions::DnrRequestParts {
+                    method: &method_lower,
+                    resource_type: super::extensions::cef_resource_type_maps_to_dnr_type(
+                        resource_raw as i32,
+                    ),
+                    tab_id: i64::try_from(self.tab_id).ok(),
+                };
+                match super::extensions::evaluate_dnr(
+                    &self.state,
+                    &parts,
+                    &url,
+                    initiator_owned.as_deref(),
+                ) {
+                    super::extensions::DnrDecision::Block => {
+                        return ReturnValue::CANCEL;
+                    }
+                    super::extensions::DnrDecision::Allow => {
+                        return ReturnValue::CONTINUE;
+                    }
+                    super::extensions::DnrDecision::Redirect(target) => {
+                        request.set_url(Some(&CefString::from(target.as_str())));
+                        return ReturnValue::CONTINUE;
+                    }
+                    super::extensions::DnrDecision::UpgradeScheme => {
+                        if let Some(upgraded) = https_upgrade(&url) {
+                            request.set_url(Some(&CefString::from(upgraded.as_str())));
+                        }
+                        return ReturnValue::CONTINUE;
+                    }
+                    super::extensions::DnrDecision::Pass => {}
+                }
+            }
             if self.is_navigation || !adblock_enabled() || shields.allow_ads_trackers {
                 return ReturnValue::CONTINUE;
             }
