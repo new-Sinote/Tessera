@@ -61,34 +61,28 @@ const WELCOME_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; \
 script-src 'unsafe-inline'; img-src 'self' data: https://*/favicon.ico; \
 font-src 'self' data:; connect-src tessera:; base-uri 'none'; form-action 'none'";
 
-/// Allowlisted subset fonts (Task 9: Latin WOFF2 subsets generated
-/// dev-time by `scripts/subset-welcome-fonts.py`). Single table: the
-/// route allowlist and the served bytes both derive from it, so a
-/// name can never be routable without bytes (or vice versa).
-const FONT_FILES: [(&str, &[u8]); 6] = [
+/// Allowlisted subset fonts (Item 6: Latin WOFF2 subsets of the
+/// shell's bundled Geist TTFs, generated dev-time by
+/// `scripts/subset-welcome-fonts.py`). Single table: the route
+/// allowlist and the served bytes both derive from it, so a name
+/// can never be routable without bytes (or vice versa). SF names
+/// were removed with the SF files and fail closed (NotFound).
+const FONT_FILES: [(&str, &[u8]); 4] = [
     (
-        "SF-Pro-Display-Regular.woff2",
-        include_bytes!("../../../assets/fonts/SF-Pro-Display-Regular.woff2"),
+        "Geist-Regular.woff2",
+        include_bytes!("../../../assets/fonts/Geist-Regular.woff2"),
     ),
     (
-        "SF-Pro-Display-Medium.woff2",
-        include_bytes!("../../../assets/fonts/SF-Pro-Display-Medium.woff2"),
+        "Geist-Medium.woff2",
+        include_bytes!("../../../assets/fonts/Geist-Medium.woff2"),
     ),
     (
-        "SF-Pro-Text-Regular.woff2",
-        include_bytes!("../../../assets/fonts/SF-Pro-Text-Regular.woff2"),
+        "Geist-SemiBold.woff2",
+        include_bytes!("../../../assets/fonts/Geist-SemiBold.woff2"),
     ),
     (
-        "SF-Pro-Text-Medium.woff2",
-        include_bytes!("../../../assets/fonts/SF-Pro-Text-Medium.woff2"),
-    ),
-    (
-        "SF-Mono-Regular.woff2",
-        include_bytes!("../../../assets/fonts/SF-Mono-Regular.woff2"),
-    ),
-    (
-        "SF-Mono-Medium.woff2",
-        include_bytes!("../../../assets/fonts/SF-Mono-Medium.woff2"),
+        "GeistMono-Regular.woff2",
+        include_bytes!("../../../assets/fonts/GeistMono-Regular.woff2"),
     ),
 ];
 
@@ -785,8 +779,8 @@ mod tests {
         assert_eq!(route_for_path("/"), SchemeRoute::Index);
         assert_eq!(route_for_path(""), SchemeRoute::Index);
         assert_eq!(
-            route_for_path("/fonts/SF-Pro-Text-Regular.woff2"),
-            SchemeRoute::Font("SF-Pro-Text-Regular.woff2".to_owned())
+            route_for_path("/fonts/Geist-Regular.woff2"),
+            SchemeRoute::Font("Geist-Regular.woff2".to_owned())
         );
         assert_eq!(
             route_for_path("/favicon/github.com"),
@@ -809,11 +803,11 @@ mod tests {
         assert_eq!(route_for_path("/../settings"), SchemeRoute::NotFound);
         assert_eq!(route_for_path("/fonts/evil"), SchemeRoute::NotFound);
         assert_eq!(
-            route_for_path("/fonts/../SF-Pro-Text-Regular.woff2"),
+            route_for_path("/fonts/../Geist-Regular.woff2"),
             SchemeRoute::NotFound
         );
         assert_eq!(
-            route_for_path("/fonts/sub/SF-Pro-Text-Regular.woff2"),
+            route_for_path("/fonts/sub/Geist-Regular.woff2"),
             SchemeRoute::NotFound
         );
         assert_eq!(
@@ -1042,11 +1036,11 @@ mod tests {
 
     #[test]
     fn subset_fonts_serve_woff2_bytes_within_budget() {
-        // Task 9: the allowlisted Display/Text subset fonts must
-        // actually serve (200, font/woff2, WOFF2 magic) and stay
-        // small: the four Display/Text files target < 200 KB total.
+        // Item 6: the allowlisted Geist subset fonts must actually
+        // serve (200, font/woff2, WOFF2 magic) and stay small: all
+        // four files target < 200 KB total (the subset script's cap).
         use super::{serve_route, FONT_FILES};
-        let mut display_text_total = 0usize;
+        let mut total = 0usize;
         for (name, _) in FONT_FILES {
             let served = serve_route(&SchemeRoute::Font(name.to_owned()));
             assert_eq!(
@@ -1057,14 +1051,13 @@ mod tests {
             assert_eq!(served.mime, "font/woff2", "{name}");
             assert_eq!(&served.body[..4], b"wOF2", "{name} must be WOFF2");
             assert!(!served.body.is_empty(), "{name}");
-            if name.starts_with("SF-Pro-") {
-                display_text_total += served.body.len();
-            }
+            total += served.body.len();
         }
         assert!(
-            display_text_total < 200 * 1024,
-            "Display/Text subsets total {display_text_total} bytes, target < 200 KB"
+            total < 200 * 1024,
+            "Geist subsets total {total} bytes, target < 200 KB"
         );
+        assert_eq!(FONT_FILES.len(), 4, "exactly the four Geist subsets ship");
     }
 
     #[test]
@@ -1334,6 +1327,52 @@ mod tests {
             "x".repeat(513)
         );
         assert_eq!(welcome_save_result_script(&long_message), None);
+    }
+
+    #[test]
+    fn shipped_page_uses_geist_fonts_and_sf_names_fail_closed() {
+        // Item 6: the shell's bundled family/token (Geist / Geist
+        // Mono, OFL) replaces the old proprietary family everywhere.
+        for name in [
+            "Geist-Regular.woff2",
+            "Geist-Medium.woff2",
+            "Geist-SemiBold.woff2",
+            "GeistMono-Regular.woff2",
+        ] {
+            assert_eq!(
+                route_for_path(&format!("/fonts/{name}")),
+                SchemeRoute::Font(name.to_owned()),
+                "{name} routable"
+            );
+        }
+        for name in [
+            "SF-PROFILE-A.woff2",
+            "SF-PROFILE-B.woff2",
+            "SF-PROFILE-C.woff2",
+            "SF-PROFILE-D.woff2",
+            "SF-PROFILE-E.woff2",
+            "SF-PROFILE-F.woff2",
+        ] {
+            assert_eq!(
+                route_for_path(&format!("/fonts/{name}")),
+                SchemeRoute::NotFound,
+                "SF name {name} fails closed"
+            );
+        }
+        let html = super::WELCOME_HTML;
+        for needle in [
+            "\"Geist\"",
+            "\"Geist Mono\"",
+            "fonts/Geist-Regular.woff2",
+            "fonts/Geist-Medium.woff2",
+            "fonts/Geist-SemiBold.woff2",
+            "fonts/GeistMono-Regular.woff2",
+        ] {
+            assert!(html.contains(needle), "page must reference {needle}");
+        }
+        for needle in ["SF ", "SF-"] {
+            assert!(!html.contains(needle), "page must not reference {needle}");
+        }
     }
 
     #[test]

@@ -1,24 +1,21 @@
 #!/usr/bin/env python3
-"""Dev-time subsetting of the welcome fonts (Task 9).
+"""Dev-time subsetting of the welcome fonts (Item 6: Geist).
 
-Subsets the full SF Pro / SF Mono OTFs under docs/prototype/fonts/
-(Latin only) to WOFF2 in prototype/tessera-browser/assets/fonts/.
-The generated .woff2 files are committed; the full OTFs are not
-shipped. This script is not a runtime dependency.
-
-Source OTF provenance: the mockup font drop documented in
-docs/prototype/tessera-welcome-redesign.html — SF Pro OTFs from
-bradleyhodges/SFWindows ("SF Pro" folder) plus SF Mono OTFs for
-keycaps. SF Pro is proprietary Apple type; subsetting reduces size,
-not distribution rights — shipping the subsets needs an owner
-decision (spec §Fonts).
+Subsets the bundled Geist TTFs (Regular/Medium/SemiBold + Geist Mono
+Regular, SIL OFL 1.1 — the shell's own font family/token already in
+`prototype/tessera-browser/assets/fonts/`) to Latin WOFF2 shipping
+files beside them. The full TTFs are already committed for GPUI;
+these WOFF2 subsets are the scheme-served copies for the welcome
+page only. SF Pro was replaced by Geist (owner ruling): no SF
+entries remain here or in the scheme allowlist. This script is not
+a runtime dependency.
 
 Requires fonttools >= 4.40 and brotli (pip install "fonttools>=4.40"
 brotli); uses `python -m fontTools.subset` (the pyftsubset CLI) with
 --layout-features='kern,liga,tnum'. Outputs are generated to a temp
 directory first and moved into place only on full success, so a
 failure never leaves a mixed set of old/new files. Fails (exit 1)
-when the Display/Text total reaches the 200 KB budget.
+when the total reaches the 200 KB budget.
 """
 
 from __future__ import annotations
@@ -29,11 +26,10 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-SOURCE_DIR = REPO / "docs" / "prototype" / "fonts"
-OUTPUT_DIR = REPO / "prototype" / "tessera-browser" / "assets" / "fonts"
+FONT_DIR = REPO / "prototype" / "tessera-browser" / "assets" / "fonts"
 
 MIN_FONTTOOLS = (4, 40)
-DISPLAY_TEXT_BUDGET_BYTES = 200 * 1024
+TOTAL_BUDGET_BYTES = 200 * 1024
 
 # Latin (basic + Latin-1 supplement) plus the punctuation the
 # welcome copy uses (curly quotes, dashes, ellipsis, bullet).
@@ -43,12 +39,10 @@ UNICODES = (
 )
 
 FONTS = [
-    "SF-Pro-Display-Regular",
-    "SF-Pro-Display-Medium",
-    "SF-Pro-Text-Regular",
-    "SF-Pro-Text-Medium",
-    "SF-Mono-Regular",
-    "SF-Mono-Medium",
+    "Geist-Regular",
+    "Geist-Medium",
+    "Geist-SemiBold",
+    "GeistMono-Regular",
 ]
 
 
@@ -77,16 +71,15 @@ def main() -> int:
     if code != 0:
         return code
     for name in FONTS:
-        source = SOURCE_DIR / f"{name}.otf"
+        source = FONT_DIR / f"{name}.ttf"
         if not source.is_file():
             print(f"missing source font: {source}", file=sys.stderr)
             return 1
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tessera-fonts-") as tmp:
         tmp_dir = Path(tmp)
         sizes: dict[str, int] = {}
         for name in FONTS:
-            source = SOURCE_DIR / f"{name}.otf"
+            source = FONT_DIR / f"{name}.ttf"
             staged = tmp_dir / f"{name}.woff2"
             cmd = [
                 sys.executable,
@@ -103,17 +96,13 @@ def main() -> int:
             subprocess.run(cmd, check=True)
             sizes[name] = staged.stat().st_size
             print(f"{staged.name}: {sizes[name]} bytes")
-        display_text_total = sum(
-            size for name, size in sizes.items() if name.startswith("SF-Pro-")
-        )
         total = sum(sizes.values())
-        print(f"total: {total} bytes")
-        print(f"Display/Text: {display_text_total} bytes (budget < {DISPLAY_TEXT_BUDGET_BYTES})")
-        if display_text_total >= DISPLAY_TEXT_BUDGET_BYTES:
-            print("Display/Text subsets at/over the 200 KB budget; not moving outputs", file=sys.stderr)
+        print(f"total: {total} bytes (budget < {TOTAL_BUDGET_BYTES})")
+        if total >= TOTAL_BUDGET_BYTES:
+            print("font subsets at/over the 200 KB budget; not moving outputs", file=sys.stderr)
             return 1
         for name in FONTS:
-            (tmp_dir / f"{name}.woff2").replace(OUTPUT_DIR / f"{name}.woff2")
+            (tmp_dir / f"{name}.woff2").replace(FONT_DIR / f"{name}.woff2")
     return 0
 
 
