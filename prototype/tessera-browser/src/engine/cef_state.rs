@@ -160,6 +160,34 @@ impl ModalOwner {
     }
 }
 
+/// Whether a tab's native CEF child should be visible right now.
+///
+/// The child must stay visible behind the shell's context menu popup
+/// (the menu is a separate top-level window, so hiding the child only
+/// exposes the transparent GPUI backdrop). JS dialogs and permission
+/// prompts still hide it so the shell dialog owns the content area,
+/// page errors keep the shell's error page visible, and non-web tabs
+/// have no CEF child to show. Extension popups no longer hide tab
+/// children either: the popup is its own child raised above them.
+pub fn tab_child_visible(
+    is_web: bool,
+    in_active_or_pane: bool,
+    modal_kind: Option<ModalKind>,
+    error_suspended: bool,
+) -> bool {
+    is_web
+        && in_active_or_pane
+        && !error_suspended
+        && matches!(modal_kind, None | Some(ModalKind::ContextMenu))
+}
+
+/// Focus arriving on a non-popup browser while the extension popup is
+/// open means the press landed in the page: dismiss the popup. Focus
+/// on the popup's own browser (or while the popup is closed) leaves it.
+pub fn focus_should_dismiss_ext_popup(ext_popup_open: bool, is_popup_browser: bool) -> bool {
+    ext_popup_open && !is_popup_browser
+}
+
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -219,6 +247,12 @@ pub(crate) struct CefState {
     pub(crate) ext_popup_shared: Mutex<Option<Arc<Mutex<super::cef::SharedState>>>>,
     /// Synthetic tab id of the live extension popup (0 = none).
     pub(crate) ext_popup_tab_id: AtomicU64,
+    /// Mirrors `CefEngine::ext_popup_open` for CEF handlers: true while
+    /// the extension action popup is open. Focus arriving on a regular
+    /// tab browser meanwhile means the user pressed in the page, so
+    /// `CefFocusHandler` asks the shell to dismiss the popup. Release on
+    /// publish / Acquire on read.
+    pub(crate) ext_popup_open: AtomicBool,
     /// Hidden background browsers by extension key (Task 9 lifecycle):
     /// lets `stop_background` mark the exact shared state closed before
     /// closing it, and lets a later lazy start reuse/replace it safely.
@@ -291,6 +325,7 @@ impl Default for CefState {
             extension_resources: Mutex::new(None),
             ext_popup_shared: Mutex::new(None),
             ext_popup_tab_id: AtomicU64::new(0),
+            ext_popup_open: AtomicBool::new(false),
             ext_background_shared: Mutex::new(std::collections::HashMap::new()),
             ext_tick_armed: AtomicBool::new(false),
             ext_tab_snapshot: Mutex::new(Vec::new()),
@@ -415,6 +450,70 @@ mod tests {
         assert_eq!(first.next_request_id.fetch_add(1, Ordering::Relaxed), 1);
         assert_eq!(first.next_request_id.fetch_add(1, Ordering::Relaxed), 2);
         assert_eq!(second.next_request_id.fetch_add(1, Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn tab_child_visible_only_for_active_web_page_without_blocking_modal() {
+        use super::{tab_child_visible, ModalKind};
+
+        // Normal page content: visible.
+        assert!(tab_child_visible(true, true, None, false));
+        // Context menu is a separate popup window; keep the page visible.
+        assert!(tab_child_visible(
+            true,
+            true,
+            Some(ModalKind::ContextMenu),
+            false
+        ));
+        // JS dialogs and permission prompts hide the child.
+        assert!(!tab_child_visible(
+            true,
+            true,
+            Some(ModalKind::JsDialog),
+            false
+        ));
+        assert!(!tab_child_visible(
+            true,
+            true,
+            Some(ModalKind::Permission),
+            false
+        ));
+        // Error page and non-web internal pages own the content area.
+        assert!(!tab_child_visible(true, true, None, true));
+        assert!(!tab_child_visible(false, true, None, false));
+        assert!(!tab_child_visible(true, false, None, false));
+        // Even behind a context menu, the hidden gates win.
+        assert!(!tab_child_visible(
+            true,
+            false,
+            Some(ModalKind::ContextMenu),
+            false
+        ));
+        assert!(!tab_child_visible(
+            true,
+            true,
+            Some(ModalKind::ContextMenu),
+            true
+        ));
+    }
+
+    #[test]
+    fn ext_popup_dismiss_requires_open_popup_and_non_popup_browser() {
+        use super::focus_should_dismiss_ext_popup;
+        assert!(!focus_should_dismiss_ext_popup(false, false));
+        assert!(!focus_should_dismiss_ext_popup(false, true));
+        assert!(focus_should_dismiss_ext_popup(true, false));
+        assert!(!focus_should_dismiss_ext_popup(true, true));
+    }
+
+    #[test]
+    fn ext_popup_open_flag_defaults_false_and_is_independent_per_engine() {
+        let first = CefState::default();
+        let second = CefState::default();
+        assert!(!first.ext_popup_open.load(Ordering::Acquire));
+        first.ext_popup_open.store(true, Ordering::Release);
+        assert!(first.ext_popup_open.load(Ordering::Acquire));
+        assert!(!second.ext_popup_open.load(Ordering::Acquire));
     }
 
     #[test]

@@ -38,9 +38,9 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{h_flex, v_flex, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowControlArea,
+    div, px, AnyWindowHandle, AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowControlArea,
 };
 use tessera_browser::core::settings::{snap_ui_zoom, Density, Preset, Settings, SettingsStore};
 use tessera_browser::core::storage::{Bookmark, ProfileStore, Visit};
@@ -1026,6 +1026,14 @@ pub struct BrowserShell {
     /// shown while true; Esc (top priority), a click outside the popup,
     /// or a shield re-click closes (`shell/ext_popup.rs`).
     ext_popup_open: bool,
+    /// Live context-menu popup window handle (`shell/dialogs.rs`): the
+    /// menu renders in a separate top-level GPUI window so it paints
+    /// above the native CEF child while the right-clicked page stays
+    /// visible. `None` until the async open completes.
+    context_menu_popup: Option<AnyWindowHandle>,
+    /// Request id the open/pending context-menu popup belongs to;
+    /// cleared on close so a late async open completion drops itself.
+    context_menu_popup_request: Option<u64>,
     _find_subscription: Option<Subscription>,
     /// Toast strips (Orbit `show_toast`/`render_toast` pattern),
     /// rendered under the toolbar like the prompt strip — a true
@@ -1346,6 +1354,8 @@ impl BrowserShell {
             find_input: Some(find_input.clone()),
             find_visible: false,
             ext_popup_open: false,
+            context_menu_popup: None,
+            context_menu_popup_request: None,
             _find_subscription: Some(find_subscription),
             toasts: VecDeque::new(),
             seen_downloads: HashMap::new(),
@@ -1438,6 +1448,8 @@ impl BrowserShell {
             find_input: None,
             find_visible: false,
             ext_popup_open: false,
+            context_menu_popup: None,
+            context_menu_popup_request: None,
             _find_subscription: None,
             toasts: VecDeque::new(),
             seen_downloads: HashMap::new(),
@@ -2512,12 +2524,16 @@ impl BrowserShell {
             UserEvent::ContextMenu(event) => {
                 self.queue_prompt(PendingPrompt::ContextMenu(event));
                 if matches!(self.visible_prompt(), Some(PendingPrompt::ContextMenu(_))) {
-                    // The anchored menu is an overlay (no layout shift), so
-                    // the measured-bounds reconcile will not fire on its
-                    // own. Hide the native CEF child immediately and ensure
-                    // GPUI keyboard focus reaches the Esc action.
+                    // The menu renders in a separate top-level popup
+                    // window (`shell/dialogs.rs`), so the CEF child
+                    // stays visible behind it — no reconcile-hide.
+                    // Root focus keeps Esc routed to the shell.
                     self.focus_root(window, cx);
-                    self.reconcile_engine();
+                    self.open_context_menu_popup(window, cx);
+                    // queue_prompt moved focus to the shell; restore
+                    // the drained state so keyboard returns to the page
+                    // once the menu is answered, exactly as before.
+                    self.after_prompts_drained();
                     cx.notify();
                 }
             }
@@ -2529,9 +2545,9 @@ impl BrowserShell {
                     !matches!(prompt, PendingPrompt::ContextMenu(e) if e.request_id == request_id)
                 });
                 if existed {
-                    // CEF dismissed the menu itself: the modal slot is
-                    // already reset, so restore the page child now.
-                    self.reconcile_engine();
+                    // CEF dismissed the menu itself: drop the popup
+                    // window; the page child never hid for a menu.
+                    self.close_context_menu_popup(cx);
                     cx.notify();
                 }
             }
@@ -2681,6 +2697,9 @@ impl BrowserShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any shell chord supersedes a menu popup left over a tab
+        // switch (popup clicks dismiss via the popup window itself).
+        self.close_context_menu_popup(cx);
         match shortcut {
             ShellShortcut::FocusOmnibox => self.focus_omnibox(window, cx),
             ShellShortcut::NewTab => {
@@ -2840,15 +2859,14 @@ impl BrowserShell {
     }
 
     /// Dismisses the visible context menu from a GPUI event: cancels
-    /// the engine callback, restores root focus, and reconciles the
-    /// page child (the EngineWake reconcile re-shows it after the
-    /// modal slot resets on CEF's UI thread).
+    /// the engine callback, closes the popup window, and restores
+    /// root focus. The page child stayed visible throughout.
     fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.dismiss_visible_context_menu() {
             return false;
         }
+        self.close_context_menu_popup(cx);
         self.focus_root(window, cx);
-        self.reconcile_engine();
         cx.notify();
         true
     }
@@ -3266,7 +3284,8 @@ impl BrowserShell {
         if let Some(engine) = &mut self.engine {
             engine.answer_context_menu(event.request_id, event.tab_id, command);
         }
-        let _ = (window, cx);
+        self.close_context_menu_popup(cx);
+        let _ = window;
         if self.visible_prompt().is_none() {
             self.after_prompts_drained();
         }
@@ -4402,6 +4421,10 @@ impl BrowserShell {
     /// while the parent HWND is still alive, hence the hooks in
     /// `create_engine`; Drop is only the fallback.
     fn shutdown_engine(&mut self) {
+        // `close_context_menu_popup` needs a `Context`; the popup
+        // window itself is destroyed by the app teardown.
+        self.context_menu_popup_request = None;
+        self.context_menu_popup = None;
         self.engine_shutting_down.store(true, Ordering::Release);
         self.save_session_on_exit();
         if let Some(mut engine) = self.engine.take() {
@@ -4609,6 +4632,13 @@ impl Render for BrowserShell {
             }
         }
         self.detect_page_click(window, cx);
+        // Belt-and-braces: a menu popup whose prompt vanished through
+        // any path (tab switch, queue retention) must not linger.
+        if self.context_menu_popup_request.is_some()
+            && !matches!(self.visible_prompt(), Some(PendingPrompt::ContextMenu(_)))
+        {
+            self.close_context_menu_popup(cx);
+        }
 
         self.dark_mode = window.appearance() == gpui_kit::WindowAppearance::Dark;
         // gpui-kit Window has no zoom factor; the shell scales via
@@ -4865,10 +4895,6 @@ impl Render for BrowserShell {
             .bg(crate::theme::window_ground(background))
             .text_color(foreground)
             .child(body)
-            .when_some(
-                self.render_context_menu_overlay(window, cx),
-                |this, overlay| this.child(overlay),
-            )
             .when_some(self.render_ext_popup_layer(cx), |this, overlay| {
                 this.child(overlay)
             })

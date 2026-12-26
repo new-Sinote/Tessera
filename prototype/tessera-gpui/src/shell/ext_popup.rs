@@ -1,12 +1,13 @@
 //! Extension action popup (uBO Lite) shell state and GPUI surfaces.
 //!
 //! The popup itself is a native CEF child owned by the engine (shown at
-//! the engine's anchored rect while `ext_popup_open` is true; the
-//! engine hides tab children meanwhile per the CEF child occlusion
-//! rule). This module owns the shell-side flag, focus return on close,
-//! and the transparent full-window click-away layer: because tab
-//! children are hidden while the popup is open, every GPUI press outside
-//! the native popup reaches this layer and closes the popup.
+//! the engine's anchored rect while `ext_popup_open` is true, raised
+//! above the still-visible active tab child — hiding the tab child
+//! used to expose the translucent backdrop as a dim behind the popup).
+//! This module owns the shell-side flag, focus return on close, and
+//! the transparent click-away layer: presses that reach GPUI go
+//! through it, presses landing in the visible page reach its CEF
+//! child and dismiss the popup through the engine focus handler.
 
 use gpui_kit::{div, Context, InteractiveElement, IntoElement, MouseButton, Styled, Window};
 
@@ -42,8 +43,9 @@ impl BrowserShell {
             self.focus.chrome_pressed();
             self.focus_root(window, cx);
             self.sync_engine_focus(true);
-            // Hide the active tab child (CEF child occlusion rule) so
-            // the native popup is the only CEF child shown.
+            // The active tab child stays visible behind the popup
+            // (the engine raises the popup child above it); reconcile
+            // only re-applies the occluding focus seam.
             self.reconcile_engine();
             cx.notify();
         } else {
@@ -52,9 +54,8 @@ impl BrowserShell {
     }
 
     /// Close the extension popup: hide the CEF popup child, return OS
-    /// keyboard focus to the shell, and reconcile so the active tab
-    /// child is restored while the shell (not the page) keeps the
-    /// keyboard.
+    /// keyboard focus to the shell, and re-assert chrome focus in the
+    /// engine seam before reconciling.
     pub(super) fn close_ext_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ext_popup_open {
             return;
@@ -76,8 +77,10 @@ impl BrowserShell {
 
     /// Transparent full-window click-away layer shown while the popup
     /// is open. The popup is a native child HWND (painted above GPUI),
-    /// so clicks inside it never reach GPUI; every click that does
-    /// reach GPUI is outside the popup and closes it.
+    /// so clicks inside it never reach GPUI; clicks reaching GPUI hit
+    /// this layer and close the popup. Clicks landing in the visible
+    /// page reach the tab's CEF child instead and dismiss through the
+    /// engine focus handler (`CefFocusHandler`).
     pub(super) fn render_ext_popup_layer(
         &self,
         cx: &mut Context<Self>,

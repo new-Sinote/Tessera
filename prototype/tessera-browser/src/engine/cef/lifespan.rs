@@ -291,9 +291,8 @@ wrap_life_span_handler! {
             }
             apply_tab_window(self.tab_id, &self.shared);
             if lock_state(&self.shared).ext_popup {
-                // Extension popup: the tab child is hidden while the
-                // popup is open, but raise it anyway so a late-shown
-                // sibling can never cover it.
+                // Extension popup: raise it above the (now-visible) tab
+                // child so a late-shown sibling can never cover it.
                 super::extensions::raise_ext_popup_window(hwnd);
             }
             self.waker.engine_wake();

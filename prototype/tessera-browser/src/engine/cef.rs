@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 #[cfg(test)]
 use super::cef_state::ModalKind;
-use super::cef_state::ModalOwner;
+use super::cef_state::{tab_child_visible, ModalOwner};
 use super::focus::FocusState;
 use super::ActiveViewState;
 use super::{same_url, UiWaker};
@@ -515,9 +515,10 @@ pub struct CefEngine {
     /// preserved between reconciles.
     ext_tab_order: Vec<u64>,
     /// Whether the extension action popup (Task 7) is open. While true
-    /// session tab children stay hidden (CEF child occlusion rule) and
-    /// do not take page focus; the popup child is the only CEF child
-    /// shown, so GPUI click-away can catch outside presses.
+    /// the active tab child stays visible (the popup child is raised
+    /// above it) but page focus is withheld so keystrokes stay in the
+    /// shell/popup; a press that focuses a tab browser dismisses the
+    /// popup through `CefFocusHandler`.
     ext_popup_open: bool,
     /// Dedicated welcome browser beside the live sidebar (not a session
     /// tab; never reconciled, never persisted to the session).
@@ -900,6 +901,8 @@ impl CefEngine {
             let mut slot = crate::engine::cef_state::lock(&self.state.ext_popup_shared);
             slot.take()
         };
+        self.ext_popup_open = false;
+        self.state.ext_popup_open.store(false, Ordering::Release);
         let mut popup_tab_id = 0;
         let mut popup_created = false;
         if let Some(shared) = popup {
@@ -908,7 +911,6 @@ impl CefEngine {
             state.closed = true;
             state.visible = false;
             drop(state);
-            self.ext_popup_open = false;
             popup_tab_id = self.state.ext_popup_tab_id.swap(0, Ordering::AcqRel);
         }
         let do_close_base = self.state.lifecycle.do_close_count.load(Ordering::Acquire);
@@ -1269,16 +1271,19 @@ impl CefEngine {
         }
 
         // Desired visibility applies to the active web tab plus any
-        // split panes, and not while a custom JS dialog is open (the
-        // child HWND would cover the shell's dialog).
+        // split panes. JS dialogs/permission prompts and error pages
+        // still hide the child; a context menu is a separate top-level
+        // popup window, so the right-clicked page stays visible behind
+        // it. Context menu popup open state is tracked shell-side.
         for (id, tab) in &self.tabs {
             let mut state = lock_state(&tab.shared);
             let in_panes = panes.iter().any(|(pane_id, _, _)| pane_id == id);
-            let desired_visible = is_web
-                && !self.ext_popup_open
-                && (Some(*id) == active_id || in_panes)
-                && !state.modal.is_active()
-                && !state.error_suspended;
+            let desired_visible = tab_child_visible(
+                is_web,
+                Some(*id) == active_id || in_panes,
+                state.modal.kind(),
+                state.error_suspended,
+            );
             if state.visible != desired_visible {
                 state.visible = desired_visible;
                 changed = true;
@@ -1910,14 +1915,16 @@ impl CefEngine {
         let opened = extensions::open_extension_popup(&self.state, &mut ops);
         if opened {
             self.ext_popup_open = true;
+            self.state.ext_popup_open.store(true, Ordering::Release);
         }
         opened
     }
 
     /// Hide the extension popup child and let the next reconcile
-    /// restore the hidden tab children and page focus (Task 7).
+    /// restore page focus (Task 7).
     pub fn close_extension_popup(&mut self) {
         self.ext_popup_open = false;
+        self.state.ext_popup_open.store(false, Ordering::Release);
         extensions::close_extension_popup(&self.state);
     }
 

@@ -205,6 +205,16 @@ fn favicon_png_bytes(image: &mut Image, probe: bool, host: &str) -> Option<Vec<u
 #[cfg(test)]
 mod tests {
     use super::{encode_png_rgba, png_crc, truncate_to_read};
+    use crate::engine::cef_state::focus_should_dismiss_ext_popup;
+
+    #[test]
+    fn page_focus_dismisses_popup_only_when_popup_open_and_not_popup_browser() {
+        // The popup's own browser takes focus when clicked and must keep
+        // the popup open; a tab browser receiving focus means a page press.
+        assert!(focus_should_dismiss_ext_popup(true, false));
+        assert!(!focus_should_dismiss_ext_popup(true, true));
+        assert!(!focus_should_dismiss_ext_popup(false, false));
+    }
 
     #[test]
     fn truncate_to_read_keeps_only_returned_count() {
@@ -924,6 +934,7 @@ wrap_focus_handler! {
     pub(super) struct CefFocusHandler {
         shared: Arc<Mutex<SharedState>>,
         waker: UiWaker,
+        state: Arc<CefState>,
     }
 
     impl FocusHandler {
@@ -936,6 +947,20 @@ wrap_focus_handler! {
                 state.focus_epoch = state.focus_epoch.wrapping_add(1);
             }
             drop(state);
+            // A press that lands OS focus on a tab browser while the
+            // extension popup is open happened in the visible page:
+            // dismiss the popup (the popup's own browser is flagged
+            // `ext_popup` in its SharedState). Drop the lock before
+            // waking the shell.
+            let is_popup_browser = lock_state(&self.shared).ext_popup;
+            if crate::engine::cef_state::focus_should_dismiss_ext_popup(
+                self.state
+                    .ext_popup_open
+                    .load(std::sync::atomic::Ordering::Acquire),
+                is_popup_browser,
+            ) {
+                self.waker.shortcut(ShellShortcut::CloseExtPopup);
+            }
             self.waker.engine_wake();
         }
     }
@@ -1001,6 +1026,7 @@ wrap_client! {
             Some(CefFocusHandler::new(
                 Arc::clone(&self.shared),
                 self.waker.clone(),
+                Arc::clone(&self.state),
             ))
         }
 
@@ -1164,8 +1190,8 @@ wrap_context_menu_handler! {
                 1
             } else {
                 // Another modal is pending (or shutdown/rollback): show
-                // no menu at all rather than CEF's default over a hidden
-                // shell modal stack. Count it so the following
+                // no menu at all rather than CEF's default over the
+                // shell's modal stack. Count it so the following
                 // on_context_menu_dismissed is not mistaken for the
                 // pending menu's dismissal.
                 self.state.context_menu.note_suppressed(self.tab_id);
