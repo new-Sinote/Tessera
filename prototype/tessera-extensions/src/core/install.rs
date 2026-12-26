@@ -72,7 +72,12 @@ fn safe(s: &str) -> bool {
         && !s.starts_with('/')
         && !s.contains(['\\', ':', '\0'])
         && s.split('/').all(|p| {
-            let base = p.split('.').next().unwrap().trim_end().to_ascii_uppercase();
+            let base = p
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim_end()
+                .to_ascii_uppercase();
             !p.is_empty()
                 && !p.ends_with(['.', ' '])
                 && !matches!(&*base, "CON" | "AUX" | "NUL" | "PRN" | "CONIN$" | "CONOUT$")
@@ -114,7 +119,10 @@ impl Limits {
         Ok(())
     }
     fn copy(&mut self, src: impl Read, p: &Path) -> Result<()> {
-        fs::create_dir_all(p.parent().unwrap())?;
+        let Some(parent) = p.parent() else {
+            return Err(invalid("output path has no parent"));
+        };
+        fs::create_dir_all(parent)?;
         let mut file = fs::File::create_new(p)?;
         let cap = (64 << 20).min((512 << 20) - self.total);
         let n = io::copy(&mut src.take(cap + 1), &mut file)?;
@@ -151,7 +159,11 @@ fn extract(bytes: &[u8], dir: &Path) -> Result<()> {
     let word = |i: usize| {
         bytes
             .get(i..i + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .map(|b| {
+                let mut raw = [0u8; 4];
+                raw.copy_from_slice(b);
+                u32::from_le_bytes(raw) as usize
+            })
             .ok_or_else(|| invalid("truncated CRX"))
     };
     let offset = if bytes.starts_with(b"Cr24") {
@@ -198,7 +210,7 @@ fn manifest(dir: &Path) -> Result<Manifest> {
     m.localize(&Messages::load(
         dir,
         m.default_locale.as_deref(),
-        locale.split('.').next().unwrap(),
+        locale.split('.').next().unwrap_or("en_US"),
     ));
     Ok(m)
 }

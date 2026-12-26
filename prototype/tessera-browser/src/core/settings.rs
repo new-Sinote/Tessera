@@ -1258,7 +1258,8 @@ impl SettingsStore {
         let Some(key) = self.seal_key() else {
             return Err("seal key unavailable".to_owned());
         };
-        let mac_hex = hmac_sha256_hex(&key, json.as_bytes());
+        let mac_hex =
+            hmac_sha256_hex(&key, json.as_bytes()).ok_or_else(|| "HMAC key rejected".to_owned())?;
         let trusted = self.trusted_path();
         let seal = self.seal_path();
         fs::write(&trusted, json).map_err(|err| format!("trusted copy: {err}"))?;
@@ -1277,7 +1278,9 @@ impl SettingsStore {
             Ok(text) => text,
             Err(_) => return SealVerdict::Unsealed,
         };
-        let expected = hmac_sha256_hex(&key, live_json.as_bytes());
+        let Some(expected) = hmac_sha256_hex(&key, live_json.as_bytes()) else {
+            return SealVerdict::Unsealed;
+        };
         if expected == seal_text.trim() {
             return SealVerdict::Verified;
         }
@@ -1302,12 +1305,12 @@ pub enum SealVerdict {
 }
 
 /// HMAC-SHA256 hex (F3 settings seal).
-fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> Option<String> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
     mac.update(data);
-    crate::core::vault::to_hex(&mac.finalize().into_bytes())
+    Some(crate::core::vault::to_hex(&mac.finalize().into_bytes()))
 }
 
 /// 32 random bytes from the OS CSPRNG (vault::random_bytes, F3 seal

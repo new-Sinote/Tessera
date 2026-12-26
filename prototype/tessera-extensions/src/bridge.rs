@@ -112,8 +112,9 @@ pub enum BackgroundSpec {
 
 // Encode JSON as a JS string, then parse it to preserve own "__proto__" keys.
 fn literal(value: &str) -> String {
+    // Serializing a Rust `str` as JSON cannot fail; keep an empty JS string fallback.
     serde_json::to_string(value)
-        .unwrap()
+        .unwrap_or_else(|_| "\"\"".to_owned())
         .replace('<', "\\u003c")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
@@ -228,7 +229,7 @@ pub fn inject_shim(html: &str) -> String {
         let name = rest[1..]
             .split([' ', '\t', '\n', '\r', '\x0c', '/', '>'])
             .next()
-            .unwrap();
+            .unwrap_or("");
         let mut quote = None;
         let mut end = start + 1;
         while end < html.len() {

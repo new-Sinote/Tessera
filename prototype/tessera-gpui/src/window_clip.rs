@@ -242,6 +242,7 @@ fn rect_to_clip(rect: windows_sys::Win32::Foundation::RECT) -> ClipRect {
 
 /// Read the client rect (in screen coordinates) and nearest monitor work
 /// area for `hwnd`, both in real physical pixels.
+#[allow(unsafe_code)] // Approved read-only Win32 queries; SAFETY comment on the block below.
 fn physical_window_metrics(hwnd: isize) -> Option<PhysicalMetrics> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -333,6 +334,7 @@ pub fn sidebar_footer_rect(content: ClipRect, sidebar_width: f32, footer_height:
 }
 
 /// Physical-pixel rectangle of the Windows shell taskbar, if present.
+#[allow(unsafe_code)] // Approved read-only Win32 queries; SAFETY comment on the block below.
 pub fn taskbar_physical_rect() -> Option<ClipRect> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};

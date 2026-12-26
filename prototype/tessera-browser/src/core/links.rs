@@ -31,7 +31,7 @@ pub fn is_tracking_param(key: &str) -> bool {
 
 /// Returns `raw` with tracking query parameters removed.
 /// `host_exempt == true` returns the input unchanged (per-site
-/// Shields override seam for a later slice). Query-less URLs,
+/// Shields `disable_param_stripping` exemption). Query-less URLs,
 /// fragments, empty segments, percent-encoding, and non-ASCII
 /// text are preserved byte-for-byte outside removed pairs.
 pub fn strip_tracking_params(raw: &str, host_exempt: bool) -> String {

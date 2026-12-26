@@ -869,7 +869,25 @@ fn millis() -> f64 {
 }
 fn secret() -> String {
     let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).expect("OS random source unavailable");
+    if let Err(err) = getrandom::fill(&mut bytes) {
+        // Tokens authenticate extension pages/bridge calls. If the OS
+        // CSPRNG is unavailable, degrade to time/pid/counter-derived
+        // tokens instead of panicking, and record why in the log.
+        log::warn!("OS random source unavailable; using fallback tokens: {err}");
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut state =
+            nanos ^ (u64::from(std::process::id()) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        bytes[..8].copy_from_slice(&state.to_le_bytes());
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes[8..].copy_from_slice(&state.to_le_bytes());
+    }
     format!("{:032x}", u128::from_le_bytes(bytes))
 }
 fn strings(v: &Value) -> Result<Vec<String>, String> {

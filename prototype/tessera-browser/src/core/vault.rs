@@ -1,12 +1,13 @@
-//! R6 credential vault: portable sealed-blob core (not yet wired).
+//! R6 credential vault: DPAPI-sealed secret storage plus lock-state core.
 //!
-//! Standalone on purpose: nothing imports this module until the
-//! integration step adds `pub mod vault;` to `core/mod.rs`. The crate
-//! root carries `#![deny(unsafe_code)]` with no allowance for this
-//! module, and `windows-sys` is not yet built with the
-//! `Win32_Security_Cryptography` feature, so this file contains **no**
-//! DPAPI FFI and no `unsafe` code. Sealing therefore fails closed with
-//! [`VaultError::Unavailable`] rather than falling back to plaintext.
+//! On Windows, sealing/unsealing uses per-user DPAPI (`CryptProtectData` /
+//! `CryptUnprotectData`, crypt32 via the `Win32_Security_Cryptography`
+//! feature) inside the scoped, SAFETY-commented `platform` module below;
+//! non-Windows builds fail closed with [`VaultError::Unavailable`] rather
+//! than falling back to plaintext. The crate root keeps
+//! `#![deny(unsafe_code)]` and allows `unsafe` only for that DPAPI module.
+//! Sealed settings keys and saved sign-ins use this vault in production;
+//! credential reads also pass the shell's Windows Hello / lock gate.
 //!
 //! Sealed blob layout (all integers little-endian):
 //!
@@ -18,7 +19,7 @@
 //!               zero placeholder, reserved for a future AEAD widening)
 //! 16      N     nonce placeholder bytes (all zero today; ignored on
 //!               decode beyond its length)
-//! 16+N    rest  ciphertext (DPAPI output once wired)
+//! 16+N    rest  ciphertext (DPAPI output)
 //! ```
 
 use std::fmt;
@@ -28,7 +29,7 @@ pub const SEALED_MAGIC: &[u8; 8] = b"TSVAULT1";
 /// Current sealed-blob format version.
 pub const SEALED_VERSION: u32 = 1;
 /// Placeholder nonce/salt length carried in the blob header. The bytes
-/// are zero until a real cipher is wired; DPAPI itself needs none.
+/// stay zero until a real cipher is added; DPAPI itself needs none.
 pub const NONCE_LEN: usize = 16;
 
 /// Vault lock state (S2 auto-lock). The vault is *locked* by
@@ -119,7 +120,8 @@ impl VaultLock {
 /// Errors from the vault core. Carries no secret material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultError {
-    /// No sealing backend is wired yet (DPAPI lands in integration).
+    /// Sealing backend unavailable (non-Windows, DPAPI failure, or
+    /// input the backend refuses, such as an empty plaintext).
     Unavailable,
     /// Hex input has an odd number of digits.
     InvalidHexOddLength,
@@ -149,10 +151,9 @@ impl fmt::Display for VaultError {
 
 impl std::error::Error for VaultError {}
 
-/// A sealed secret: format version plus opaque ciphertext. When the
-/// DPAPI backend is wired, `ciphertext` holds `CryptProtectData`
-/// output; until then no value of this type is produced by
-/// [`seal_secret`].
+/// A sealed secret: format version plus opaque ciphertext. On Windows
+/// `ciphertext` holds `CryptProtectData` output produced by
+/// [`seal_secret`]; non-Windows calls return [`VaultError::Unavailable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedSecret {
     pub version: u32,
@@ -214,8 +215,8 @@ pub trait Sealer {
     fn unseal(&self, sealed: &SealedSecret) -> Result<Vec<u8>, VaultError>;
 }
 
-/// Backend that always fails closed. Used on non-Windows platforms and
-/// as the Windows placeholder until DPAPI is wired.
+/// Backend that always fails closed. Used on non-Windows platforms;
+/// Windows production paths use `platform::DpapiSealer`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnavailableSealer;
 

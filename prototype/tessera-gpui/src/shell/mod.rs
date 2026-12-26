@@ -933,6 +933,7 @@ fn extract_win32_hwnd(window: &Window) -> Result<isize, String> {
 /// True when the OS foreground window is our top-level window (the CEF
 /// child holding keyboard focus keeps the top window foreground).
 /// Mirrors the check in `engine/cef.rs` `handle_window_event`.
+#[allow(unsafe_code)] // Approved read-only Win32 query; SAFETY comment on the block below.
 fn foreground_is_parent(hwnd: isize) -> bool {
     // SAFETY: `GetForegroundWindow` takes no pointers and returns the
     // current foreground top-level HWND or null; the comparison is
@@ -1101,11 +1102,11 @@ pub struct BrowserShell {
     space_editor_state: SpaceEditor,
     space_input: Option<Entity<InputState>>,
     _space_subscription: Option<Subscription>,
-    /// Phase 6E: per-site Shields overrides loaded at startup
-    /// (host key → override). Startup snapshot; no writer exists
-    /// yet (Shields UI is a later slice), so it cannot go stale.
-    /// `clean_url_for` and engine `on_before_browse` read the
-    /// same snapshot shape.
+    /// Phase 6E: per-site Shields overrides keyed by host key
+    /// (host key -> override). Loaded at startup, updated by
+    /// `toggle_shields_layer`, and pushed to the engine so
+    /// `clean_url_for` and `on_before_browse` read the same
+    /// snapshot.
     shields_cache: HashMap<String, tessera_browser::core::shields::SiteShieldsOverride>,
     /// Prompt text entry (M4): typed `prompt()` answer, `None`
     /// until the user types (falls back to the dialog default).

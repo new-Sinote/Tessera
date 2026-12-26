@@ -69,13 +69,13 @@ impl Messages {
     }
     /// Expand placeholders and positional arguments once.
     pub fn get(&self, name: &str, subs: &[String]) -> Option<String> {
-        static PH: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\$\$|\$[1-9]|\$[a-zA-Z_][a-zA-Z0-9_]*\$").unwrap());
+        static PH: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"\$\$|\$[1-9]|\$[a-zA-Z_][a-zA-Z0-9_]*\$").ok());
         let v = self.map.get(&name.to_ascii_lowercase())?;
-        fn expand(s: &str, allow: bool, v: &Value, subs: &[String]) -> String {
+        fn expand(ph: &Regex, s: &str, allow: bool, v: &Value, subs: &[String]) -> String {
             let mut out = String::new();
             let mut i = 0;
-            for m in PH.find_iter(s) {
+            for m in ph.find_iter(s) {
                 out.push_str(&s[i..m.start()]);
                 i = m.end();
                 let t = m.as_str();
@@ -85,6 +85,7 @@ impl Messages {
                         out.push_str(subs.get((n - b'1') as usize).map_or("", String::as_str))
                     }
                     _ if allow => out.push_str(&expand(
+                        ph,
                         v["placeholders"][t.trim_matches('$').to_ascii_lowercase()]["content"]
                             .as_str()
                             .unwrap_or(""),
@@ -98,13 +99,17 @@ impl Messages {
             out.push_str(&s[i..]);
             out
         }
-        Some(expand(v["message"].as_str()?, true, v, subs))
+        let ph = PH.as_ref()?;
+        Some(expand(ph, v["message"].as_str()?, true, v, subs))
     }
     /// Replace manifest message references.
     pub fn localize(&self, s: &str) -> String {
-        static MSG: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)__MSG_([a-z0-9_@]+?)__").unwrap());
-        MSG.replace_all(s, |c: &regex::Captures| {
+        static MSG: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"(?i)__MSG_([a-z0-9_@]+?)__").ok());
+        let Some(msg) = MSG.as_ref() else {
+            return s.to_owned();
+        };
+        msg.replace_all(s, |c: &regex::Captures| {
             self.get(&c[1], &[]).unwrap_or_default()
         })
         .into_owned()

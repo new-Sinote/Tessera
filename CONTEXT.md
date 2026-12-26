@@ -7,16 +7,15 @@ disagree, current code and Git win.
 
 ## Snapshot
 
-- Date basis: 2026-12-25.
+- Date basis: 2026-12-26.
 - Working branch: `agent/overnight-2026-12-20`.
 - `main` is at `2354711` (unchanged). The agent branch carries the
-  overnight queue slices A–D committed and pushed.
-- Last full Rust gate: browser 301/301, GPUI 124/124 (welcome
-  finishing items checkpoint–9, 2026-12-25), fmt/clippy clean,
-  release builds passed in both crates. Rerun the gate before citing
-  counts after the next code change. (Earlier gate: browser 287/287,
-  GPUI 121/121 for welcome-HTML Tasks 1–9, 2026-12-23, with in-repo
-  E2E harness 29/29 live on an isolated profile.)
+  overnight queue and extension/uBlock Origin Lite work committed.
+- Last full Rust gate: extensions 20/20, browser 307/307, GPUI 149/149
+  (Task 9, 2026-12-26), fmt/clippy clean, release builds and the sandbox
+  bundle passed. Rerun the gate before citing counts after the next code
+  change. (Earlier gate: browser 301/301, GPUI 124/124 for welcome
+  finishing items checkpoint–9, 2026-12-25.)
 - Two untracked research files may exist locally
   (`docs/research/GUI_FRAMEWORK_COMPARISON.md`,
   `docs/research/PAINT_PATH_COMPARISON.md`); they are not part of the
@@ -125,8 +124,10 @@ Build a calm, fast, private Windows desktop browser in Rust:
   extension popup opened from the sidebar shield icon.
 - CEF request contexts separate cookie/storage by Space. Permission
   decisions persist Space-scoped (`permission_db_host`) and auto-answer;
-  "Forget this site" clears scoped cookies/cache/decisions/history
-  (Slice F3). Private tabs never persist decisions (F21).
+  "Forget this site" clears origin cookies in the tab's Space context,
+  Space-scoped permission decisions, and history visits (Slice F3). HTTP
+  cache is per-context and is not purged. Private tabs never persist
+  decisions (F21).
 - Clean copy-link is live (F1): context-menu Copy link and
   Ctrl+Shift+C copy tracking-stripped URLs (private/exempt verbatim).
 - Letterbox viewport (F2): `privacy.letterbox_viewport` (default off,
@@ -372,9 +373,10 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
 
 ## Next slices
 
-1. **Privacy completion**: Shields UI/layer enforcement, live copy-clean
-   link, letterbox wiring, `tessera://engine` diagnostics, permission-host
-   wiring, and `ClearSiteDataTask` cleanup.
+1. **Carry-over items**: per-site HTTP-cache purge beyond cookies on
+   "Forget this site" (cache is per-context today), and general third-party
+   extension compatibility beyond the bundled uBlock Origin Lite/local host
+   APIs.
 2. **Closure/hygiene**: GPUI live proofs, move the E2E harness into the repo,
    refresh screenshots, and finish repository/doc hygiene.
 3. **Daily-driver gaps**: in-page autofill; WebAuthn/DevTools/CDP only if

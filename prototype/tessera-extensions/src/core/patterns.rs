@@ -154,7 +154,7 @@ fn wild(mut g: &str, mut s: &str, q: bool) -> bool {
             retry = Some((g, s))
         } else if q && g.starts_with('?') {
             g = &g[1..];
-            s = &s[s.chars().next().unwrap().len_utf8()..]
+            s = &s[s.chars().next().map_or(0, char::len_utf8)..]
         } else if let Some(c) = g.chars().next()
             && s.starts_with(c)
         {
@@ -164,7 +164,7 @@ fn wild(mut g: &str, mut s: &str, q: bool) -> bool {
             && !tail.is_empty()
         {
             g = pat;
-            s = &tail[tail.chars().next().unwrap().len_utf8()..];
+            s = &tail[tail.chars().next().map_or(0, char::len_utf8)..];
             retry = Some((g, s))
         } else {
             return false;

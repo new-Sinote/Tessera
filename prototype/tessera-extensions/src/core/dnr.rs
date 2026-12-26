@@ -238,12 +238,25 @@ fn push_domain(bytes: &mut Vec<u8>, name: &str) {
 }
 
 fn read_domain<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
-    let mut len = bytes[0] as usize;
+    let Some((&first, _)) = bytes.split_first() else {
+        return &[];
+    };
+    let mut len = first as usize;
     *bytes = &bytes[1..];
     if len == 255 {
+        if bytes.len() < size_of::<usize>() {
+            *bytes = &[];
+            return &[];
+        }
         let (n, rest) = bytes.split_at(size_of::<usize>());
-        len = usize::from_ne_bytes(n.try_into().unwrap());
+        let mut raw = [0u8; size_of::<usize>()];
+        raw.copy_from_slice(n);
+        len = usize::from_ne_bytes(raw);
         *bytes = rest;
+    }
+    if len > bytes.len() {
+        *bytes = &[];
+        return &[];
     }
     let (name, rest) = bytes.split_at(len);
     *bytes = rest;
@@ -287,11 +300,14 @@ impl Hosts {
     fn visit(&self, host: &str, mut visit: impl FnMut(u32)) {
         let bucket = self.hash.hash_one(host) as usize % (self.offsets.len() - 1);
         let mut bytes = &self.bytes[self.offsets[bucket]..self.offsets[bucket + 1]];
-        while !bytes.is_empty() {
+        while bytes.len() >= 5 {
             let (id, rest) = bytes.split_at(4);
             bytes = rest;
             if read_domain(&mut bytes) == host.as_bytes() {
-                visit(u32::from_ne_bytes(id.try_into().unwrap()))
+                let Ok(id) = <[u8; 4]>::try_from(id) else {
+                    break;
+                };
+                visit(u32::from_ne_bytes(id))
             }
         }
     }
@@ -311,8 +327,11 @@ impl Domains {
         let Some(host) = host else { return false };
         let mut bytes = &self.0[..];
         while !bytes.is_empty() {
-            // push_domain only accepts UTF-8 strings.
-            if domain(host, std::str::from_utf8(read_domain(&mut bytes)).unwrap()) {
+            // push_domain only accepts UTF-8 strings; malformed bytes never match.
+            if std::str::from_utf8(read_domain(&mut bytes))
+                .ok()
+                .is_some_and(|name| domain(host, name))
+            {
                 return true;
             }
         }
@@ -457,7 +476,7 @@ impl Set {
                                 .rev()
                                 .map(gram)
                                 .min_by_key(|k| grams.get(k).map_or(0, Vec::len))
-                                .unwrap();
+                                .unwrap_or(0);
                             grams.entry(key).or_default().push(i)
                         } else {
                             set.fallback.push(i)
@@ -1049,11 +1068,14 @@ impl Engine {
                 },
                 Allow if matches!(result, Outcome::None) => Outcome::Allow { ext, rule_id },
                 UpgradeScheme => Outcome::UpgradeScheme { ext, rule_id },
-                Redirect => Outcome::Redirect {
-                    ext,
-                    rule_id,
-                    target: target.unwrap(),
-                },
+                Redirect => {
+                    let Some(target) = target else { continue };
+                    Outcome::Redirect {
+                        ext,
+                        rule_id,
+                        target,
+                    }
+                }
                 _ => result,
             };
         }

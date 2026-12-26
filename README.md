@@ -17,7 +17,7 @@
   <a href="#privacy-and-honesty"><img src="https://img.shields.io/badge/telemetry-none-1ed760?style=flat-square" alt="No telemetry"></a>
 </p>
 
-> **Status: R0–R6 complete; post-R6 work landed 2026-12-21 (GPUI cutover, anti-bloat Feature Registry v2, onboarding, Phase 6 privacy core, per-Space CEF isolation).** The GPUI Kit shell and embedded CEF 158.1.1 engine are integrated and verified on Windows 11. Real history, bookmarks, downloads, permissions, session restore, Spaces with isolated CEF request contexts, split view, ad/tracker blocking, third-party-cookie blocking, HTTPS-first, fingerprinting reduction, pre-request tracking-parameter stripping with per-site Shields exemptions, an enforced memory saver, a DPAPI-sealed credential vault with a Windows Hello gate, env-gated DevTools, a first-run Browser-Origin Picker, a Settings Feature Catalog, Space create/rename/delete, and omnibox feature discovery ship with **213 browser tests + 102 GPUI tests** (last full gate 2026-12-22 — rerun before citing; counts move) and live isolated-profile checks (clean exit, crash-marker recovery, onboarding, launch verification). This is still an early prototype, not a daily-driver replacement — see [Known limits](#known-limits). Performance validation and production packaging (R7) are deliberately deferred. On 2026-12-18 the user directed removing Servo entirely and changing the browser to CEF; see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md).
+> **Status: R0–R6 complete; post-R6 work includes the GPUI cutover, Feature Registry v2, onboarding, Privacy/Shields controls, per-Space CEF isolation, and the local WebExtension host with bundled uBlock Origin Lite as the sole ad/tracker + cosmetic blocker.** The GPUI Kit shell and embedded CEF 158.1.1 engine are integrated and verified on Windows 11. Real history, bookmarks, downloads, permissions, session restore, Spaces with isolated CEF request contexts, split view, ad/tracker and cosmetic blocking through the uBlock Origin Lite extension (DNR rules + content scripts, observable DNR counter), third-party-cookie blocking, HTTPS-first, fingerprinting reduction, pre-request tracking-parameter stripping with enforced per-site Shields layers, an enforced memory saver, a DPAPI-sealed credential vault with a Windows Hello gate, env-gated DevTools, a first-run Browser-Origin Picker, a Settings Feature Catalog and Extensions manager, Space create/rename/delete, and omnibox feature discovery ship with **20 extension-runtime + 307 browser + 149 GPUI tests** (last full gate 2026-12-26 — rerun before citing; counts move) and live isolated-profile checks (clean exit, crash-marker recovery, onboarding, uBlock Origin Lite DNR/cosmetic/shield popup, Extensions/Privacy toggles, launch verification). This is still an early prototype, not a daily-driver replacement — see [Known limits](#known-limits). Performance validation and production packaging (R7) are deliberately deferred. On 2026-12-18 the user directed removing Servo entirely and changing the browser to CEF; see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md).
 
 ---
 
@@ -63,7 +63,7 @@ These are Phase 2 verification captures (2026-12); the current GPUI Zen chrome i
 | Onboarding | First-run Browser-Origin Picker and preset starting points; existence-only installed-browser detection (no profile reads or network); Skip writes nothing; existing installs migrate silently; re-runnable from Settings → Features | Verified live + unit tests |
 | Keyboard shortcuts | `Ctrl+T/W/L/B/R/,`, `Ctrl+Tab`/`Ctrl+Shift+Tab`, `Alt+Left/Right`, `F5`, `Esc`, `Ctrl+F`, `Ctrl+D` bookmark, `Ctrl+=/-/0` zoom, `Ctrl+P` print, `Ctrl+Shift+N` private tab, `F6` cycle pane, plus page-forwarded shell shortcuts | Verified live |
 
-**Not in this build:** in-page form autofill UI + save-on-submit capture (vault reaches HTTP auth only), WebAuthn/passkey authenticator, third-party Chrome/Firefox extension stores, Widevine DRM streaming, sync/accounts, multi-window, installer/auto-update, screen-reader page tree, horizontal tab bar, letterboxed viewport (pure helper in `engine/geometry.rs`, not wired), live copy-link cleaning (tested seam only - CEF context-menu CopyLink cancels), per-site ads/cosmetic Shields UI beyond the uBlock Origin Lite popup, AI features (by design - never).
+**Not in this build:** in-page form autofill UI + save-on-submit capture (vault reaches HTTP auth only), WebAuthn/passkey authenticator, third-party Chrome/Firefox extension stores or broad extension compatibility beyond the local host's supported APIs, Widevine DRM streaming, sync/accounts, multi-window, installer/auto-update, screen-reader page tree, horizontal tab bar, per-site ads/cosmetic Shields UI beyond the uBlock Origin Lite popup, AI features (by design - never).
 
 ## Known limits
 
@@ -75,20 +75,20 @@ These are Phase 2 verification captures (2026-12); the current GPUI Zen chrome i
 - **Media/DRM:** no Widevine (no `widevinecdm` in the CEF distribution; licensing path open — see `docs/research/TESSERA_IMPLEMENTATION_LIST.md`). Open codecs only: VP9/AV1/Opus/WebM as CEF provides (D2 — we do not build Chromium). H.264/AAC decoder strings exist in the pinned `libcef.dll`, but live decode is **unverified** (result channels failed in this build; see `docs/research/G2_CODEC_VERIFICATION.md`) — treat H.264/AAC playback as unsupported until measured.
 - **Credentials:** DPAPI protects against other local users, not same-user malware or offline disk theft (see the vault threat model). Form autofill UI and capture-on-submit are not wired yet.
 - **DevTools:** window rendering unproven (the CEF distribution ships no `devtools_resources.pak`); no CDP test client.
-- **Spaces and permissions:** Spaces have stable IDs (plus durable `legacy_global` identity), rename/delete UI, and isolated CEF request contexts (cookie/storage separation is live). Per-Space permission-host scoping exists in core (`permission_db_host`, `migrate_permission_hosts_to_ids`) but has **no production caller** yet — do not rely on it as a completed isolation boundary. `ClearSiteDataTask` still iterates legacy hardcoded Space names and has no GPUI production caller; both are follow-ups.
+- **Spaces and permissions:** Spaces have stable IDs (plus durable `legacy_global` identity), rename/delete UI, and isolated CEF request contexts (cookie/storage separation is live). Permission decisions persist Space-scoped through `permission_db_host` in the GPUI shell; private tabs never persist decisions. "Forget this site" fires `ClearSiteDataTask` for the origin in the active tab's Space context (deletes origin cookies; HTTP cache is per-context and is not purged), and removes that Space-scope's stored permission decisions and history visits.
 - **Environment:** verified on one Windows 11 machine at 100% scaling.
 
 ## Verification
 
-Gate (last full run 2026-12-21 at `a1f2eaa`; rerun before citing — counts move):
+Gate (last full run 2026-12-26 after Task 9; rerun before citing - counts move):
 
 | Check | Result |
 | --- | --- |
-| `cargo fmt --check` | Passed, exit 0 (both crates) |
-| `cargo clippy --offline --all-targets -- -D warnings` | Passed, exit 0 (both crates) |
-| `cargo test --offline` | **tessera-browser: 188 passed · tessera-gpui: 87 passed**, 0 failed |
-| `cargo build --offline --release` | Passed (plain bin + `--features sandbox` cdylib) |
-| Live isolated-profile runs | Split renders + survives relaunch; force-kill leaves `clean_exit=0` and relaunch recovers the session; clean exit sets `clean_exit=1` and rotates backups; schema migrates to v8; release bundle + isolated launches exit cleanly |
+| `cargo fmt --check` | Passed, exit 0 (all three crates) |
+| `cargo clippy --offline --all-targets -- -D warnings` | Passed, exit 0 (all three crates) |
+| `cargo test --offline` | **tessera-extensions: 20 passed · tessera-browser: 307 passed · tessera-gpui: 149 passed**, 0 failed |
+| `cargo build --offline --release` | Passed (browser release, GPUI `--features sandbox` lib, and `scripts/bundle-sandbox.ps1 -Release`) |
+| Live isolated-profile runs | Split renders + survives relaunch; force-kill leaves `clean_exit=0` and relaunch recovers the session; clean exit sets `clean_exit=1` and rotates backups; schema migrates to v8; release bundle + isolated launches exit cleanly; uBlock Origin Lite DNR blocking, cosmetic content scripts, shield popup, and Extensions/Privacy toggle status verified with clean WM_CLOSE |
 
 - **Executable:** `tessera_gpui.exe` (CEF bootstrap) + `tessera_gpui.dll` client + CEF runtime beside it (~443 MB total; gitignored — rebuild per [Building and running](#building-and-running)).
 - **History:** Phase 2 evidence in [Development Report](docs/prototype/DEVELOPMENT_REPORT.md); R0–R6 and post-R6 evidence in git commits and `docs/prototype/CEF_HANDLER_PROBES.md`.
@@ -113,7 +113,7 @@ flowchart TD
 - **One window, two surfaces:** the GPUI shell paints the chrome and internal pages; CEF renders each web tab in its own native child HWND over the content rect (CEF runs its own UI thread and helper processes). Split view subdivides the content rect into per-pane child windows.
 - **Engine/session sync:** Omnibox submissions and Back/Forward are reconciled into CEF before painting; CEF URL/title/navigation events sync back without duplicating history or overwriting a freshly submitted URL (navigation ownership — see `MISTAKES.md` entries 30–39 and 53). Per-frame reconcile first syncs tab→Space isolation keys (private tabs excluded; the legacy Space yields an empty key and stays global), then reconciles browsers.
 - **Input routing:** pointer/wheel/keyboard input goes to the CEF child window natively; shell shortcuts pressed while the page has focus are forwarded by CEF's keyboard handler to the shell; clicking the omnibox returns focus to chrome, clicking the page returns it to content.
-- **Privacy enforcement points:** resource handler (uBlock Origin Lite extension DNR rules + third-party-cookie filter), `OnBeforeBrowse` (scheme allowlist, HTTPS-first, and pre-request tracking-parameter stripping with Shields `disable_param_stripping` exemptions), load handler (fingerprinting reduction + WebRTC relay-only patch), permission handler (persisted decisions; per-Space host scoping not yet wired), request handler (cert errors hard-blocked; vault-backed HTTP auth), and shell submission (tracking parameters removed before navigation). Baseline CEF switches keep only verified flags (`--disable-background-networking`, `--no-pings`, `--disable-sync`); experimental memory flags stay gated behind benchmarks.
+- **Privacy enforcement points:** resource handler (uBlock Origin Lite extension DNR rules + third-party-cookie filter), `OnBeforeBrowse` (scheme allowlist, HTTPS-first, and pre-request tracking-parameter stripping with Shields `disable_param_stripping` exemptions), load handler (fingerprinting reduction + WebRTC relay-only patch), permission handler (persisted decisions with Space-scoped host keys; private tabs session-only), request handler (cert errors hard-blocked; vault-backed HTTP auth), and shell submission (tracking parameters removed before navigation). Baseline CEF switches keep only verified flags (`--disable-background-networking`, `--no-pings`, `--disable-sync`); experimental memory flags stay gated behind benchmarks.
 - **Design rules:** Zen glass tokens over the Acrylic window backdrop (Tarn Solid dark/light + 10% Space tint), measured density contract (Comfortable tab row 36.0 / title 13.0; Compact 28.0 / 12.0; toolbar 0.0 in both — no top strip), bundled Geist typography, Lucide-only icons, flat surfaces, restrained motion, and honest copy. Design tokens live only in `prototype/tessera-gpui/src/theme.rs`.
 - **Explicit engine (no silent substitution):** CEF is the linked web engine, chosen by the user on 2026-12-18 when Servo was removed (see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md)). `--engine=servo`/`webview2` fail with an explicit removal error instead of silently changing engines.
 
@@ -190,7 +190,7 @@ continue/
 
 ## Roadmap
 
-R0–R6 are complete, followed by 2026-12-21: GPUI cutover + egui retirement, anti-bloat Feature Registry v2, first-run onboarding/catalog/Spaces, Phase 6 privacy core (tracking stripping, Shields persistence, letterbox helper, baseline CEF switches), and per-Space CEF context isolation with durable legacy identity. Next queued slices: Shields layer UI + remaining enforcement, live copy-clean link, letterbox wiring, permission-host wiring, `tessera://engine` diagnostics honesty, Slice B zero-workspace default area + tab filing landed 2026-12-22; then owner-gated performance validation and R7 production packaging. Full backlog: [`docs/research/TESSERA_IMPLEMENTATION_LIST.md`](docs/research/TESSERA_IMPLEMENTATION_LIST.md); stage plan: [`docs/research/IMPLEMENTATION_ROADMAP.md`](docs/research/IMPLEMENTATION_ROADMAP.md).
+R0–R6 are complete, followed by the GPUI cutover + egui retirement, anti-bloat Feature Registry v2, onboarding/catalog/Spaces, Phase 6 privacy core, and per-Space CEF context isolation with durable legacy identity (2026-12-21–25). Post-R6 privacy slices wired Shields layer controls, clean copy-link, the letterbox viewport, and Space-scoped permission hosts. Tasks 5–9 added the local WebExtension host and made bundled uBlock Origin Lite the sole ad/tracker + cosmetic blocker (built-in EasyList/adblock removed 2026-12-26), with Settings → Extensions and shield-popup UI verified live. Remaining work: owner-gated performance validation and R7 production packaging; live DevTools window, in-page form autofill, WebAuthn, and broad third-party extension compatibility remain gated/unsupported. Full backlog: [`docs/research/TESSERA_IMPLEMENTATION_LIST.md`](docs/research/TESSERA_IMPLEMENTATION_LIST.md); stage plan: [`docs/research/IMPLEMENTATION_ROADMAP.md`](docs/research/IMPLEMENTATION_ROADMAP.md).
 
 | Stage | Scope | Status |
 | --- | --- | --- |
@@ -201,7 +201,7 @@ R0–R6 are complete, followed by 2026-12-21: GPUI cutover + egui retirement, an
 | R4 | Tab lifecycle (freeze/discard, archive), split view, session hardening, per-Space isolation | **Done** |
 | R5 | DevTools (env-gated) + CDP groundwork | **Partial** (harness + live DevTools window pending) |
 | R6 | Identity & privacy depth (vault, Hello gate, cookie/HTTPS/fingerprint enforcement, per-site controls) | **Done through step 10** (WebAuthn + form-autofill UI pending) |
-| — | Post-R6 GPUI, onboarding/catalog, Spaces, Phase 6 privacy core, isolation | **Done through the reviewed slices** (Shields layer UI + non-parameter enforcement, live copy-clean path, letterbox wiring, permission-host wiring, `ClearSiteDataTask` key fix remain follow-ups) |
+| — | Post-R6 GPUI, onboarding/catalog, Spaces, Phase 6 privacy core, isolation, local extension host + bundled uBlock Origin Lite | **Done through Task 9** (uBlock Origin Lite is the sole ad/tracker + cosmetic blocker; third-party Chrome/Firefox extension stores remain unsupported) |
 | — | Performance validation (1-vs-10-tab baseline) | Deferred by owner direction |
 | R7 | Production (installer/MSIX, signing, updater, CI) | Not started |
 
@@ -225,7 +225,7 @@ Claims carry evidence labels: **Verified** (measured on real hardware by this pr
 ## Frequently asked questions
 
 **Is Tessera a working browser right now?**
-It is a working multi-feature prototype: it loads and renders web pages through CEF inside a custom Rust shell, with real storage, privacy enforcement, memory management and credentials. It is not yet a daily-driver replacement — form autofill, WebAuthn, extensions, DRM streaming, installer/updater and screen-reader support are incomplete (see [Known limits](#known-limits)).
+It is a working multi-feature prototype: it loads and renders web pages through CEF inside a custom Rust shell, with real storage, privacy enforcement, memory management and credentials. It is not yet a daily-driver replacement — form autofill, WebAuthn, broad third-party extension compatibility, DRM streaming, installer/updater and screen-reader support are incomplete (see [Known limits](#known-limits)).
 
 **What happens if I type a URL or search?**
 Internal `tessera://` addresses open GPUI shell pages. Web addresses, bare domains and search queries load in the active tab's CEF child window (searches open a DuckDuckGo search URL). With HTTPS-first on (default), `http://` page addresses upgrade to `https://` before loading; tracking parameters (e.g. `utm_*`, `fbclid`, `gclid`) are stripped pre-request for main-frame http(s) navigations unless the tab is private or the host has a Shields param-stripping exemption.
@@ -234,10 +234,10 @@ Internal `tessera://` addresses open GPUI shell pages. Web addresses, bare domai
 No. This build links only CEF as its web engine, chosen explicitly by the user on 2026-12-18 when Servo was removed (see the [Engine decision record](docs/prototype/ENGINE_COMPARISON.md)). Servo and WebView2 backends are gone; passing `--engine=servo` or `--engine=webview2` fails with an explicit removal error.
 
 **Can I use it as my daily browser?**
-Not yet. Storage, privacy, memory and credentials work, but tab crash isolation beyond CEF defaults, form autofill, WebAuthn, extensions, DRM, installer/updater and accessibility still need work.
+Not yet. Storage, privacy, memory and credentials work, but tab crash isolation beyond CEF defaults, form autofill, WebAuthn, broad third-party extension compatibility, DRM, installer/updater and accessibility still need work.
 
 **Are the privacy switches real?**
-Two different things share the name, so be precise: **global toggles** (ad/tracker blocking, third-party cookies, HTTPS-first, fingerprinting, memory saver, tracking-parameter stripping) are enforced today. **Per-site Shields overrides** are persisted (schema v8) and the startup snapshot is handed to the engine, but only the parameter-stripping exemption layer is enforced so far — there is no Shields UI yet, and the ad/cookie/cosmetic/referrer/WebRTC layers are follow-up work. The Extensions page honestly reports the runtime is not implemented.
+Two different things share the name, so be precise: **global toggles** (ad/tracker blocking via the bundled uBlock Origin Lite extension, third-party cookies, HTTPS-first, fingerprinting, memory saver, tracking-parameter stripping) are enforced today. **Per-site Shields overrides** are persisted (schema v8) and all four engine layers (third-party cookies, referrer trimming, WebRTC relay-only, parameter stripping) are enforced from Settings → Privacy, which also reports the live blocker status. Per-site ads/cosmetic relaxation is handled in the uBlock Origin Lite popup opened from the sidebar shield icon. Settings → Extensions lists, enables/disables, removes, and installs local extensions through the extension host.
 
 **Does split view persist?**
 Yes — panes, focus and divider ratio serialize with the session and restore after restart (with id remapping). Splits clear when you switch Spaces or close panes down to one.
@@ -246,10 +246,10 @@ Yes — panes, focus and divider ratio serialize with the session and restore af
 No telemetry, analytics or accounts exist in the shell. Nothing leaves the device except the web pages you visit (through CEF) — there is no crash upload, ping, or background check.
 
 **Will it support Chrome extensions?**
-Not yet. A bounded, permission-reviewed runtime would need a feasibility spike against CEF's extension surface first (current pinned headers expose none) — see the implementation list.
+It supports a bounded local WebExtension host rather than full Chrome extension compatibility: the bundled uBlock Origin Lite runs live (DNR network blocking, cosmetic content scripts, popup UI), and Settings → Extensions installs/enables/disables/removes local packages. Chrome/Firefox web stores and broad third-party extension compatibility are not claimed.
 
 **What about Bitwarden or 1Password?**
-Third-party password-manager extensions cannot run in Tessera because there is no extension runtime. Use Tessera's built-in vault instead (DPAPI-sealed, Windows Hello-gated; Settings → Privacy → "Saved sign-ins") and import your existing vault's CSV export — Chrome, Edge, Firefox, Bitwarden and 1Password CSV formats are detected automatically, and non-login items (notes, cards) are skipped. Clear the plaintext CSV from your clipboard/downloads afterwards.
+Tessera's local extension host is verified with the bundled uBlock Origin Lite; third-party password-manager extensions are not verified and Chrome/Firefox web stores are unsupported. Use Tessera's built-in vault instead (DPAPI-sealed, Windows Hello-gated; Settings → Privacy → "Saved sign-ins") and import your existing vault's CSV export — Chrome, Edge, Firefox, Bitwarden and 1Password CSV formats are detected automatically, and non-login items (notes, cards) are skipped. Clear the plaintext CSV from your clipboard/downloads afterwards.
 
 **Who made the fonts and icons?**
 Geist by The Geist Project Authors / Vercel under SIL OFL 1.1 (`assets/fonts/OFL.txt`, `LICENSE.txt`). Icons are Lucide (embedded SVGs in the GPUI shell) under ISC (Feather-derived icons MIT).

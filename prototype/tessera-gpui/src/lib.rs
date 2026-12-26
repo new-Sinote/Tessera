@@ -6,6 +6,8 @@
 //! the bundle entry threads CEF's bootstrap `sandbox_info` into the
 //! shared engine in `tessera-browser`.
 
+#![deny(unsafe_code)]
+
 pub mod assets;
 pub mod shell;
 mod tarn_icon;
@@ -150,6 +152,7 @@ pub fn run(sandbox_info: *mut u8) -> i32 {
 /// thread and otherwise runs ordinary safe startup code.
 #[cfg(all(windows, feature = "sandbox"))]
 #[no_mangle]
+#[allow(unsafe_code)] // Approved CEF sandbox entry point; # Safety contract above.
 pub unsafe extern "C" fn RunWinMain(
     _instance: *mut std::ffi::c_void,
     _command_line: *const u8,
