@@ -11,7 +11,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, point, px, size, AppContext, Bounds, Context, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Task,
-    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions,
 };
 use tessera_browser::engine::{ContextMenuEvent, JsDialogKind};
 
@@ -76,20 +77,13 @@ pub(super) fn context_menu_height(choice_count: usize) -> f32 {
     CONTEXT_MENU_PADDING * 2.0 + choice_count as f32 * CONTEXT_MENU_ROW_HEIGHT
 }
 
-/// Top non-client inset of a `WS_POPUP` popup window in logical px
-/// at 100% scale: the whole measured inset is the top frame
-/// (`frame + padding` PLUS the invisible sizing border; measured
-/// ~31px at 150% on the owner's display, i.e. ~21 at 100%).
-/// GPUI's `calculate_client_rect` splits the measured non-client
-/// total evenly top/bottom, but a borderless popup's whole inset
-/// is the top frame; the reported client origin therefore lands
-/// half the total below the true client top and GPUI's viewport
-/// (stretched to the reported size) paints that far down, leaving
-/// the frame exposed as the strip above the panel (owner
-/// screenshots 2026-12-26, bug 1). Opening the popup this far
-/// higher puts the true client top exactly on the requested
-/// point. Scaled by the window's scale factor.
-const POPUP_FRAME_TOP_LOGICAL: f32 = 21.0;
+// No frame-top compensation: GPUI Fast's `WindowBorderOffset`
+// already accounts for the one-sided top frame (top = 0 when the
+// title bar is hidden), so the requested bounds land exactly.
+// Earlier compensations (31px, then 12px, then 21px at 100%)
+// shifted the popup up without removing the strip — the strip is
+// the platform's own caption area inside the window rect, not a
+// placement error (owner screenshots 2026-12-26, bug 1).
 
 /// Screen-space popup bounds for the menu: the window-local
 /// placement translated by the main window's inner origin, clamped
@@ -101,14 +95,12 @@ pub(super) fn context_menu_popup_bounds(
     placement: ContextMenuPlacement,
     inner_origin: (f32, f32),
     menu_height: f32,
-    scale_factor: f32,
 ) -> Bounds<Pixels> {
     let height = menu_height.max(0.0).min(placement.max_height);
-    let frame_top = POPUP_FRAME_TOP_LOGICAL * scale_factor.max(0.01);
     Bounds::new(
         point(
             px(inner_origin.0 + placement.left),
-            px(inner_origin.1 + placement.top - frame_top),
+            px(inner_origin.1 + placement.top),
         ),
         size(px(placement.width), px(height)),
     )
@@ -291,8 +283,7 @@ impl BrowserShell {
             inner.origin.x.to_f64() as f32,
             inner.origin.y.to_f64() as f32,
         );
-        let bounds =
-            context_menu_popup_bounds(placement, origin, menu_height, window.scale_factor());
+        let bounds = context_menu_popup_bounds(placement, origin, menu_height);
         let request_id = event.request_id;
         self.context_menu_popup_request = Some(request_id);
         let shell = cx.weak_entity();
@@ -307,6 +298,16 @@ impl BrowserShell {
                     is_minimizable: false,
                     is_movable: false,
                     window_background: WindowBackgroundAppearance::Transparent,
+                    // Hidden title bar (like the main window): the
+                    // default `appears_transparent: false` made the
+                    // platform draw a ~31px system caption inside the
+                    // popup rect — the dark strip above the panel.
+                    // With it hidden, `WM_NCCALCSIZE` keeps the client
+                    // top at the window top and no strip appears.
+                    titlebar: Some(TitlebarOptions {
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 {
