@@ -201,8 +201,10 @@ impl BrowserShell {
                 h_flex().flex_1().min_h_0().gap_4().child(nav).child(
                     div()
                         .flex_1()
+                        .w_full()
                         .min_w_0()
                         .min_h_0()
+                        .h_full()
                         .overflow_hidden()
                         .child(self.settings_section_body(cx)),
                 ),
@@ -668,8 +670,7 @@ impl BrowserShell {
         let muted = theme.muted_foreground;
         let mut body = v_flex()
             .id("feature-catalog-scroll")
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .overflow_y_scrollbar()
             .gap_3()
             .child(
@@ -812,8 +813,7 @@ impl BrowserShell {
         let muted = theme.muted_foreground;
         let mut body = v_flex()
             .id("spaces-settings-scroll")
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .overflow_y_scrollbar()
             .gap_3()
             .child(
@@ -1498,8 +1498,7 @@ impl BrowserShell {
         let rows = extension_rows(&summaries);
         let mut body = v_flex()
             .id("extensions-settings-scroll")
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .overflow_y_scrollbar()
             .gap_3()
             .child(
