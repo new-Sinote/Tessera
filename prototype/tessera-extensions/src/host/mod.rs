@@ -1072,15 +1072,32 @@ impl Ext {
             .min()
     }
 }
+/// Bundled uBlock Origin Lite identity (Firefox signed build).
+const UBLOCK_LITE_ID: &str = "uBOLiteRedux@raymondhill.net";
+/// uBO Lite's popup empty-state message key for non-website pages.
+const UBLOCK_LITE_POPUP_EMPTY_KEY: &str = "popupNoWebsite";
+/// Clearer empty-state label for Tessera's built-in and local pages.
+const UBLOCK_LITE_POPUP_EMPTY_LABEL: &str = "This is a built-in or local page";
+
+/// Replace uBO Lite's terse popup empty-state copy without touching the
+/// bundled extension files or its UI. English only; other locales keep
+/// their stock translation rather than mixing languages.
+fn apply_bundled_popup_copy(id: &str, messages: &mut Messages) {
+    if id == UBLOCK_LITE_ID && messages.locale().starts_with("en") {
+        messages.override_message(UBLOCK_LITE_POPUP_EMPTY_KEY, UBLOCK_LITE_POPUP_EMPTY_LABEL);
+    }
+}
+
 impl Host {
     fn add(&mut self, mut inst: Installed, key: ExtKey) {
         let dir = self.storage.join(&inst.host);
         let mut state: State = read(&dir, "state.json");
-        let msgs = Messages::load(
+        let mut msgs = Messages::load(
             &inst.dir,
             inst.manifest.default_locale.as_deref(),
             &self.locale,
         );
+        apply_bundled_popup_copy(&inst.id, &mut msgs);
         inst.manifest.localize(&msgs);
         let mut warnings: Vec<_> = inst
             .manifest

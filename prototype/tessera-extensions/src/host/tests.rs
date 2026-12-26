@@ -596,6 +596,70 @@ fn install_update_and_uninstall() {
     assert!(f.h.resources().load(&origin, "/popup.html", None).is_ok());
 }
 
+fn popup_locale_fixture(locale: &str, id: &str, label: &str) -> (PathBuf, Host, String) {
+    let root = std::env::temp_dir().join(format!("ren-host-{}", secret()));
+    let src = root.join("src");
+    fs::create_dir_all(src.join(format!("_locales/{locale}"))).unwrap();
+    let manifest = json!({
+        "manifest_version": 3,
+        "name": "uBO Lite",
+        "version": "1",
+        "default_locale": locale,
+        "browser_specific_settings": {"gecko": {"id": id}},
+        "action": {"default_popup": "popup.html"}
+    });
+    fs::write(src.join("manifest.json"), manifest.to_string()).unwrap();
+    fs::write(
+        src.join(format!("_locales/{locale}/messages.json")),
+        json!({"popupNoWebsite": {"message": label}, "title": {"message": "keep"}}).to_string(),
+    )
+    .unwrap();
+    fs::write(src.join("popup.html"), "<head></head>").unwrap();
+    let inst = install::install_from_path(&src, &root.join("extensions")).unwrap();
+    let h = Host::new(root.join("extensions"), root.join("state"), locale, "1");
+    (root, h, inst.host)
+}
+
+#[test]
+fn bundled_ublock_popup_label_is_friendlier() {
+    let (root, h, host) =
+        popup_locale_fixture("en_US", "uBOLiteRedux@raymondhill.net", "not a website");
+    let e = h.exts.values().next().unwrap();
+    assert_eq!(
+        e.messages["popupnowebsite"]["message"],
+        "This is a built-in or local page"
+    );
+    assert_eq!(e.messages["title"]["message"], "keep");
+    let shim = h.resources().load(&host, "/__ren/shim.js", None).unwrap();
+    let shim = String::from_utf8(shim.body).unwrap();
+    assert!(
+        shim.contains("This is a built-in or local page"),
+        "served shim carries the overridden label"
+    );
+    drop(h);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn popup_label_override_is_scoped_to_bundled_ublock_english() {
+    let (root, h, _) = popup_locale_fixture("en_US", "other@example.net", "not a website");
+    assert_eq!(
+        h.exts.values().next().unwrap().messages["popupnowebsite"]["message"],
+        "not a website"
+    );
+    drop(h);
+    let _ = fs::remove_dir_all(&root);
+
+    let (root, h, _) =
+        popup_locale_fixture("de_DE", "uBOLiteRedux@raymondhill.net", "Keine Website");
+    assert_eq!(
+        h.exts.values().next().unwrap().messages["popupnowebsite"]["message"],
+        "Keine Website"
+    );
+    drop(h);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn persistent_mv2_page_and_startup() {
     let mut f = fixture();

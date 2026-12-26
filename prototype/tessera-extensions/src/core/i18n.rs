@@ -67,6 +67,12 @@ impl Messages {
         }
         out
     }
+    /// Replace an existing message's text, keeping its placeholders.
+    pub fn override_message(&mut self, name: &str, text: &str) {
+        if let Some(entry) = self.map.get_mut(&name.to_ascii_lowercase()) {
+            entry["message"] = Value::String(text.to_owned());
+        }
+    }
     /// Expand placeholders and positional arguments once.
     pub fn get(&self, name: &str, subs: &[String]) -> Option<String> {
         static PH: LazyLock<Option<Regex>> =
