@@ -68,6 +68,27 @@ Copy-Item (Join-Path $root "target\$profile\$DllName") $OutDir -Force
 $pdbName = [System.IO.Path]::ChangeExtension($DllName, '.pdb')
 Copy-Item (Join-Path $root "target\$profile\$pdbName") $OutDir -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $cefdist 'bootstrap.exe') (Join-Path $OutDir $ExeName) -Force
+# Tessera icon on the bundle EXE: CEF's bootstrap ships its own icon,
+# so patch the COPY (never the CEF original) with rcedit when present.
+# The client DLL already carries the icon via assets/app.rc.
+$appIco = Join-Path $repoRoot 'assets\app.ico'
+$rcedit = $env:TESSERA_RCEDIT
+if (-not $rcedit -or !(Test-Path $rcedit)) {
+  foreach ($candidate in @(
+    (Get-Command rcedit-x64 -ErrorAction SilentlyContinue).Source,
+    (Get-Command rcedit -ErrorAction SilentlyContinue).Source,
+    "$env:TEMP\opencode\rcedit-x64.exe"
+  )) {
+    if ($candidate -and (Test-Path $candidate)) { $rcedit = $candidate; break }
+  }
+}
+if ($rcedit -and (Test-Path $rcedit) -and (Test-Path $appIco)) {
+  & $rcedit (Join-Path $OutDir $ExeName) --set-icon $appIco
+  if ($LASTEXITCODE -ne 0) { throw "rcedit icon patch failed ($LASTEXITCODE)" }
+  Write-Output 'bundle exe icon: Tessera (rcedit patch on copy)'
+} else {
+  Write-Output 'WARNING: rcedit not found; bundle exe keeps the CEF icon (set TESSERA_RCEDIT or install rcedit-x64)'
+}
 $manifestSrc = Get-ChildItem (Join-Path $env:USERPROFILE '.cargo\registry\src') -Recurse -Depth 6 -Filter 'cef-app.exe.manifest' -ErrorAction SilentlyContinue |
   Select-Object -First 1 -ExpandProperty FullName
 if ($manifestSrc) {
