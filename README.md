@@ -2,14 +2,15 @@
   <img src="assets/logo.png" alt="Tessera logo" width="220">
 </p>
 
-<h1 align="center">Tessera</h1>
+<h1 align="center">Tessera 0.1</h1>
 
 <p align="center">
   <strong>Calm. Fast. Yours.</strong><br>
-  A CEF-based desktop browser built in Rust for Windows — sidebar-first Zen-style chrome (Spaces, Essentials, Glance, splits, command discovery), real Chromium web content, local-first privacy, zero telemetry.
+  A CEF-based desktop browser built in Rust for Windows — sidebar-first Zen-style chrome (Spaces, Essentials, splits, command discovery), real Chromium web content, local-first privacy, zero telemetry.
 </p>
 
 <p align="center">
+  <a href="#download"><img src="https://img.shields.io/badge/release-0.1.0-1ed760?style=flat-square" alt="Release: 0.1.0"></a>
   <a href="#current-state"><img src="https://img.shields.io/badge/status-R0--R6%20complete-1ed760?style=flat-square" alt="Status: R0-R6 complete"></a>
   <a href="#current-state"><img src="https://img.shields.io/badge/engine-CEF%20158.1.1%20attached-0078D6?style=flat-square" alt="Engine: CEF 158.1.1 attached"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/platform-Windows%2011%20tested-0078D6?style=flat-square" alt="Platform: Windows 11 tested"></a>
@@ -17,7 +18,13 @@
   <a href="#privacy-and-honesty"><img src="https://img.shields.io/badge/telemetry-none-1ed760?style=flat-square" alt="No telemetry"></a>
 </p>
 
-> **Status: R0–R6 complete; post-R6 work includes the GPUI cutover, Feature Registry v2, onboarding, Privacy/Shields controls, per-Space CEF isolation, and the local WebExtension host with bundled uBlock Origin Lite as the sole ad/tracker + cosmetic blocker.** The GPUI Kit shell and embedded CEF 158.1.1 engine are integrated and verified on Windows 11. Real history, bookmarks, downloads, permissions, session restore, Spaces with isolated CEF request contexts, split view, ad/tracker and cosmetic blocking through the uBlock Origin Lite extension (DNR rules + content scripts, observable DNR counter), third-party-cookie blocking, HTTPS-first, fingerprinting reduction, pre-request tracking-parameter stripping with enforced per-site Shields layers, an enforced memory saver, a DPAPI-sealed credential vault with a Windows Hello gate, env-gated DevTools, a first-run Browser-Origin Picker, a Settings Feature Catalog and Extensions manager, Space create/rename/delete, and omnibox feature discovery ship with **20 extension-runtime + 307 browser + 149 GPUI tests** (last full gate 2026-12-26 — rerun before citing; counts move) and live isolated-profile checks (clean exit, crash-marker recovery, onboarding, uBlock Origin Lite DNR/cosmetic/shield popup, Extensions/Privacy toggles, launch verification). This is still an early prototype, not a daily-driver replacement — see [Known limits](#known-limits). Performance validation and production packaging (R7) are deliberately deferred. On 2026-12-18 the user directed removing Servo entirely and changing the browser to CEF; see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md).
+## Download — Tessera 0.1.0 (Windows, unsigned)
+
+**Installer:** `dist/Tessera-0.1.0-setup.exe` — per-user NSIS installer (no admin rights). Build it with `scripts/build-installer.ps1` (needs NSIS 3.x `makensis` on PATH, or set `TESSERA_MAKENSIS`). The installer is **unsigned** (no code-signing cert is configured) — Windows SmartScreen will warn; use it only if you trust the source. It installs to `%LOCALAPPDATA%\Programs\Tessera`, adds Start-menu + desktop shortcuts, and registers an uninstaller (Settings → Apps). Your profile (`%APPDATA%\Tessera`) is kept on uninstall.
+
+**Portable bundle:** also buildable from source (below) — `prototype/tessera-gpui/target/bundled-release/` (~543 MB unpacked). No admin rights needed for either path.
+
+> **Status: 0.1.0.** R0–R6 complete; post-R6 work includes the GPUI cutover, Feature Registry v2, onboarding, Privacy/Shields controls, per-Space CEF isolation, the local WebExtension host with bundled uBlock Origin Lite as the sole ad/tracker + cosmetic blocker, and an opt-in bundled Prism sidecar for accelerated public HTTPS downloads. The GPUI Kit shell and embedded CEF 158.1.1 engine are integrated and verified on Windows 11. Real history, bookmarks, downloads, permissions, session restore, Spaces with isolated CEF request contexts, split view, third-party-cookie blocking, HTTPS-first, fingerprinting reduction, pre-request tracking-parameter stripping with enforced per-site Shields layers, an enforced memory saver, a DPAPI-sealed credential vault with a Windows Hello gate, env-gated DevTools, a first-run Browser-Origin Picker, a Settings Feature Catalog and Extensions manager, Space create/rename/delete, and omnibox feature discovery ship with **22 extension-runtime + 320 browser + 149 GPUI tests** (last full gate 2026-12-27 — rerun before citing; counts move) and live isolated-profile checks (clean exit, crash-marker recovery, onboarding, uBlock Origin Lite DNR/cosmetic/shield popup, Extensions/Privacy toggles, launch verification). This is still an early (0.x) release, not a daily-driver replacement — see [Known limits](#known-limits). Performance validation remains deliberately deferred. On 2026-12-18 the user directed removing Servo entirely and changing the browser to CEF; see [Engine decision record](docs/prototype/ENGINE_COMPARISON.md).
 
 ---
 
@@ -36,11 +43,13 @@ The repository contains:
 ## Screenshots
 
 <p align="center">
-  <img src="docs/prototype/screenshots/01-newtab.png" alt="Tessera new tab page (Phase 2 capture)" width="410">
-  <img src="docs/prototype/screenshots/12-settings.png" alt="Tessera settings page (Phase 2 capture)" width="410">
+  <img src="docs/prototype/screenshots/release/01-web.png" alt="Tessera 0.1 — sidebar-first chrome rendering a web page (local fixture, opaque backdrop)" width="800">
+</p>
+<p align="center">
+  <img src="docs/prototype/screenshots/release/02-settings.png" alt="Tessera 0.1 — Settings (Appearance section, preset pills on one line)" width="800">
 </p>
 
-These are Phase 2 verification captures (2026-12); the current GPUI Zen chrome is visually different — fresh captures are a follow-up. The full Phase 2 set in [`docs/prototype/screenshots/`](docs/prototype/screenshots/) covers: new tab, local CEF interaction page (load, click, omnibox isolation, typing, wheel, reload), back/forward, new tab with omnibox, real `example.com` rendered by CEF, `Ctrl+Shift+Tab` switch, engine status page, settings, sidebar collapsed with Example Domain, and maximized window. Visual rationale: [GPUI_UI_REPLICATION.md](docs/research/GPUI_UI_REPLICATION.md) (§9.4 parity) and the GPUI design skill (`.opencode/skills/tessera-ui-design-system/SKILL.md`).
+Fresh 0.1 captures (2026-12-27, isolated profile, opaque backdrop for legibility; the default backdrop is Acrylic glass). The Phase 2 set in [`docs/prototype/screenshots/`](docs/prototype/screenshots/) is historical (egui-era chrome) and kept for the development record. Visual rationale: [GPUI_UI_REPLICATION.md](docs/research/GPUI_UI_REPLICATION.md) (§9.4 parity) and the GPUI design skill (`.opencode/skills/tessera-ui-design-system/SKILL.md`).
 
 ## Current state
 
@@ -55,7 +64,7 @@ These are Phase 2 verification captures (2026-12); the current GPUI Zen chrome i
 | Privacy engine | Ad/tracker blocking and cosmetic filtering via the bundled uBlock Origin Lite extension (DNR rules + content scripts, observable DNR block counter), third-party cookie blocking (save + send), HTTPS-first, fingerprinting reduction (JS surface narrowing), tracking-parameter stripping (pre-request in `on_before_browse` + shell submission; private/non-http(s)/Shields-exempt hosts pass through), per-host Shields overrides persisted in schema v8 (third-party cookies, referrer, WebRTC, parameter stripping), per-site permission prompts with persisted decisions | Verified live + unit tests |
 | Memory saver | Enforced lifecycle: discard idle tabs (browser closed, tab kept), auto-archive stale tabs (searchable Recently-closed), audible/pinned/split/private exemptions, activity protection | Verified live + unit tests |
 | Profile DB | `%APPDATA%\Tessera\profile.db` (SQLite, WAL, schema v8): visits + FTS5 search, bookmarks, downloads, permissions, per-site Shields overrides, session blob with rotated backups + crash marker, archive, sealed credentials. Private tabs write nothing. | Verified live (migration + kill/relaunch checks) |
-| Downloads | Progress, pause/resume/cancel, open-folder, library page, risky-type gating with explicit confirmation; Mark-of-the-Web preserved | Verified live |
+| Downloads | Progress, pause/resume/cancel, open-folder, library page, risky-type gating with explicit confirmation; Mark-of-the-Web preserved. Opt-in Prism sidecar (Settings → Privacy, off by default): eligible public HTTPS GET auto-save downloads hand off to the bundled Prism 1.4.4 helper; everything else stays on CEF | Verified live (CEF path) + unit tests (handoff contract) |
 | Credentials | DPAPI-sealed vault (per-user), Windows Hello consent gate, exact-origin matching, vault-backed HTTP auth, per-site delete / clear-all in Settings | Unit tests (incl. live DPAPI round-trip); UI fill pending (see limits) |
 | Find / Zoom / Print | Ctrl+F find bar with counts, per-tab zoom, CEF print flow | Verified live |
 | DevTools | `show_dev_tools` + CDP port 9222, both only under `TESSERA_DEVTOOLS=1` (off by default) | Unit tests (gate); live window unproven |
@@ -63,7 +72,7 @@ These are Phase 2 verification captures (2026-12); the current GPUI Zen chrome i
 | Onboarding | First-run Browser-Origin Picker and preset starting points; existence-only installed-browser detection (no profile reads or network); Skip writes nothing; existing installs migrate silently; re-runnable from Settings → Features | Verified live + unit tests |
 | Keyboard shortcuts | `Ctrl+T/W/L/B/R/,`, `Ctrl+Tab`/`Ctrl+Shift+Tab`, `Alt+Left/Right`, `F5`, `Esc`, `Ctrl+F`, `Ctrl+D` bookmark, `Ctrl+=/-/0` zoom, `Ctrl+P` print, `Ctrl+Shift+N` private tab, `F6` cycle pane, plus page-forwarded shell shortcuts | Verified live |
 
-**Not in this build:** in-page form autofill UI + save-on-submit capture (vault reaches HTTP auth only), WebAuthn/passkey authenticator, third-party Chrome/Firefox extension stores or broad extension compatibility beyond the local host's supported APIs, Widevine DRM streaming, sync/accounts, multi-window, installer/auto-update, screen-reader page tree, horizontal tab bar, per-site ads/cosmetic Shields UI beyond the uBlock Origin Lite popup, AI features (by design - never).
+**Not in this build:** in-page form autofill UI + save-on-submit capture (vault reaches HTTP auth only), WebAuthn/passkey authenticator, third-party Chrome/Firefox extension stores or broad extension compatibility beyond the local host's supported APIs, Widevine DRM streaming, sync/accounts, multi-window, auto-update, screen-reader page tree, horizontal tab bar, per-site ads/cosmetic Shields UI beyond the uBlock Origin Lite popup, AI features (by design - never). The 0.1 installer is **unsigned** (no code-signing cert configured).
 
 ## Known limits
 
@@ -86,11 +95,12 @@ Gate (last full run 2026-12-26 after Task 9; rerun before citing - counts move):
 | --- | --- |
 | `cargo fmt --check` | Passed, exit 0 (all three crates) |
 | `cargo clippy --offline --all-targets -- -D warnings` | Passed, exit 0 (all three crates) |
-| `cargo test --offline` | **tessera-extensions: 20 passed · tessera-browser: 307 passed · tessera-gpui: 149 passed**, 0 failed |
+| `cargo test --offline` | **tessera-extensions: 22 passed · tessera-browser: 320 passed · tessera-gpui: 149 passed**, 0 failed |
 | `cargo build --offline --release` | Passed (browser release, GPUI `--features sandbox` lib, and `scripts/bundle-sandbox.ps1 -Release`) |
+| `scripts/build-installer.ps1` | NSIS 3.13 produced `dist/Tessera-0.1.0-setup.exe` (227.5 MB, unsigned); silent install to a temp dir verified (sidecar + extension + uninstaller present, installed copy launches and stops cleanly) |
 | Live isolated-profile runs | Split renders + survives relaunch; force-kill leaves `clean_exit=0` and relaunch recovers the session; clean exit sets `clean_exit=1` and rotates backups; schema migrates to v8; release bundle + isolated launches exit cleanly; uBlock Origin Lite DNR blocking, cosmetic content scripts, shield popup, and Extensions/Privacy toggle status verified with clean WM_CLOSE |
 
-- **Executable:** `tessera_gpui.exe` (CEF bootstrap) + `tessera_gpui.dll` client + CEF runtime beside it (~443 MB total; gitignored — rebuild per [Building and running](#building-and-running)).
+- **Executable:** `tessera_gpui.exe` (CEF bootstrap) + `tessera_gpui.dll` client + CEF runtime beside it (~543 MB unpacked bundle incl. bundled uBlock Origin Lite and the Prism sidecar; gitignored — rebuild per [Building and running](#building-and-running), or install via the NSIS setup above).
 - **History:** Phase 2 evidence in [Development Report](docs/prototype/DEVELOPMENT_REPORT.md); R0–R6 and post-R6 evidence in git commits and `docs/prototype/CEF_HANDLER_PROBES.md`.
 
 ## How it works
@@ -151,6 +161,13 @@ powershell -File ..\..\scripts\bundle-sandbox.ps1 -Release   # defaults target t
 
 Plain (unsandboxed escape hatch): in `prototype\tessera-gpui`, `cargo build --offline --release`, then run `target\release\tessera-gpui-spike.exe`.
 
+Installer (0.1, unsigned NSIS, per-user):
+
+```powershell
+# Prereq: NSIS 3.x — winget install NSIS.NSIS  (or set $env:TESSERA_MAKENSIS)
+powershell -File scripts\build-installer.ps1   # -> dist\Tessera-0.1.0-setup.exe
+```
+
 `target/` is git-ignored; the assembled bundle lives in `prototype/tessera-gpui/target/bundled-release/` (gitignored; `libcef.dll` alone exceeds GitHub's file limit). Isolate test launches with `$env:LOCALAPPDATA=<temp dir>` so the running profile is never disturbed.
 
 ## Repository structure
@@ -203,7 +220,7 @@ R0–R6 are complete, followed by the GPUI cutover + egui retirement, anti-bloat
 | R6 | Identity & privacy depth (vault, Hello gate, cookie/HTTPS/fingerprint enforcement, per-site controls) | **Done through step 10** (WebAuthn + form-autofill UI pending) |
 | — | Post-R6 GPUI, onboarding/catalog, Spaces, Phase 6 privacy core, isolation, local extension host + bundled uBlock Origin Lite | **Done through Task 9** (uBlock Origin Lite is the sole ad/tracker + cosmetic blocker; third-party Chrome/Firefox extension stores remain unsupported) |
 | — | Performance validation (1-vs-10-tab baseline) | Deferred by owner direction |
-| R7 | Production (installer/MSIX, signing, updater, CI) | Not started |
+| R7 | Production (installer/MSIX, signing, updater, CI) | **0.1 installer done** (unsigned NSIS); signing/updater/CI pending |
 
 ## Documentation
 
@@ -225,7 +242,7 @@ Claims carry evidence labels: **Verified** (measured on real hardware by this pr
 ## Frequently asked questions
 
 **Is Tessera a working browser right now?**
-It is a working multi-feature prototype: it loads and renders web pages through CEF inside a custom Rust shell, with real storage, privacy enforcement, memory management and credentials. It is not yet a daily-driver replacement — form autofill, WebAuthn, broad third-party extension compatibility, DRM streaming, installer/updater and screen-reader support are incomplete (see [Known limits](#known-limits)).
+It is a working 0.1 release: it loads and renders web pages through CEF inside a custom Rust shell, with real storage, privacy enforcement, memory management and credentials, and installs via the unsigned NSIS setup above. It is not yet a daily-driver replacement — form autofill, WebAuthn, broad third-party extension compatibility, DRM streaming, auto-update and screen-reader support are incomplete (see [Known limits](#known-limits)).
 
 **What happens if I type a URL or search?**
 Internal `tessera://` addresses open GPUI shell pages. Web addresses, bare domains and search queries load in the active tab's CEF child window (searches open a DuckDuckGo search URL). With HTTPS-first on (default), `http://` page addresses upgrade to `https://` before loading; tracking parameters (e.g. `utm_*`, `fbclid`, `gclid`) are stripped pre-request for main-frame http(s) navigations unless the tab is private or the host has a Shields param-stripping exemption.
@@ -234,7 +251,7 @@ Internal `tessera://` addresses open GPUI shell pages. Web addresses, bare domai
 No. This build links only CEF as its web engine, chosen explicitly by the user on 2026-12-18 when Servo was removed (see the [Engine decision record](docs/prototype/ENGINE_COMPARISON.md)). Servo and WebView2 backends are gone; passing `--engine=servo` or `--engine=webview2` fails with an explicit removal error.
 
 **Can I use it as my daily browser?**
-Not yet. Storage, privacy, memory and credentials work, but tab crash isolation beyond CEF defaults, form autofill, WebAuthn, broad third-party extension compatibility, DRM, installer/updater and accessibility still need work.
+Not yet. Storage, privacy, memory and credentials work, and 0.1 installs via the unsigned NSIS setup, but tab crash isolation beyond CEF defaults, form autofill, WebAuthn, broad third-party extension compatibility, DRM, auto-update and accessibility still need work.
 
 **Are the privacy switches real?**
 Two different things share the name, so be precise: **global toggles** (ad/tracker blocking via the bundled uBlock Origin Lite extension, third-party cookies, HTTPS-first, fingerprinting, memory saver, tracking-parameter stripping) are enforced today. **Per-site Shields overrides** are persisted (schema v8) and all four engine layers (third-party cookies, referrer trimming, WebRTC relay-only, parameter stripping) are enforced from Settings → Privacy, which also reports the live blocker status. Per-site ads/cosmetic relaxation is handled in the uBlock Origin Lite popup opened from the sidebar shield icon. Settings → Extensions lists, enables/disables, removes, and installs local extensions through the extension host.
@@ -262,5 +279,6 @@ Tessera's own code and documentation are licensed under the **Apache License 2.0
 - **uBlock Origin Lite** - GNU General Public License v3, bundled unmodified as a separate extension payload under `assets/extensions/ublock-origin-lite/` (provenance and source SHA-256 in `assets/extensions/README.md`).
 - **Geist fonts** - SIL Open Font License 1.1 (`prototype/tessera-browser/assets/fonts/OFL.txt` and `LICENSE.txt` beside the TTFs).
 - **Lucide icons** (embedded SVGs) - ISC; Feather-derived icons MIT.
+- **Prism download manager (bundled sidecar)** - MIT for Prism's own code; the 0.1 bundle ships `prism.exe` + `prism-native-host.exe` (v1.4.4 portable, checksum-pinned in [`assets/prism/README.md`](assets/prism/README.md)) as a separate helper process, not linked into Tessera. Its bundled/downloaded components (yt-dlp, ffmpeg, …) keep their own licences (upstream `THIRD_PARTY.md`).
 - **Other Rust dependencies** - exact versions and licences are pinned in `Cargo.lock`; see [`NOTICE`](NOTICE) for the principal components.
 - **Research and competitor names** - cited for analysis only; trademarks belong to their respective owners.
