@@ -76,6 +76,18 @@ pub(super) fn context_menu_height(choice_count: usize) -> f32 {
     CONTEXT_MENU_PADDING * 2.0 + choice_count as f32 * CONTEXT_MENU_ROW_HEIGHT
 }
 
+/// Top non-client inset of a `WS_POPUP` popup window in logical px
+/// at 100% scale (one-sided frame GPUI reports as a ~31px strip
+/// above the panel). GPUI's `calculate_client_rect` splits the
+/// measured non-client total evenly top/bottom, but a borderless
+/// popup's whole inset is the top frame; the reported client
+/// origin therefore lands this far below the true client top and
+/// painting leaves the strip (owner screenshot 2026-12-26, bug 1).
+/// Opening the popup this far higher puts the true client top
+/// exactly on the requested point. Measured at 150% DPI
+/// (owner's display); scaled by the window's scale factor.
+const POPUP_FRAME_TOP_LOGICAL: f32 = 31.0;
+
 /// Screen-space popup bounds for the menu: the window-local
 /// placement translated by the main window's inner origin, clamped
 /// so the panel stays on the main window even when the click sits
@@ -86,12 +98,14 @@ pub(super) fn context_menu_popup_bounds(
     placement: ContextMenuPlacement,
     inner_origin: (f32, f32),
     menu_height: f32,
+    scale_factor: f32,
 ) -> Bounds<Pixels> {
     let height = menu_height.max(0.0).min(placement.max_height);
+    let frame_top = POPUP_FRAME_TOP_LOGICAL * scale_factor.max(0.01);
     Bounds::new(
         point(
             px(inner_origin.0 + placement.left),
-            px(inner_origin.1 + placement.top),
+            px(inner_origin.1 + placement.top - frame_top),
         ),
         size(px(placement.width), px(height)),
     )
@@ -274,7 +288,8 @@ impl BrowserShell {
             inner.origin.x.to_f64() as f32,
             inner.origin.y.to_f64() as f32,
         );
-        let bounds = context_menu_popup_bounds(placement, origin, menu_height);
+        let bounds =
+            context_menu_popup_bounds(placement, origin, menu_height, window.scale_factor());
         let request_id = event.request_id;
         self.context_menu_popup_request = Some(request_id);
         let shell = cx.weak_entity();
@@ -289,11 +304,6 @@ impl BrowserShell {
                     is_minimizable: false,
                     is_movable: false,
                     window_background: WindowBackgroundAppearance::Transparent,
-                    // `titlebar: None` (not Client decorations): bug 1's
-                    // strip is the default titlebar's non-client area.
-                    // With no titlebar option the platform's
-                    // `hide_title_bar` stays true (the default) and the
-                    // WM_NCCALCSIZE titlebar offset never appears.
                     ..Default::default()
                 },
                 {
