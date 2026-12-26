@@ -1063,6 +1063,10 @@ pub struct BrowserShell {
     /// Keeps the `on_app_quit` observer registered (finding B): engine
     /// shutdown runs there, before GPUI clears its windows.
     _on_app_quit_subscription: Option<Subscription>,
+    /// Keeps the main-window activation observer registered (bug 2):
+    /// losing activation (Alt-Tab) dismisses the context-menu popup
+    /// window instead of stranding it on screen.
+    _activation_subscription: Option<Subscription>,
     focus: FocusTransfer,
     /// Root focus handle: gives the shell a focused element in the
     /// `BrowserShell` key context even when no chrome widget is
@@ -1397,6 +1401,7 @@ impl BrowserShell {
             window_scale_factor: 1.0,
             _omnibox_subscription: Some(subscription),
             _on_app_quit_subscription: None,
+            _activation_subscription: None,
             focus: FocusTransfer::new(),
             root_focus: Some(cx.focus_handle()),
             parent_hwnd: None,
@@ -1491,6 +1496,7 @@ impl BrowserShell {
             window_scale_factor: 1.0,
             _omnibox_subscription: None,
             _on_app_quit_subscription: None,
+            _activation_subscription: None,
             focus: FocusTransfer::new(),
             root_focus: None,
             parent_hwnd: None,
@@ -2365,6 +2371,16 @@ impl BrowserShell {
             shell.shutdown_engine();
             std::future::ready(())
         }));
+        // Bug 2: Alt-Tab (or any main-window deactivation) must not
+        // strand the context-menu popup window on screen. Dismiss
+        // the menu (answering its CEF callback) whenever the main
+        // window loses OS activation while a menu is visible.
+        self._activation_subscription =
+            Some(cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.dismiss_context_menu(window, cx);
+                }
+            }));
         Ok(())
     }
 

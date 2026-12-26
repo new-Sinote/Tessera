@@ -270,14 +270,11 @@ impl BrowserShell {
             .map(|choice| self.context_menu_label(&event, *choice))
             .collect();
         let inner = window.inner_window_bounds().get_bounds();
-        let bounds = context_menu_popup_bounds(
-            placement,
-            (
-                inner.origin.x.to_f64() as f32,
-                inner.origin.y.to_f64() as f32,
-            ),
-            menu_height,
+        let origin = (
+            inner.origin.x.to_f64() as f32,
+            inner.origin.y.to_f64() as f32,
         );
+        let bounds = context_menu_popup_bounds(placement, origin, menu_height);
         let request_id = event.request_id;
         self.context_menu_popup_request = Some(request_id);
         let shell = cx.weak_entity();
@@ -292,7 +289,11 @@ impl BrowserShell {
                     is_minimizable: false,
                     is_movable: false,
                     window_background: WindowBackgroundAppearance::Transparent,
-                    window_decorations: Some(gpui_kit::WindowDecorations::Client),
+                    // `titlebar: None` (not Client decorations): bug 1's
+                    // strip is the default titlebar's non-client area.
+                    // With no titlebar option the platform's
+                    // `hide_title_bar` stays true (the default) and the
+                    // WM_NCCALCSIZE titlebar offset never appears.
                     ..Default::default()
                 },
                 {
@@ -414,9 +415,10 @@ impl ContextMenuPopupView {
 impl Render for ContextMenuPopupView {
     fn render(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl gpui_kit::IntoElement {
+        let _ = window;
         let theme = cx.theme();
         let rows_max_height = (self.max_height - CONTEXT_MENU_PADDING * 2.0).max(0.0);
         let mut rows = v_flex()
@@ -454,7 +456,8 @@ impl Render for ContextMenuPopupView {
             .id("context-menu-panel")
             .absolute()
             .inset_0()
-            .w(px(CONTEXT_MENU_WIDTH))
+            .w_full()
+            .h_full()
             .max_h(px(self.max_height))
             .items_stretch()
             .p(px(CONTEXT_MENU_PADDING))
@@ -479,8 +482,8 @@ impl Render for ContextMenuPopupView {
             .child(rows);
         let layer = div()
             .id("context-menu-layer")
-            .absolute()
-            .inset_0()
+            .size_full()
+            .relative()
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
