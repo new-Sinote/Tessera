@@ -114,7 +114,7 @@ impl BrowserShell {
         let foreground = theme.foreground;
         let muted = theme.muted_foreground;
         let current_preset = tessera_browser::core::settings::preset_matching(&self.settings);
-        let mut presets = h_flex().items_center().gap_2();
+        let mut presets = h_flex().items_center().gap_2().flex_wrap().w_full();
         for preset in Preset::all() {
             let active = current_preset == Some(preset);
             presets = presets.child(
@@ -689,7 +689,7 @@ impl BrowserShell {
         }
         // V2 preset starting points (flag-blind matching pill).
         let current_v2 = tessera_browser::core::settings::feature_preset_matching(&self.settings);
-        let mut preset_row = h_flex().items_center().gap_2().flex_wrap();
+        let mut preset_row = h_flex().items_center().gap_2().flex_wrap().w_full();
         for preset in FeaturePreset::ALL {
             let active = current_v2 == Some(preset);
             preset_row = preset_row.child(
@@ -1134,7 +1134,7 @@ impl BrowserShell {
         let theme = cx.theme();
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        let mut links = h_flex().items_center().gap_2().flex_wrap();
+        let mut links = h_flex().items_center().gap_2().flex_wrap().w_full();
         if self.session.default_area_enabled() {
             links = links.child(
                 div()
