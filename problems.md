@@ -7,7 +7,23 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 
 ---
 
-## 2026-12-25 — Clicking the search bar instantly shows `tessera://newtab` (owner report)
+## 2026-12-26 - Drag-drop extension install deferred (Task 8)
+
+### Settings → Extensions install is file/folder picker only
+- **Status:** open (deferred, not blocking)
+- **Found:** Task 8 implementation (2026-12-26).
+- **Gap:** The Extensions panel installs packaged extension files
+  (`.crx`/`.xpi`/`.zip`) and unpacked folders through native
+  file/folder pickers. Dragging a file or folder onto the window does
+  not install an extension yet.
+- **Why deferred:** the existing window drop path is wired to tab drag
+  reordering (`shell/sidebar.rs`), and extending it safely needs a
+  separate external-file-drop handler in the GPUI root plus CEF
+  child-window drop routing, which is beyond the trivial panel slice.
+- **Follow-up:** add a dedicated extension-drop target when external
+  file drop lands; keep tab reorder untouched.
+
+## 2026-12-25 - Clicking the search bar instantly shows `tessera://newtab` (owner report)
 
 ### Search-bar click instantly displays `tessera://newtab`; no Zen-style centered search
 - **Status:** fixed (2026-12-25)

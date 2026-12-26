@@ -117,7 +117,6 @@ pub(super) fn extension_resources(
 
 /// Run `f` with the host locked. Used by Task 6+ engine seams
 /// (install/enable/popup) that need host + ops together.
-#[allow(dead_code)]
 pub(super) fn with_host<R>(
     state: &Arc<CefState>,
     ops: &mut CefOps,
@@ -126,6 +125,38 @@ pub(super) fn with_host<R>(
     let handle = ensure_host(state);
     let mut guard = crate::engine::cef_state::lock(&handle);
     f(&mut guard, ops)
+}
+
+/// Engine seam (Task 8): install or update an extension from a
+/// packaged file or unpacked folder. Runs on the calling thread; ops
+/// posts browser work to the CEF UI thread.
+pub(crate) fn install_extension(
+    state: &Arc<CefState>,
+    ops: &mut CefOps,
+    path: &std::path::Path,
+) -> Result<ExtKey, String> {
+    with_host(state, ops, |host, ops| host.install(path, ops))
+}
+
+/// Engine seam (Task 8): enable or disable one installed extension
+/// (suspends/resumes DNR rules and content scripts in the host).
+pub(crate) fn set_extension_enabled(
+    state: &Arc<CefState>,
+    ops: &mut CefOps,
+    key: ExtKey,
+    enabled: bool,
+) {
+    with_host(state, ops, |host, ops| host.set_enabled(key, enabled, ops));
+}
+
+/// Engine seam (Task 8): uninstall one extension, stopping it and
+/// deleting its files and stored data.
+pub(crate) fn uninstall_extension(
+    state: &Arc<CefState>,
+    ops: &mut CefOps,
+    key: ExtKey,
+) -> Result<(), String> {
+    with_host(state, ops, |host, ops| host.uninstall(key, ops))
 }
 
 /// Injection timing bucket for a content-script bundle.
@@ -775,6 +806,9 @@ pub(super) fn evaluate_dnr(
     }
     if decision == DnrDecision::Block {
         DNR_BLOCKED_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if super::request::request_probe_enabled() {
+            eprintln!("REQUEST_PROBE dnr_blocked url={url_str}");
+        }
     }
     decision
 }

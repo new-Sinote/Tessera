@@ -768,6 +768,27 @@ impl Engine {
         self.inner.extensions_installed()
     }
 
+    /// Install or update an extension from a file or unpacked folder.
+    pub fn install_extension(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<tessera_extensions::host::ExtKey, String> {
+        self.inner.install_extension(path)
+    }
+
+    /// Enable or disable one installed extension.
+    pub fn set_extension_enabled(&mut self, key: tessera_extensions::host::ExtKey, enabled: bool) {
+        self.inner.set_extension_enabled(key, enabled)
+    }
+
+    /// Uninstall one installed extension and its stored data.
+    pub fn uninstall_extension(
+        &mut self,
+        key: tessera_extensions::host::ExtKey,
+    ) -> Result<(), String> {
+        self.inner.uninstall_extension(key)
+    }
+
     /// Open the first enabled extension's action popup (Task 7).
     /// Returns false honestly when none is available.
     pub fn open_extension_popup(&mut self) -> bool {

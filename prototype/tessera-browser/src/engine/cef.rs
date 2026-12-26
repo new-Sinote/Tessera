@@ -1823,6 +1823,33 @@ impl CefEngine {
         extensions::extensions_installed(&self.state)
     }
 
+    /// Install or update an extension from a file or unpacked folder
+    /// (Task 8 panel seam). Runs on the calling thread under the host
+    /// lock; ops posts any browser work to the CEF UI thread.
+    pub fn install_extension(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<tessera_extensions::host::ExtKey, String> {
+        let mut ops = extensions::CefOps::new(Arc::clone(&self.state), self.waker.clone());
+        extensions::install_extension(&self.state, &mut ops, path)
+    }
+
+    /// Enable or disable one installed extension (Task 8 panel seam).
+    pub fn set_extension_enabled(&mut self, key: tessera_extensions::host::ExtKey, enabled: bool) {
+        let mut ops = extensions::CefOps::new(Arc::clone(&self.state), self.waker.clone());
+        extensions::set_extension_enabled(&self.state, &mut ops, key, enabled);
+    }
+
+    /// Uninstall one installed extension, stopping it and deleting its
+    /// files and stored data (Task 8 panel seam).
+    pub fn uninstall_extension(
+        &mut self,
+        key: tessera_extensions::host::ExtKey,
+    ) -> Result<(), String> {
+        let mut ops = extensions::CefOps::new(Arc::clone(&self.state), self.waker.clone());
+        extensions::uninstall_extension(&self.state, &mut ops, key)
+    }
+
     /// Open the first enabled extension's action popup (Task 7).
     /// Runs host dispatch on the calling thread under the host lock —
     /// the shell calls this from GPUI (not a CEF handler), so ops

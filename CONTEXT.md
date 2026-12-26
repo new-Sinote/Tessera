@@ -193,7 +193,13 @@ Build a calm, fast, private Windows desktop browser in Rust:
 - Feature Catalog exposes the registry-backed features with honest badges for
   unavailable items. Unimplemented features are not presented as working
   toggles.
-- The Extensions page honestly reports that no extension runtime exists.
+- Settings → Extensions lists installed extensions from the local
+  WebExtension host (name, version, icon, enabled state, active DNR rule
+  count) with enable/disable, remove, and install from file (.crx/.xpi/.zip)
+  or unpacked folder. Disabling an extension suspends its rules immediately
+  and stops injecting its content scripts on subsequent page loads; the panel
+  shows honest enabled/disabled status.
+  Drag-drop install is deferred (see `problems.md`).
 
 ### Not built / not wired yet
 
@@ -214,7 +220,7 @@ Build a calm, fast, private Windows desktop browser in Rust:
   bridge in this binding; no scriptlet execution surface) — the
   Shields copy says the layer is host-rules only.
 - Horizontal tab bar and Glance/peek.
-- In-page autofill UI/capture, WebAuthn/passkeys, extensions, Widevine,
+- In-page autofill UI/capture, WebAuthn/passkeys, Widevine,
   multi-window, installer/updater, screen-reader page tree, and AI features.
 
 ## Architecture map
@@ -345,7 +351,8 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
 - Developer tools are environment-gated and the live DevTools window is
   unproven because the CEF distribution lacks `devtools_resources.pak`;
   there is no CDP test client.
-- WebAuthn/passkeys and extensions are blocked by the pinned CEF surface.
+- WebAuthn/passkeys are blocked by the pinned CEF surface; extensions run
+  through Tessera's local WebExtension host (manage in Settings → Extensions).
 - In-page autofill UI/capture is incomplete; vault support reaches HTTP auth.
 - Native CEF child HWNDs sit above GPUI-drawn content, so shell overlays
   cannot cover web pages. Dialogs hide the child while open.

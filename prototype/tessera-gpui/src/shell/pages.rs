@@ -1,6 +1,8 @@
 //! GPUI-rendered internal pages (settings, new tab, history, bookmarks,
 //! downloads, engine, privacy/sign-ins) and the page-area host.
 
+use std::path::PathBuf;
+
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -9,16 +11,99 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled,
+    Styled, Window,
 };
 use tessera_browser::core::settings::{
     feature_enabled, Density, FeatureClass, FeaturePreset, MemorySaverMode, Preset,
 };
 use tessera_browser::engine::Engine;
+use tessera_browser::extensions::host::{ExtKey, ExtSummary};
 
 use super::{
     download_label, permission_rows_for, shell_strings_for, BrowserShell, SettingsSection,
 };
+
+/// One row in Settings → Extensions, derived from a host summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExtensionRow {
+    pub key: ExtKey,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub icon: Option<PathBuf>,
+    pub description: String,
+    pub warnings: Vec<String>,
+    pub status_text: &'static str,
+    pub toggle_text: &'static str,
+    pub rules_text: String,
+}
+
+/// Maps host summaries to honest panel rows: status/toggle text and
+/// rule count (disabled extensions say blocking is off).
+pub(super) fn extension_rows(summaries: &[ExtSummary]) -> Vec<ExtensionRow> {
+    summaries
+        .iter()
+        .map(|summary| ExtensionRow {
+            key: summary.key,
+            name: summary.name.clone(),
+            version: summary.version.clone(),
+            enabled: summary.enabled,
+            icon: summary.icon.clone(),
+            description: summary.description.clone(),
+            warnings: summary.warnings.clone(),
+            status_text: if summary.enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            toggle_text: if summary.enabled { "Disable" } else { "Enable" },
+            rules_text: if summary.enabled {
+                format!("{} active rules", summary.rule_count)
+            } else {
+                "Blocking off (disabled)".to_owned()
+            },
+        })
+        .collect()
+}
+
+/// Engine/Extensions status line from extension-host state. Pure.
+pub(super) fn extension_host_status(summaries: &[ExtSummary], dnr_blocked: u64) -> String {
+    if summaries.is_empty() {
+        return "Extension host: none installed".to_owned();
+    }
+    let listed = summaries
+        .iter()
+        .map(|summary| {
+            format!(
+                "{} {} ({})",
+                summary.name,
+                summary.version,
+                if summary.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Extension host: {listed} · DNR blocks this session: {dnr_blocked}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtensionInstallSource {
+    File,
+    Folder,
+}
+
+impl ExtensionInstallSource {
+    fn prompt(self) -> &'static str {
+        match self {
+            Self::File => "Install extension file",
+            Self::Folder => "Install unpacked extension folder",
+        }
+    }
+}
 
 impl BrowserShell {
     /// GPUI settings page: section nav (left), preset row, and the
@@ -139,35 +224,31 @@ impl BrowserShell {
                             .child("Appearance"),
                     )
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child("Density:")
-                            .child(
-                                div()
-                                    .id("density-toggle")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme.sidebar_accent))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.settings.appearance.density =
-                                            match this.settings.appearance.density {
-                                                Density::Comfortable => Density::Compact,
-                                                Density::Compact => Density::Comfortable,
-                                            };
-                                        this.settings.sanitize();
-                                        this.persist_settings();
-                                        cx.notify();
-                                    }))
-                                    .child(match density {
-                                        Density::Comfortable => "Comfortable",
-                                        Density::Compact => "Compact",
-                                    }),
-                            ),
+                        h_flex().items_center().gap_2().child("Density:").child(
+                            div()
+                                .id("density-toggle")
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.settings.appearance.density =
+                                        match this.settings.appearance.density {
+                                            Density::Comfortable => Density::Compact,
+                                            Density::Compact => Density::Comfortable,
+                                        };
+                                    this.settings.sanitize();
+                                    this.persist_settings();
+                                    cx.notify();
+                                }))
+                                .child(match density {
+                                    Density::Comfortable => "Comfortable",
+                                    Density::Compact => "Compact",
+                                }),
+                        ),
                     )
                     .child(
                         h_flex()
@@ -288,15 +369,14 @@ impl BrowserShell {
                                 .cursor_pointer()
                                 .hover(|style| style.bg(theme.sidebar_accent))
                                 .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.settings.performance.memory_saver = match this
-                                        .settings
-                                        .performance
-                                        .memory_saver
-                                    {
-                                        MemorySaverMode::Relaxed => MemorySaverMode::Balanced,
-                                        MemorySaverMode::Balanced => MemorySaverMode::Aggressive,
-                                        MemorySaverMode::Aggressive => MemorySaverMode::Relaxed,
-                                    };
+                                    this.settings.performance.memory_saver =
+                                        match this.settings.performance.memory_saver {
+                                            MemorySaverMode::Relaxed => MemorySaverMode::Balanced,
+                                            MemorySaverMode::Balanced => {
+                                                MemorySaverMode::Aggressive
+                                            }
+                                            MemorySaverMode::Aggressive => MemorySaverMode::Relaxed,
+                                        };
                                     this.settings.sanitize();
                                     this.persist_settings();
                                     cx.notify();
@@ -342,14 +422,12 @@ impl BrowserShell {
                 .child(self.settings_reset_button(cx))
                 .into_any_element(),
             SettingsSection::Privacy => {
-                let mut body = v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Privacy"),
-                    );
+                let mut body = v_flex().gap_2().child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Privacy"),
+                );
                 for (id, label, on) in [
                     (
                         "privacy-ads",
@@ -394,12 +472,8 @@ impl BrowserShell {
                                                     !this.settings.privacy.block_ads_trackers
                                             }
                                             "privacy-cookies" => {
-                                                this.settings
-                                                    .privacy
-                                                    .block_third_party_cookies = !this
-                                                    .settings
-                                                    .privacy
-                                                    .block_third_party_cookies
+                                                this.settings.privacy.block_third_party_cookies =
+                                                    !this.settings.privacy.block_third_party_cookies
                                             }
                                             "privacy-https" => {
                                                 this.settings.privacy.https_first =
@@ -472,44 +546,47 @@ impl BrowserShell {
             }
             SettingsSection::Features => self.render_feature_catalog(cx).into_any_element(),
             SettingsSection::Spaces => self.render_spaces_settings(cx).into_any_element(),
-            SettingsSection::Extensions => v_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(16.0))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child("Extensions"),
-                )
-                .child(div().child(
-                    "Not implemented — Tessera has no extension runtime. The pinned CEF exposes no loading API (G4 §4).",
-                ))
-                .into_any_element(),
-            SettingsSection::Engine => v_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(16.0))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child("Engine"),
-                )
-                .child(div().child(format!(
-                    "CEF 158.1.1 · DevTools {} · GPU {}",
-                    if self
-                        .engine
-                        .as_ref()
-                        .is_some_and(|e| e.devtools_enabled())
-                    {
-                        "on (TESSERA_DEVTOOLS=1)"
-                    } else {
-                        "off"
-                    },
-                    if std::env::var("TESSERA_DISABLE_GPU").is_ok() {
-                        "off"
-                    } else {
-                        "on"
-                    }
-                )))
-                .into_any_element(),
+            SettingsSection::Extensions => self.render_extensions_panel(cx).into_any_element(),
+            SettingsSection::Engine => {
+                let summaries = self
+                    .engine
+                    .as_ref()
+                    .map(|e| e.extension_summaries())
+                    .unwrap_or_default();
+                let blocked = self
+                    .engine
+                    .as_ref()
+                    .map(|e| e.dnr_blocked_count())
+                    .unwrap_or(0);
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Engine"),
+                    )
+                    .child(div().child(format!(
+                        "CEF 158.1.1 · DevTools {} · GPU {}",
+                        if self.engine.as_ref().is_some_and(|e| e.devtools_enabled()) {
+                            "on (TESSERA_DEVTOOLS=1)"
+                        } else {
+                            "off"
+                        },
+                        if std::env::var("TESSERA_DISABLE_GPU").is_ok() {
+                            "off"
+                        } else {
+                            "on"
+                        }
+                    )))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(extension_host_status(&summaries, blocked)),
+                    )
+                    .into_any_element()
+            }
             SettingsSection::About => v_flex()
                 .gap_2()
                 .child(
@@ -1363,6 +1440,289 @@ impl BrowserShell {
         body.into_any_element()
     }
 
+    /// Settings -> Extensions: real installed-extension list from the
+    /// host summaries (icon, name, version, enabled state, active rule
+    /// count), with enable/disable, remove, and install from file or
+    /// unpacked folder.
+    fn render_extensions_panel(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let summaries = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.extension_summaries())
+            .unwrap_or_default();
+        let dnr_blocked = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.dnr_blocked_count())
+            .unwrap_or(0);
+        let engine_available = self.engine.is_some();
+        let rows = extension_rows(&summaries);
+        let mut body = v_flex()
+            .id("extensions-settings-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Extensions"),
+            )
+            .child(div().text_size(px(12.0)).text_color(muted).child(
+                "Installed extensions run in Tessera's local extension host. \
+                 Disabling an extension suspends its blocking rules immediately and \
+                 stops injecting its content scripts on subsequent page loads.",
+            ));
+        if !engine_available {
+            return body
+                .child(div().text_size(px(12.0)).text_color(muted).child(
+                    "Extension host unavailable (engine not wired). Install, enable, and remove are disabled.",
+                ))
+                .into_any_element();
+        }
+        body = body
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(extension_host_status(&summaries, dnr_blocked)),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("extensions-install-file")
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.prompt_install_extension(
+                                    ExtensionInstallSource::File,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Install from file..."),
+                    )
+                    .child(
+                        div()
+                            .id("extensions-install-folder")
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.sidebar_accent))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.prompt_install_extension(
+                                    ExtensionInstallSource::Folder,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Install from folder..."),
+                    ),
+            );
+        if rows.is_empty() {
+            body = body.child(div().text_size(px(12.0)).text_color(muted).child(
+                "No extensions installed. Install a packaged extension file (.crx, .xpi, .zip) or an unpacked folder.",
+            ));
+        }
+        for row in rows {
+            let mut card = v_flex()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .rounded(px(crate::theme::RADIUS_PANEL))
+                .border_1()
+                .border_color(theme.border);
+            let mut header = h_flex().items_center().gap_2();
+            if let Some(icon) = row.icon.clone() {
+                header = header.child(gpui_kit::img(icon).size(px(24.0)).rounded(px(4.0)));
+            }
+            let heading = if row.version.trim().is_empty() {
+                row.name.clone()
+            } else {
+                format!("{} {}", row.name, row.version)
+            };
+            let mut title = v_flex().flex_1().min_w_0().gap_1().child(
+                div()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(heading),
+            );
+            if !row.description.trim().is_empty() {
+                title = title.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(muted)
+                        .child(row.description.clone()),
+                );
+            }
+            header = header.child(title);
+            let key = row.key;
+            let enabled = row.enabled;
+            let toggle_name = row.name.clone();
+            let remove_name = row.name.clone();
+            header = header
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(muted)
+                        .child(row.status_text),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(muted)
+                        .child(row.rules_text.clone()),
+                )
+                .child(
+                    div()
+                        .id(format!("extensions-toggle-{}", key.0))
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.set_extension_enabled(key, !enabled, &toggle_name);
+                            cx.notify();
+                        }))
+                        .child(row.toggle_text),
+                )
+                .child(
+                    div()
+                        .id(format!("extensions-remove-{}", key.0))
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.uninstall_extension(key, &remove_name);
+                            cx.notify();
+                        }))
+                        .child("Remove"),
+                );
+            card = card.child(header);
+            for warning in &row.warnings {
+                card = card.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(muted)
+                        .child(format!("Warning: {warning}")),
+                );
+            }
+            body = body.child(card);
+        }
+        body.into_any_element()
+    }
+
+    fn prompt_install_extension(
+        &mut self,
+        source: ExtensionInstallSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let options = gpui_kit::PathPromptOptions {
+            files: source == ExtensionInstallSource::File,
+            directories: source == ExtensionInstallSource::Folder,
+            multiple: false,
+            prompt: Some(source.prompt().into()),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                for path in paths {
+                    let _ = this.update_in(cx, |shell, _window, cx| {
+                        shell.install_extension_from_path(&path);
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                let _ = this.update_in(cx, |shell, _window, cx| {
+                    shell.show_toast(format!("Extension picker failed: {err}"));
+                    cx.notify();
+                });
+            }
+            Err(_) => {
+                let _ = this.update_in(cx, |shell, _window, cx| {
+                    shell.show_toast("Extension picker closed unexpectedly".to_owned());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_extension_enabled(&mut self, key: ExtKey, enabled: bool, name: &str) {
+        let Some(engine) = self.engine.as_mut() else {
+            self.show_toast("Extension host unavailable".to_owned());
+            return;
+        };
+        engine.set_extension_enabled(key, enabled);
+        self.show_toast(format!(
+            "{name} {}",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+    }
+
+    fn uninstall_extension(&mut self, key: ExtKey, name: &str) {
+        let result = match self.engine.as_mut() {
+            Some(engine) => engine.uninstall_extension(key),
+            None => Err("extension host unavailable".to_owned()),
+        };
+        match result {
+            Ok(()) => self.show_toast(format!("Removed extension: {name}")),
+            Err(err) => self.show_toast(format!("Could not remove extension: {err}")),
+        }
+    }
+
+    pub(super) fn install_extension_from_path(&mut self, path: &std::path::Path) {
+        let result = match self.engine.as_mut() {
+            Some(engine) => engine.install_extension(path),
+            None => Err("extension host unavailable".to_owned()),
+        };
+        match result {
+            Ok(key) => {
+                let name = self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| {
+                        engine
+                            .extension_summaries()
+                            .into_iter()
+                            .find(|summary| summary.key == key)
+                            .map(|summary| summary.name)
+                    })
+                    .unwrap_or_else(|| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("extension")
+                            .to_owned()
+                    });
+                self.show_toast(format!("Installed extension: {name}"));
+            }
+            Err(err) => self.show_toast(format!("Could not install extension: {err}")),
+        }
+    }
+
     /// Engine diagnostics (G): pinned CEF/Chromium version + age,
     /// sandbox/GPU state, active preset + enabled-feature count,
     /// the closed network inventory, and honest absent-feature
@@ -1443,13 +1803,30 @@ impl BrowserShell {
                 endpoint.title, endpoint.target, endpoint.cadence, state
             )));
         }
-        body = body.child(
-            div()
-                .pt_2()
-                .text_size(px(12.0))
-                .text_color(muted)
-                .child("Safe Browsing: none (G5) · Crash dumps: local only (S8) · Tor onion routing: not included · Widevine: not included · WebAuthn/extensions: blocked by pinned CEF 158"),
-        );
+        let summaries = self
+            .engine
+            .as_ref()
+            .map(|e| e.extension_summaries())
+            .unwrap_or_default();
+        let dnr_blocked = self
+            .engine
+            .as_ref()
+            .map(|e| e.dnr_blocked_count())
+            .unwrap_or(0);
+        body = body
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(extension_host_status(&summaries, dnr_blocked)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child("Safe Browsing: none (G5) · Crash dumps: local only (S8) · Tor onion routing: not included · Widevine: not included · WebAuthn: blocked by pinned CEF 158"),
+            );
         body.into_any_element()
     }
 
@@ -1917,5 +2294,85 @@ impl BrowserShell {
                         }
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extension_host_status, extension_rows};
+    use std::path::PathBuf;
+    use tessera_browser::extensions::host::{ExtKey, ExtSummary};
+
+    fn summary(key: u32, name: &str, enabled: bool, rule_count: usize) -> ExtSummary {
+        ExtSummary {
+            key: ExtKey(key),
+            id: format!("{}@example", name.to_lowercase()),
+            name: name.to_owned(),
+            version: "1.67.0".to_owned(),
+            description: format!("{name} description"),
+            enabled,
+            icon: (key == 1).then(|| PathBuf::from(r"C:\icons\ublock.png")),
+            has_options: false,
+            warnings: Vec::new(),
+            rule_count,
+        }
+    }
+
+    #[test]
+    fn extension_rows_report_honest_enabled_state_and_rules() {
+        let rows = extension_rows(&[
+            summary(1, "uBlock Origin Lite", true, 12345),
+            summary(2, "Sample", false, 0),
+        ]);
+        assert_eq!(rows.len(), 2, "one row per host summary");
+        assert_eq!(rows[0].name, "uBlock Origin Lite");
+        assert_eq!(rows[0].version, "1.67.0");
+        assert!(rows[0].enabled);
+        assert_eq!(rows[0].status_text, "Enabled");
+        assert_eq!(rows[0].toggle_text, "Disable");
+        assert_eq!(rows[0].rules_text, "12345 active rules");
+        assert_eq!(rows[0].icon, Some(PathBuf::from(r"C:\icons\ublock.png")));
+        assert!(!rows[1].enabled);
+        assert_eq!(rows[1].status_text, "Disabled");
+        assert_eq!(rows[1].toggle_text, "Enable");
+        assert!(
+            rows[1].rules_text.contains("disabled"),
+            "disabled extension must not look like it is still blocking: {}",
+            rows[1].rules_text
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !row.status_text.contains("Not implemented")),
+            "real host rows must not carry placeholder badges"
+        );
+    }
+
+    #[test]
+    fn extension_host_status_is_honest_and_omits_blocked_copy() {
+        let empty = extension_host_status(&[], 0);
+        assert!(empty.contains("none installed"), "{empty}");
+        assert!(!empty.contains("blocked"), "{empty}");
+        let status = extension_host_status(
+            &[
+                summary(1, "uBlock Origin Lite", true, 10),
+                summary(2, "Sample", false, 0),
+            ],
+            42,
+        );
+        assert!(
+            status.contains("uBlock Origin Lite 1.67.0 (enabled)"),
+            "{status}"
+        );
+        assert!(status.contains("Sample 1.67.0 (disabled)"), "{status}");
+        assert!(status.contains("42"), "{status}");
+        let pages = include_str!("pages.rs");
+        assert!(
+            !pages.contains(concat!("Tessera has no extension ", "runtime")),
+            "placeholder Extensions copy must be removed"
+        );
+        assert!(
+            !pages.contains(concat!("Not implemented — Tessera has no ", "extension")),
+            "placeholder Extensions copy must be removed"
+        );
     }
 }
