@@ -2421,6 +2421,49 @@ impl BrowserShell {
                     self.sync_engine_host_focus();
                 }
             }
+            UserEvent::OpenExtensionTab {
+                tab_id,
+                opener_tab_id,
+                url,
+                activate,
+                pinned,
+                private,
+            } => {
+                let was_editing = self.omnibox_editing;
+                self.session.open_extension_tab(
+                    tab_id,
+                    opener_tab_id,
+                    url,
+                    activate,
+                    private,
+                    pinned,
+                );
+                if private {
+                    if let Some(engine) = &mut self.engine {
+                        engine.set_tab_private(tab_id);
+                    }
+                }
+                if activate {
+                    if was_editing {
+                        self.leave_omnibox(window, cx);
+                    }
+                    // The extension popup (uBO Lite gear -> dashboard)
+                    // hands off to the new tab: hide the native popup
+                    // child and let the new page take keyboard focus on
+                    // reconcile instead of restoring shell focus.
+                    if self.ext_popup_open {
+                        self.ext_popup_open = false;
+                        if let Some(engine) = &mut self.engine {
+                            engine.close_extension_popup();
+                        }
+                    }
+                }
+                self.reconcile_engine();
+                if activate {
+                    self.sync_omnibox_to_active_tab(window, cx);
+                    self.sync_engine_host_focus();
+                }
+            }
             UserEvent::PageClosedTab(tab_id) => {
                 let was_editing = self.omnibox_editing;
                 self.session.close_tab_by_id(tab_id);

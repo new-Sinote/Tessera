@@ -1064,6 +1064,35 @@ impl Session {
         activate: bool,
         private: bool,
     ) {
+        self.adopt_engine_tab(id, opener_tab_id, url, activate, private, false);
+    }
+
+    /// Adopts an extension-created tab (`tabs.create` /
+    /// `runtime.openOptionsPage`) in the opener tab's area. `id` was
+    /// allocated engine-side (see `allocate_tab_id`); duplicate ids are
+    /// ignored. Only foreground requests select the new tab and
+    /// `pinned` is honored as requested.
+    pub fn open_extension_tab(
+        &mut self,
+        id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+        private: bool,
+        pinned: bool,
+    ) {
+        self.adopt_engine_tab(id, opener_tab_id, url, activate, private, pinned);
+    }
+
+    fn adopt_engine_tab(
+        &mut self,
+        id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+        private: bool,
+        pinned: bool,
+    ) {
         if self.tab_by_id(id).is_some() {
             return;
         }
@@ -1073,6 +1102,7 @@ impl Session {
         let engine_name = self.engine_name;
         let mut tab = Tab::new(id, url, engine_name);
         tab.private = private;
+        tab.pinned = pinned;
         let len = {
             let Some(tabs) = self.area_tabs_mut(area) else {
                 return;
@@ -3529,6 +3559,64 @@ mod tests {
             false,
         );
         assert_eq!(session.default_tabs.len(), 2);
+    }
+
+    #[test]
+    fn extension_tab_adopts_with_flags_and_ignores_duplicates() {
+        let mut session = Session::starter();
+        let research_area = session.create_space("Research").expect("creates");
+        let opener_id = session.spaces[0].tabs[0].id;
+        let tab_id = allocate_tab_id();
+        session.open_extension_tab(
+            tab_id,
+            opener_id,
+            "tessera-extension://0123456789abcdef0123456789abcdef/dashboard.html".to_owned(),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(session.active_space, research_area);
+        let tab = session.spaces[0]
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .expect("extension tab adopted");
+        assert!(tab.private);
+        assert!(tab.pinned);
+        assert_eq!(
+            tab.url,
+            "tessera-extension://0123456789abcdef0123456789abcdef/dashboard.html"
+        );
+        assert_eq!(session.spaces[0].active_tab, 1);
+        // Duplicate adoption is ignored.
+        session.open_extension_tab(
+            tab_id,
+            opener_id,
+            "https://example.com/other".to_owned(),
+            true,
+            false,
+            false,
+        );
+        assert_eq!(session.spaces[0].tabs.len(), 2);
+        // Background extension tabs do not steal activation.
+        let background_id = allocate_tab_id();
+        session.switch_space(0);
+        session.open_extension_tab(
+            background_id,
+            opener_id,
+            "https://example.com/bg".to_owned(),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(session.active_space, 0);
+        let background = session.spaces[0]
+            .tabs
+            .iter()
+            .find(|tab| tab.id == background_id)
+            .expect("background extension tab adopted");
+        assert!(!background.private);
+        assert!(!background.pinned);
     }
 
     #[test]

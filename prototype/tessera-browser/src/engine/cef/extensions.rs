@@ -305,6 +305,19 @@ pub(crate) struct CefOps {
     pub parent_hwnd: isize,
 }
 
+/// URL policy for tabs an extension creates (`tabs.create`,
+/// `runtime.openOptionsPage`, `windows.create`): http(s)/about pages
+/// and well-formed extension pages only. Everything else fails closed.
+pub(super) fn extension_created_tab_url(raw: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let allowed = match parsed.scheme() {
+        "http" | "https" | "about" => true,
+        "tessera-extension" => parsed.host_str().is_some_and(extension_scheme_host_allowed),
+        _ => false,
+    };
+    allowed.then_some(parsed)
+}
+
 impl CefOps {
     pub(super) fn new(state: Arc<CefState>, waker: UiWaker) -> Self {
         let parent_hwnd = state.parent_hwnd.load(std::sync::atomic::Ordering::Acquire);
@@ -325,8 +338,47 @@ impl BrowserOps for CefOps {
         self.tab_infos()
     }
 
-    fn create_tab(&mut self, _url: &str, _active: bool, _pinned: bool) -> Result<TabInfo, String> {
-        Err("extension tab creation is deferred to the popup slice".to_owned())
+    fn create_tab(&mut self, url: &str, active: bool, pinned: bool) -> Result<TabInfo, String> {
+        let parsed =
+            extension_created_tab_url(url).ok_or_else(|| "Unsupported tab URL".to_owned())?;
+        let tabs = self.tab_infos();
+        let opener = tabs.iter().find(|tab| tab.active).or_else(|| tabs.first());
+        let opener_tab_id = opener
+            .and_then(|tab| u64::try_from(tab.id).ok())
+            .unwrap_or(0);
+        let private = opener.is_some_and(|tab| tab.incognito);
+        let index = i64::try_from(tabs.len()).map_err(|_| "Tab index overflow".to_owned())?;
+        let tab_id = crate::core::allocate_tab_id();
+        let normalized = parsed.to_string();
+        if !self.waker.open_extension_tab(
+            tab_id,
+            opener_tab_id,
+            normalized.clone(),
+            active,
+            pinned,
+            private,
+        ) {
+            return Err("Browser event loop unavailable".to_owned());
+        }
+        Ok(TabInfo {
+            id: i64::try_from(tab_id).map_err(|_| "Tab id overflow".to_owned())?,
+            index,
+            window_id: 1,
+            active,
+            pinned,
+            highlighted: active,
+            incognito: private,
+            url: normalized,
+            title: String::new(),
+            fav_icon_url: String::new(),
+            status: "loading".to_owned(),
+            discarded: false,
+            audible: false,
+            muted_info: Default::default(),
+            width: 0,
+            height: 0,
+            last_accessed: 0.0,
+        })
     }
 
     fn update_tab(&mut self, _tab_id: i64, _update: &TabUpdate) -> Result<TabInfo, String> {
@@ -1373,9 +1425,27 @@ pub(super) fn extension_scheme_host_allowed(host: &str) -> bool {
 mod tests {
     use super::{
         build_request_info, cef_resource_type_maps_to_dnr_type, dnr_decision,
-        extension_scheme_host_allowed, host_tick_delay_ms, DnrDecision, DnrRequestParts,
-        HOST_TICK_MAX_MS,
+        extension_created_tab_url, extension_scheme_host_allowed, host_tick_delay_ms, DnrDecision,
+        DnrRequestParts, HOST_TICK_MAX_MS,
     };
+
+    #[test]
+    fn extension_created_tab_url_policy_fails_closed() {
+        let host = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            extension_created_tab_url(&format!("tessera-extension://{host}/dashboard.html"))
+                .map(|url| url.to_string()),
+            Some(format!("tessera-extension://{host}/dashboard.html"))
+        );
+        assert!(extension_created_tab_url("https://example.com/page").is_some());
+        assert!(extension_created_tab_url("http://example.com/").is_some());
+        assert!(extension_created_tab_url("about:blank").is_some());
+        assert!(extension_created_tab_url("javascript:alert(1)").is_none());
+        assert!(extension_created_tab_url("file:///C:/Windows/win.ini").is_none());
+        assert!(extension_created_tab_url("data:text/html,hi").is_none());
+        assert!(extension_created_tab_url("tessera-extension://short/page.html").is_none());
+        assert!(extension_created_tab_url("").is_none());
+    }
     use tessera_extensions::core::dnr::{Outcome, RedirectTarget, ResourceType};
 
     #[test]

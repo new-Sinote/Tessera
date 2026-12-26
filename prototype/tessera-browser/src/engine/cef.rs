@@ -86,8 +86,8 @@ use self::request::url_scheme;
 #[cfg(test)]
 use self::request::{
     basetime_ymd, before_browse_probe_line, browse_scheme_allowed, cert_error_message,
-    extension_browse_allowed, host_of_url, open_urlfrom_tab_action, BrowseProbeFields,
-    OpenUrlAction,
+    extension_browse_allowed, extension_page_browse_allowed, extension_page_host_for_url,
+    host_of_url, open_urlfrom_tab_action, BrowseProbeFields, OpenUrlAction,
 };
 use self::tasks::{
     ClearSiteDataTask, CloseDevToolsTask, CloseTabTask, ContextMenuAnswerTask, CreateTabTask,
@@ -229,6 +229,11 @@ pub(crate) struct SharedState {
     /// Extension popup browser (Task 7): set at creation; Esc inside
     /// this browser closes the popup via the shell.
     ext_popup: bool,
+    /// Extension host pinned to a regular tab that was opened on an
+    /// extension page (`runtime.openOptionsPage` / `tabs.create` with a
+    /// `tessera-extension://` URL). Only this host may load under
+    /// `tessera-extension://` in the tab; cleared on leaving it.
+    ext_page_host: Option<String>,
     /// Shell appearance deadline for the welcome browser's first-frame
     /// background (dark = card #1f1f1f, light = #ffffff), published by
     /// `create_welcome_browser` before the create task is posted and
@@ -281,6 +286,7 @@ impl Default for SharedState {
             dev_tools_open: false,
             welcome: false,
             ext_popup: false,
+            ext_page_host: None,
             welcome_dark: true,
             js_eval_results: std::collections::HashMap::new(),
         }
@@ -1075,6 +1081,7 @@ impl CefEngine {
                             Arc::new(Mutex::new(SharedState {
                                 expected_url: Some(parsed.to_string()),
                                 last_session_url: Some(parsed.to_string()),
+                                ext_page_host: self::request::extension_page_host_for_url(url),
                                 ..SharedState::default()
                             }))
                         });
@@ -1102,6 +1109,8 @@ impl CefEngine {
                             state.last_session_url = Some(url.to_owned());
                             if navigate {
                                 state.expected_url = Some(url.to_owned());
+                                state.ext_page_host =
+                                    self::request::extension_page_host_for_url(url);
                                 state.error = None;
                                 state.failure = None;
                                 state.error_suspended = false;
@@ -1204,7 +1213,9 @@ impl CefEngine {
                     .position(|(id, _)| id == pane_id)
                 {
                     let (_, expected) = self.pending_expected_urls.remove(index);
-                    lock_state(&shared).expected_url = Some(expected);
+                    let mut state = lock_state(&shared);
+                    state.ext_page_host = self::request::extension_page_host_for_url(&expected);
+                    state.expected_url = Some(expected);
                 }
                 if self.take_pending_private(*pane_id) {
                     lock_state(&shared).private = true;
@@ -2844,6 +2855,71 @@ mod tests {
         assert!(!super::extension_browse_allowed("tessera-extension", 0));
         assert!(!super::extension_browse_allowed("https", u64::MAX - 1));
         assert!(!super::extension_browse_allowed("tessera", u64::MAX - 1));
+    }
+
+    #[test]
+    fn extension_page_host_pins_only_valid_extension_urls() {
+        let host = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            super::extension_page_host_for_url(&format!(
+                "tessera-extension://{host}/dashboard.html"
+            )),
+            Some(host.to_owned())
+        );
+        // Non-extension URLs, malformed hosts, and non-32-hex hosts
+        // never pin a tab for extension-page browsing.
+        assert_eq!(
+            super::extension_page_host_for_url("https://example.com/"),
+            None
+        );
+        assert_eq!(
+            super::extension_page_host_for_url("tessera-extension://short/dashboard.html"),
+            None
+        );
+        assert_eq!(
+            super::extension_page_host_for_url(
+                "tessera-extension://0123456789ABCDEF0123456789ABCDEF/dashboard.html"
+            ),
+            None
+        );
+        assert_eq!(super::extension_page_host_for_url("not a url"), None);
+    }
+
+    #[test]
+    fn extension_page_browse_gate_pins_main_frame_to_one_host() {
+        let host = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        assert!(super::extension_page_browse_allowed(
+            "tessera-extension",
+            Some(host),
+            true,
+            Some(host)
+        ));
+        // Wrong host, missing pin, subframes, and other schemes fail closed.
+        assert!(!super::extension_page_browse_allowed(
+            "tessera-extension",
+            Some(other),
+            true,
+            Some(host)
+        ));
+        assert!(!super::extension_page_browse_allowed(
+            "tessera-extension",
+            Some(host),
+            true,
+            None
+        ));
+        assert!(!super::extension_page_browse_allowed(
+            "tessera-extension",
+            Some(host),
+            false,
+            Some(host)
+        ));
+        assert!(!super::extension_page_browse_allowed(
+            "https",
+            Some(host),
+            true,
+            Some(host)
+        ));
     }
 
     #[test]

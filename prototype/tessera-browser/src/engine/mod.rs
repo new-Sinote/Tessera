@@ -234,6 +234,17 @@ pub enum UserEvent {
         activate: bool,
         private: bool,
     },
+    /// A regular extension-created tab (`tabs.create` /
+    /// `runtime.openOptionsPage`): the shell adopts a fresh session tab
+    /// and the engine creates its browser on the next reconcile.
+    OpenExtensionTab {
+        tab_id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+        pinned: bool,
+        private: bool,
+    },
     PageClosedTab(u64),
     JsDialog(JsDialogEvent),
     JsDialogCancelled(u64),
@@ -309,6 +320,29 @@ impl UiWaker {
             opener_tab_id,
             url,
             activate,
+            private,
+        })
+    }
+
+    /// Tell the shell to adopt a regular extension-created tab.
+    /// Called from CEF's UI thread inside the extension host's
+    /// `tabs.create` / `runtime.openOptionsPage` handling. Returns
+    /// false when the event loop is already gone.
+    pub fn open_extension_tab(
+        &self,
+        tab_id: u64,
+        opener_tab_id: u64,
+        url: String,
+        activate: bool,
+        pinned: bool,
+        private: bool,
+    ) -> bool {
+        self.send(UserEvent::OpenExtensionTab {
+            tab_id,
+            opener_tab_id,
+            url,
+            activate,
+            pinned,
             private,
         })
     }
@@ -1164,5 +1198,55 @@ mod tests {
             "a gone event loop must report false so callers roll back"
         );
         assert!(!waker.open_popup_tab(1, 2, "https://example.com".to_owned(), true, false));
+        assert!(!waker.open_extension_tab(
+            3,
+            1,
+            "tessera-extension://abc/dashboard.html".to_owned(),
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn ui_waker_delivers_open_extension_tab_event() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        let sender: WakeSender = Arc::new(move |event| {
+            sink.lock()
+                .expect("test sink lock must not be poisoned")
+                .push(event);
+            true
+        });
+        let waker = UiWaker::with_sender(sender, Arc::new(AtomicBool::new(false)));
+        assert!(waker.open_extension_tab(
+            9,
+            4,
+            "tessera-extension://host/dashboard.html".to_owned(),
+            true,
+            false,
+            false
+        ));
+        let received = received
+            .lock()
+            .expect("test sink lock must not be poisoned");
+        match &received[0] {
+            UserEvent::OpenExtensionTab {
+                tab_id,
+                opener_tab_id,
+                url,
+                activate,
+                pinned,
+                private,
+            } => {
+                assert_eq!(*tab_id, 9);
+                assert_eq!(*opener_tab_id, 4);
+                assert_eq!(url, "tessera-extension://host/dashboard.html");
+                assert!(*activate);
+                assert!(!*pinned);
+                assert!(!*private);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

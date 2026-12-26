@@ -93,13 +93,13 @@ pub(super) fn browse_scheme_allowed(scheme: &str) -> bool {
     )
 }
 
-/// Extension-page exception: only the extension popup/background
-/// browsers may navigate within their own `tessera-extension://`
-/// origin. Background ids sit at `u64::MAX - key - 1` (top band);
-/// popup ids at `u64::MAX/2 - key - 1` (second band, just below the
-/// midpoint). Session tab ids start at 1 and the welcome is 0, so
-/// both bands are far above every real tab. Regular tabs can never
-/// navigate there (this check + the factory gate both fail closed).
+/// Extension-page exception: the extension popup/background browsers
+/// may navigate within `tessera-extension://`. Background ids sit at
+/// `u64::MAX - key - 1` (top band); popup ids at `u64::MAX/2 - key - 1`
+/// (second band, just below the midpoint). Session tab ids start at 1
+/// and the welcome is 0, so both bands are far above every real tab.
+/// Regular tabs are additionally gated by `extension_page_browse_allowed`
+/// against the one extension host their `SharedState` was opened for.
 pub(super) fn extension_browse_allowed(scheme: &str, tab_id: u64) -> bool {
     if scheme != "tessera-extension" {
         return false;
@@ -107,6 +107,37 @@ pub(super) fn extension_browse_allowed(scheme: &str, tab_id: u64) -> bool {
     // Background band: u64::MAX - key - 1 for small keys.
     // Popup band: u64::MAX/2 - key - 1 (just below the midpoint).
     tab_id > (u64::MAX / 2) - 1_000_000
+}
+
+/// Extension host a regular tab is allowed to load as an extension
+/// page (`runtime.openOptionsPage`, `tabs.create` with a
+/// `tessera-extension://` URL). `None` for every other URL, so the
+/// default for ordinary web tabs stays fail-closed.
+pub(super) fn extension_page_host_for_url(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    if parsed.scheme() != "tessera-extension" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    super::extensions::extension_scheme_host_allowed(host).then(|| host.to_owned())
+}
+
+/// Regular-tab extension-page gate: only a main-frame navigation to
+/// the exact extension host pinned on the tab's `SharedState` is
+/// allowed. Web content that later navigates the same tab to another
+/// scheme loses the pin (see `on_before_browse`).
+pub(super) fn extension_page_browse_allowed(
+    scheme: &str,
+    url_host: Option<&str>,
+    is_main_frame: bool,
+    pinned_host: Option<&str>,
+) -> bool {
+    scheme == "tessera-extension"
+        && is_main_frame
+        && matches!(
+            (url_host, pinned_host),
+            (Some(actual), Some(expected)) if actual == expected
+        )
 }
 
 /// Fields of one `on_before_browse` observation, grouped so the probe
@@ -364,15 +395,34 @@ wrap_request_handler! {
             // tessera://welcome main-frame navigation, only from the
             // browser flagged welcome at creation. Every other browser
             // navigating there is cancelled below like any bad scheme.
+            let is_main_frame = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
             let welcome_ok = scheme == "tessera"
                 && super::scheme::welcome_browse_allowed(
                     &url,
-                    frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
+                    is_main_frame,
                     lock_state(&self.shared).welcome,
                 );
+            let pinned_ext_host = lock_state(&self.shared).ext_page_host.clone();
+            let url_host = Url::parse(&url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_owned));
             let allowed = browse_scheme_allowed(&scheme)
                 || welcome_ok
-                || extension_browse_allowed(&scheme, self.tab_id);
+                || extension_browse_allowed(&scheme, self.tab_id)
+                || extension_page_browse_allowed(
+                    &scheme,
+                    url_host.as_deref(),
+                    is_main_frame,
+                    pinned_ext_host.as_deref(),
+                );
+            // A regular extension-page tab keeps its host pin only while
+            // it stays on that extension origin: any allowed main-frame
+            // navigation to a web scheme clears it so ordinary content in
+            // the same tab can never navigate back into extension pages.
+            if allowed && is_main_frame && scheme != "tessera-extension" {
+                let mut state = lock_state(&self.shared);
+                state.ext_page_host = None;
+            }
             // F8: a host whose certificate was refused earlier this
             // session never reaches Chromium again — cancel here and
             // show the typed TLS error page. Never silently continued,
