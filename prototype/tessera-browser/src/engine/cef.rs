@@ -782,6 +782,14 @@ impl CefEngine {
         *guard = overrides.clone();
     }
 
+    /// Opt-in Prism sidecar handoff flag for eligible public GET
+    /// downloads. Read on the CEF UI thread by the download handler.
+    pub fn set_prism_downloads(&mut self, enabled: bool) {
+        self.state
+            .prism_downloads
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
     fn take_pending_private(&mut self, tab_id: u64) -> bool {
         if let Some(index) = self.pending_private.iter().position(|id| *id == tab_id) {
             self.pending_private.remove(index);

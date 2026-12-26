@@ -56,6 +56,14 @@ if (Test-Path $extSrc) {
   New-Item -ItemType Directory -Force $extDst | Out-Null
   Copy-Item (Join-Path $extSrc '*') $extDst -Recurse -Force
 }
+# Bundled Prism sidecar (MIT, pinned; see assets/prism/README.md).
+# The two executables are staged beside the bundle by the release
+# step that downloads and checksum-verifies the portable zip; this
+# script only copies what is staged and fails loudly if absent.
+$prismSrc = Join-Path $OutDir 'prism'
+if (!(Test-Path (Join-Path $prismSrc 'prism-native-host.exe'))) {
+  throw "Bundled Prism sidecar missing under $prismSrc (see assets/prism/README.md)"
+}
 Copy-Item (Join-Path $root "target\$profile\$DllName") $OutDir -Force
 $pdbName = [System.IO.Path]::ChangeExtension($DllName, '.pdb')
 Copy-Item (Join-Path $root "target\$profile\$pdbName") $OutDir -Force -ErrorAction SilentlyContinue

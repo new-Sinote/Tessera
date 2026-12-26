@@ -960,6 +960,11 @@ impl Engine {
         self.inner.set_shields_overrides(overrides);
     }
 
+    /// Opt-in Prism sidecar handoff for eligible public GET downloads.
+    pub fn set_prism_downloads(&mut self, enabled: bool) {
+        self.inner.set_prism_downloads(enabled);
+    }
+
     /// Sync tab-id -> owning Space name for per-Space request contexts
     /// (R4d). Called from shell reconcile with every tab's Space.
     pub fn sync_space_keys(&mut self, keys: &[(u64, String)]) {

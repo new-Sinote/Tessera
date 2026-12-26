@@ -129,6 +129,8 @@ pub struct PrivacySettings {
     /// S8: crash dumps are local-only (owner decision 2026-12-20);
     /// no upload server exists. Kept for settings compatibility.
     pub crash_reporting: bool,
+    /// Opt-in Prism sidecar handoff for eligible public GET downloads.
+    pub prism_downloads: bool,
     /// F14: how long history visits are kept before pruning.
     pub history_retention: HistoryRetention,
 }
@@ -142,6 +144,7 @@ impl Default for PrivacySettings {
             block_fingerprinting: true,
             letterbox_viewport: false,
             crash_reporting: false,
+            prism_downloads: false,
             history_retention: HistoryRetention::Days30,
         }
     }
@@ -1989,6 +1992,7 @@ mod tests {
                 block_fingerprinting: false,
                 letterbox_viewport: false,
                 crash_reporting: false,
+                prism_downloads: false,
                 history_retention: HistoryRetention::Days7,
             },
             ..Settings::default()

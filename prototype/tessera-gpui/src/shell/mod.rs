@@ -2350,6 +2350,7 @@ impl BrowserShell {
         // UI thread before the first reconcile/navigation.
         if let Some(engine) = &mut self.engine {
             engine.set_shields_overrides(&self.shields_cache);
+            engine.set_prism_downloads(self.settings.privacy.prism_downloads);
         }
         self.parent_hwnd = Some(hwnd);
         self.reconcile_engine();

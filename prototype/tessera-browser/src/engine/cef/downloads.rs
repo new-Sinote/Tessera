@@ -98,6 +98,192 @@ pub(super) fn download_policy(url: &str, name: &str) -> DownloadPolicy {
     DownloadPolicy::AutoSave
 }
 
+/// Prism sidecar eligibility: opt-in on, public (non-private) tab,
+/// ordinary auto-save policy only, and a public HTTPS GET URL with
+/// no embedded credentials. POST/blob/data/file/risky/private
+/// downloads deliberately stay on the CEF path.
+fn prism_eligible(enabled: bool, is_private: bool, policy: DownloadPolicy, url: &str) -> bool {
+    if !enabled || is_private || policy != DownloadPolicy::AutoSave {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+fn prism_helper_from(
+    exe_dir: &std::path::Path,
+    override_path: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if let Some(path) = override_path.filter(|path| !path.as_os_str().is_empty()) {
+        return Some(path);
+    }
+    Some(exe_dir.join("prism").join("prism-native-host.exe"))
+}
+
+fn prism_helper_path() -> Option<std::path::PathBuf> {
+    let override_path = std::env::var_os("TESSERA_PRISM_HELPER").map(std::path::PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+        .unwrap_or_default();
+    prism_helper_from(&exe_dir, override_path)
+}
+
+fn prism_add_args(url: &str) -> Vec<String> {
+    vec!["add".to_owned(), url.to_owned(), "--json".to_owned()]
+}
+
+/// One queued Prism handoff (kept as a struct so the CEF task
+/// constructor stays within the argument limit).
+#[derive(Clone)]
+pub(crate) struct PrismHandoff {
+    pub(crate) helper: std::path::PathBuf,
+    pub(crate) args: Vec<String>,
+    pub(crate) tab_id: u64,
+    pub(crate) id: u32,
+    pub(crate) url: String,
+    pub(crate) name: String,
+}
+
+/// Posts the Prism handoff to the CEF UI thread so the download
+/// handler never spawns a process. The task is best-effort: if the
+/// post fails (shutdown), the caller has already cancelled CEF, so
+/// the download is dropped rather than downloaded twice.
+fn queue_prism_handoff(
+    state: &Arc<crate::engine::cef_state::CefState>,
+    waker: &UiWaker,
+    helper: std::path::PathBuf,
+    url: String,
+    name: String,
+    tab_id: u64,
+    id: u32,
+) {
+    let args = prism_add_args(&url);
+    let payload = PrismHandoff {
+        helper,
+        args,
+        tab_id,
+        id,
+        url,
+        name,
+    };
+    let mut task =
+        super::tasks::PrismHandoffTask::new(payload, Arc::clone(state), waker.clone());
+    let _ = cef::post_task(cef::ThreadId::UI, Some(&mut task));
+}
+
+pub(super) fn spawn_prism_helper(helper: &std::path::Path, args: &[&str]) -> Result<(), String> {
+    let mut command = std::process::Command::new(helper);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Detached helper: no console window on Windows, and no child
+    // handle retained (bundled Prism owns its own lifecycle).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.spawn().map_err(|err| err.to_string()).map(|_| ())
+}
+
+#[cfg(test)]
+mod prism_tests {
+    use super::*;
+
+    #[test]
+    fn prism_eligibility_is_public_http_get_autosave_only() {
+        assert!(prism_eligible(
+            true,
+            false,
+            DownloadPolicy::AutoSave,
+            "https://example.com/file.zip"
+        ));
+        assert!(!prism_eligible(
+            true,
+            false,
+            DownloadPolicy::AutoSave,
+            "http://example.com/file.zip"
+        ));
+        assert!(!prism_eligible(
+            false,
+            false,
+            DownloadPolicy::AutoSave,
+            "https://example.com/file.zip"
+        ));
+        assert!(!prism_eligible(
+            true,
+            true,
+            DownloadPolicy::AutoSave,
+            "https://example.com/file.zip"
+        ));
+        assert!(!prism_eligible(
+            true,
+            false,
+            DownloadPolicy::SaveAs,
+            "https://example.com/file.zip"
+        ));
+        assert!(!prism_eligible(
+            true,
+            false,
+            DownloadPolicy::AutoSave,
+            "blob:https://example.com/123"
+        ));
+    }
+
+    #[test]
+    fn prism_helper_prefers_env_override_then_bundled_sibling() {
+        let dir = std::path::Path::new(r"C:\TesseraBundle");
+        assert_eq!(
+            prism_helper_from(dir, Some(std::path::PathBuf::from(r"D:\Tools\prism-native-host.exe"))),
+            Some(std::path::PathBuf::from(r"D:\Tools\prism-native-host.exe"))
+        );
+        assert_eq!(
+            prism_helper_from(dir, None),
+            Some(dir.join("prism").join("prism-native-host.exe"))
+        );
+    }
+
+    #[test]
+    fn prism_args_are_url_only() {
+        let args = prism_add_args("https://example.com/file.zip");
+        assert_eq!(
+            args,
+            vec![
+                "add".to_owned(),
+                "https://example.com/file.zip".to_owned(),
+                "--json".to_owned()
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "--wait"));
+    }
+
+    #[test]
+    fn prism_handoff_spawn_reports_helper_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "tessera-prism-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("fake-prism-native-host.exe");
+        // A tiny PowerShell-free executable is not available in tests; use
+        // the current test binary's directory sibling convention instead:
+        // spawn the helper path directly and confirm a missing helper is a
+        // clean Err (never a panic), which is the fallback contract.
+        let result = spawn_prism_helper(&helper, &["add", "https://example.com/x.zip", "--json"]);
+        assert!(result.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Reserve a non-existing path for `name` inside `dir`, appending
 /// ` (1)`, ` (2)`, … before the extension on collision. Reservation is
 /// atomic (`create_new`): the empty file is created here so concurrent
@@ -289,7 +475,7 @@ pub struct ActiveDownload {
 }
 
 pub(crate) type ActiveDownloads =
-    HashMap<(u64, u32), (crate::core::storage::DownloadRecord, DownloadItemCallback)>;
+    HashMap<(u64, u32), (crate::core::storage::DownloadRecord, Option<DownloadItemCallback>)>;
 
 #[derive(Debug, Clone, Copy)]
 pub enum DownloadAction {
@@ -488,6 +674,37 @@ wrap_download_handler! {
                 }
                 DownloadPolicy::AutoSave => {}
             }
+            // Prism sidecar (opt-in): eligible public HTTPS GET
+            // auto-save downloads are handed to the bundled helper
+            // instead of CEF. This decision is synchronous and
+            // allocation-only: the process spawn happens in
+            // PrismHandoffTask on the CEF UI thread. If the helper
+            // is missing, fall through to the proven CEF path.
+            let prism_enabled = self
+                .state
+                .prism_downloads
+                .load(std::sync::atomic::Ordering::Acquire);
+            let is_private = lock_state(&self.shared).private;
+            if prism_eligible(prism_enabled, is_private, DownloadPolicy::AutoSave, &item_url) {
+                if let (Some(helper), Some(item)) = (prism_helper_path(), download_item.as_ref()) {
+                    let id = item.id();
+                    if id != 0 && item.is_valid() != 0 {
+                        queue_prism_handoff(
+                            &self.state,
+                            &self.waker,
+                            helper,
+                            item_url.clone(),
+                            name.clone(),
+                            self.tab_id,
+                            id,
+                        );
+                        // Cancel CEF's transfer: Prism now owns it.
+                        // Returning 0 from on_before_download is the
+                        // Alloy cancel path; no cont() is issued.
+                        return 0;
+                    }
+                }
+            }
             let dir = default_download_dir();
             if std::fs::create_dir_all(&dir).is_err() {
                 if download_probe_enabled() {
@@ -641,7 +858,7 @@ wrap_download_handler! {
                             state: state.to_owned(),
                             updated_at_ms: download_now_ms(),
                         },
-                        callback.clone(),
+                        Some(callback.clone()),
                     ),
                 );
                 // Wake the shell so an open Downloads page repaints

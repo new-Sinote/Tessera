@@ -432,8 +432,14 @@ impl BrowserShell {
                     Some(engine) => engine.ads_blocker_enabled(),
                     None => self.settings.privacy.block_ads_trackers,
                 };
+                let prism_on = self.settings.privacy.prism_downloads;
                 for (id, label, on) in [
                     ("privacy-ads", "Block ads and trackers", ads_blocker_on),
+                    (
+                        "privacy-prism",
+                        "Prism downloads (public HTTPS GET)",
+                        prism_on,
+                    ),
                     (
                         "privacy-cookies",
                         "Block third-party cookies",
@@ -481,6 +487,15 @@ impl BrowserShell {
                                             "privacy-https" => {
                                                 this.settings.privacy.https_first =
                                                     !this.settings.privacy.https_first
+                                            }
+                                            "privacy-prism" => {
+                                                this.settings.privacy.prism_downloads =
+                                                    !this.settings.privacy.prism_downloads;
+                                                if let Some(engine) = &mut this.engine {
+                                                    engine.set_prism_downloads(
+                                                        this.settings.privacy.prism_downloads,
+                                                    );
+                                                }
                                             }
                                             _ => {
                                                 this.settings.privacy.block_fingerprinting =

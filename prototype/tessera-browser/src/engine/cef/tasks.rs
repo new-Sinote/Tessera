@@ -586,6 +586,45 @@ wrap_task! {
 }
 
 wrap_task! {
+    pub(crate) struct PrismHandoffTask {
+        payload: super::downloads::PrismHandoff,
+        state: Arc<CefState>,
+        waker: UiWaker,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let arg_refs: Vec<&str> = self.payload.args.iter().map(|a| a.as_str()).collect();
+            let handed_off =
+                super::downloads::spawn_prism_helper(&self.payload.helper, &arg_refs).is_ok();
+            if handed_off {
+                let key = (self.payload.tab_id, self.payload.id);
+                let already_active = self.state.downloads.lock_active().contains_key(&key);
+                if !already_active {
+                    self.state.downloads.lock_active().insert(
+                        key,
+                        (
+                            crate::core::storage::DownloadRecord {
+                                id: 0,
+                                url: self.payload.url.clone(),
+                                path: self.payload.name.clone(),
+                                received_bytes: 0,
+                                total_bytes: -1,
+                                state: "prism_handoff".to_owned(),
+                                updated_at_ms: super::downloads::download_now_ms(),
+                            },
+                            // No CEF callback: Prism owns this download.
+                            None,
+                        ),
+                    );
+                }
+            }
+            self.waker.engine_wake();
+        }
+    }
+}
+
+wrap_task! {
     pub(super) struct DownloadActionTask {
         tab_id: u64,
         id: u32,
@@ -597,7 +636,9 @@ wrap_task! {
         fn execute(&self) {
             let callback = {
                 let active = self.state.downloads.lock_active();
-                active.get(&(self.tab_id, self.id)).map(|(_, cb)| cb.clone())
+                active
+                    .get(&(self.tab_id, self.id))
+                    .and_then(|(_, cb)| cb.clone())
             };
             let Some(callback) = callback else {
                 return;

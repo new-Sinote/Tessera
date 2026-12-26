@@ -278,6 +278,9 @@ pub(crate) struct CefState {
     /// The CEF UI thread only reads `disable_param_stripping`.
     pub(crate) shields:
         Mutex<std::collections::HashMap<String, crate::core::shields::SiteShieldsOverride>>,
+    /// Opt-in Prism sidecar handoff for eligible public GET downloads.
+    /// Synced from shell settings; the download handler only reads it.
+    pub(crate) prism_downloads: AtomicBool,
     pub(crate) lifecycle: LifecycleCounters,
     pub(crate) next_request_id: AtomicU64,
     /// CEF identifier of the dedicated welcome browser (0 = none yet).
@@ -330,6 +333,7 @@ impl Default for CefState {
             ext_tick_armed: AtomicBool::new(false),
             ext_tab_snapshot: Mutex::new(Vec::new()),
             shields: Mutex::new(std::collections::HashMap::new()),
+            prism_downloads: AtomicBool::new(false),
             lifecycle: LifecycleCounters::default(),
             next_request_id: AtomicU64::new(1),
             welcome_browser_id: AtomicI32::new(0),
