@@ -77,16 +77,18 @@ pub(super) fn context_menu_height(choice_count: usize) -> f32 {
 }
 
 /// Top non-client inset of a `WS_POPUP` popup window in logical px
-/// at 100% scale (one-sided frame GPUI reports as a ~31px strip
-/// above the panel). GPUI's `calculate_client_rect` splits the
-/// measured non-client total evenly top/bottom, but a borderless
-/// popup's whole inset is the top frame; the reported client
-/// origin therefore lands this far below the true client top and
-/// painting leaves the strip (owner screenshot 2026-12-26, bug 1).
-/// Opening the popup this far higher puts the true client top
-/// exactly on the requested point. Measured at 150% DPI
-/// (owner's display); scaled by the window's scale factor.
-const POPUP_FRAME_TOP_LOGICAL: f32 = 31.0;
+/// at 100% scale: `SM_CYSIZEFRAME + SM_CXPADDING` (the resize frame
+/// plus invisible padding, ~8+4 = 12px at 100%, ~18px at 150%).
+/// GPUI's `calculate_client_rect` splits the measured non-client
+/// total evenly top/bottom, but a borderless popup's whole inset
+/// is the top frame; the reported client origin therefore lands
+/// half the total below the true client top and GPUI's viewport
+/// (stretched to the reported size) paints that far down, leaving
+/// the frame exposed as the strip above the panel (owner
+/// screenshots 2026-12-26, bug 1). Opening the popup this far
+/// higher puts the true client top exactly on the requested
+/// point. Scaled by the window's scale factor.
+const POPUP_FRAME_TOP_LOGICAL: f32 = 12.0;
 
 /// Screen-space popup bounds for the menu: the window-local
 /// placement translated by the main window's inner origin, clamped
