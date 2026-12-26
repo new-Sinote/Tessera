@@ -1067,6 +1067,13 @@ pub struct BrowserShell {
     /// losing activation (Alt-Tab) dismisses the context-menu popup
     /// window instead of stranding it on screen.
     _activation_subscription: Option<Subscription>,
+    /// Keeps the main-window bounds observer registered: moving or
+    /// resizing the main window dismisses the context-menu popup,
+    /// which is pinned at screen coordinates and would otherwise be
+    /// stranded (owner screenshot 2026-12-26).
+    _bounds_subscription: Option<Subscription>,
+    /// Last main-window inner origin observed, for move detection.
+    last_inner_origin: Option<(f32, f32)>,
     focus: FocusTransfer,
     /// Root focus handle: gives the shell a focused element in the
     /// `BrowserShell` key context even when no chrome widget is
@@ -1402,6 +1409,8 @@ impl BrowserShell {
             _omnibox_subscription: Some(subscription),
             _on_app_quit_subscription: None,
             _activation_subscription: None,
+            _bounds_subscription: None,
+            last_inner_origin: None,
             focus: FocusTransfer::new(),
             root_focus: Some(cx.focus_handle()),
             parent_hwnd: None,
@@ -1497,6 +1506,8 @@ impl BrowserShell {
             _omnibox_subscription: None,
             _on_app_quit_subscription: None,
             _activation_subscription: None,
+            _bounds_subscription: None,
+            last_inner_origin: None,
             focus: FocusTransfer::new(),
             root_focus: None,
             parent_hwnd: None,
@@ -2381,6 +2392,24 @@ impl BrowserShell {
                     this.dismiss_context_menu(window, cx);
                 }
             }));
+        // Moving the main window must not strand the context-menu
+        // popup (pinned at screen coordinates). Dismiss it when the
+        // inner origin moves; resizes that keep the origin (edge
+        // drags on other sides) leave an open menu alone.
+        self._bounds_subscription = Some(cx.observe_window_bounds(window, |this, window, cx| {
+            let inner = window.inner_window_bounds().get_bounds();
+            let origin = (
+                inner.origin.x.to_f64() as f32,
+                inner.origin.y.to_f64() as f32,
+            );
+            let moved = this.last_inner_origin.is_some_and(|last| {
+                (last.0 - origin.0).abs() > 0.5 || (last.1 - origin.1).abs() > 0.5
+            });
+            this.last_inner_origin = Some(origin);
+            if moved {
+                this.dismiss_context_menu(window, cx);
+            }
+        }));
         Ok(())
     }
 
