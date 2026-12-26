@@ -82,7 +82,7 @@ fn fixture() -> Fixture {
     let root = std::env::temp_dir().join(format!("ren-host-{}", secret()));
     let src = root.join("src");
     fs::create_dir_all(src.join("_locales/en")).unwrap();
-    let manifest = json!({"manifest_version":3,"name":"__MSG_title__","version":"1","default_locale":"en","background":{"service_worker":"worker.js"},"action":{"default_popup":"popup.html"},"content_scripts":[{"matches":["<all_urls>"],"js":["worker.js"]}],"web_accessible_resources":[{"resources":["*.txt"],"matches":["https://site.test/*"]}],"declarative_net_request":{"rule_resources":[{"id":"ads","enabled":true,"path":"rules.json"}]},"optional_permissions":["bookmarks"]});
+    let manifest = json!({"manifest_version":3,"name":"__MSG_title__","version":"1","default_locale":"en","background":{"service_worker":"worker.js"},"action":{"default_popup":"popup.html"},"host_permissions":["<all_urls>"],"content_scripts":[{"matches":["<all_urls>"],"js":["worker.js"]}],"web_accessible_resources":[{"resources":["*.txt"],"matches":["https://site.test/*"]}],"declarative_net_request":{"rule_resources":[{"id":"ads","enabled":true,"path":"rules.json"}]},"optional_permissions":["bookmarks"]});
     fs::write(src.join("manifest.json"), manifest.to_string()).unwrap();
     for (p, s) in [
         (
@@ -331,6 +331,106 @@ fn rules_and_persistence() {
     f.h.set_enabled(KEY, false, &mut f.b);
     assert_eq!(f.h.evaluate_request(&r), Outcome::None)
 }
+#[test]
+fn permissions_host_pattern_containment() {
+    let mut f = fixture();
+    f.hello(1);
+    // A broad manifest host permission covers narrower origin patterns an
+    // extension page requests (uBO Lite popup switching filtering mode).
+    assert_eq!(
+        f.call(
+            1,
+            "permissions.contains",
+            json!([{"origins":["*://*.127.0.0.1/*"]}])
+        )["ok"],
+        true
+    );
+    assert_eq!(
+        f.call(
+            1,
+            "permissions.request",
+            json!([{"origins":["*://*.127.0.0.1/*"]}])
+        )["ok"],
+        true
+    );
+    assert!(f.ext().state.granted.is_empty());
+    assert_eq!(
+        f.call(
+            1,
+            "permissions.remove",
+            json!([{"origins":["*://*.127.0.0.1/*"]}])
+        )["ok"],
+        false
+    );
+    // Optional permissions still need an explicit grant and can be removed.
+    assert_eq!(
+        f.call(
+            1,
+            "permissions.contains",
+            json!([{"permissions":["bookmarks"]}])
+        )["ok"],
+        false
+    );
+    assert_eq!(
+        f.call(
+            1,
+            "permissions.request",
+            json!([{"permissions":["bookmarks"]}])
+        )["ok"],
+        true
+    );
+    assert_eq!(
+        f.call(
+            1,
+            "permissions.contains",
+            json!([{"permissions":["bookmarks"]}])
+        )["ok"],
+        true
+    );
+    assert_eq!(
+        f.call(
+            1,
+            "permissions.remove",
+            json!([{"permissions":["bookmarks"]}])
+        )["ok"],
+        true
+    );
+    assert_eq!(
+        f.call(
+            1,
+            "permissions.contains",
+            json!([{"permissions":["bookmarks"]}])
+        )["ok"],
+        false
+    );
+    // A narrower host permission only covers its own scheme and hosts.
+    f.h.exts
+        .get_mut(&KEY)
+        .unwrap()
+        .inst
+        .manifest
+        .host_permissions = vec!["https://*.example.com/*".into()];
+    f.h.exts.get_mut(&KEY).unwrap().state.granted.clear();
+    for (origin, expected) in [
+        ("https://sub.example.com/*", true),
+        ("https://example.com/*", true),
+        ("http://sub.example.com/*", false),
+        ("https://evil.test/*", false),
+        ("https://*.example.com/*", true),
+    ] {
+        assert_eq!(
+            f.call(1, "permissions.contains", json!([{"origins":[origin]}]))["ok"],
+            expected,
+            "permissions.contains {origin}"
+        );
+        assert_eq!(
+            f.call(1, "permissions.request", json!([{"origins":[origin]}]))["ok"],
+            expected,
+            "permissions.request {origin}"
+        );
+    }
+}
+
 #[test]
 fn rulesets_load_only_when_enabled() {
     let mut f = fixture();

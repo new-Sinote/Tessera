@@ -20,9 +20,6 @@ Principal components (runtime)
   licences (BSD-3-Clause for CEF itself; see the distribution licences
   shipped with the CEF runtime).
 - Chromium — BSD-3-Clause (see CEF distribution licences).
-- adblock-rust (`adblock` per Cargo.lock) — Mozilla Public License 2.0,
-  linked unmodified. Bundled EasyList snapshot under its own terms
-  (prototype/tessera-browser/assets/easylist.txt).
 - gpui / gpui-kit 0.3.0 / 1.0.0 stack (gpui, gpui-base, gpui-kit,
   gpui_platform_windows, d3d11 renderer crates) — Apache-2.0.
 - Geist fonts — SIL Open Font License 1.1
@@ -34,11 +31,23 @@ Principal components (runtime)
 - windows-sys / windows crates — MIT or Apache-2.0.
 - serde / serde_json / url / directories / sha2 / hmac / time — MIT or
   Apache-2.0 (serde_json MIT).
+- WebExtension runtime: Ren Browser's `ren-ext-core` / `ren-ext-bridge` /
+  `ren-ext-host` crates, ported into `prototype/tessera-extensions` —
+  Mozilla Public License 2.0 (see prototype/tessera-extensions/LICENSE;
+  per-file MPL-2.0 headers preserved).
+- uBlock Origin Lite 2026.1223.54 (Firefox build), bundled unpacked
+  under assets/extensions/ublock-origin-lite/ — GNU General Public
+  License v3 (LICENSE.txt travels with the files; provenance and source
+  SHA-256 in assets/extensions/README.md). Bundled unmodified as a
+  separate extension payload, installed into the user profile on first
+  run; Tessera's own code remains Apache-2.0.
 
 No Widevine CDM or other proprietary media component is included.
-No code from EUPL/GPL/no-licence projects is shipped as product code;
-such projects were studied for patterns only (see LICENSING notes in
-docs/research/TESSERA_IMPLEMENTATION_LIST.md G-08 and deny.toml).
+No code from EUPL/GPL/no-licence projects is linked into Tessera's
+product code; such projects were studied for patterns only (see
+LICENSING notes in docs/research/TESSERA_IMPLEMENTATION_LIST.md G-08
+and deny.toml). uBlock Origin Lite is the only GPL component and is
+shipped as a separate, unmodified extension payload as noted above.
 
 All crates in the resolved graphs (both crates), grouped by licence
 --------------------------------------------------------------------
@@ -803,9 +812,7 @@ MIT OR Zlib OR Apache-2.0 (2):
   - miniz_oxide 0.8.9 [gpui]
   - miniz_oxide 0.9.1 [browser, gpui]
 
-MPL-2.0 (5):
-  - adblock 0.13.10 [gpui]
-  - adblock 0.13.9 [browser]
+MPL-2.0 (3):
   - cbindgen 0.28.0 [gpui]
   - dwrote 0.11.5 [gpui]
   - option-ext 0.2.0 [browser, gpui]

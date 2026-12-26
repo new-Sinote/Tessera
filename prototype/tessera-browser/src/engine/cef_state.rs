@@ -167,7 +167,6 @@ use super::cef::context_menu::ContextMenuRegistry;
 use super::cef::contexts::ContextRegistry;
 use super::cef::dialogs::JsDialogRegistry;
 use super::cef::downloads::DownloadRegistry;
-use super::cef::network::AdblockRegistry;
 use super::cef::permission::PermissionRegistry;
 use super::cef::popup::PopupRegistry;
 use super::cef::request::CertRegistry;
@@ -206,7 +205,6 @@ pub(crate) struct CefState {
     pub(crate) downloads: DownloadRegistry,
     pub(crate) contexts: ContextRegistry,
     pub(crate) certs: CertRegistry,
-    pub(crate) adblock: AdblockRegistry,
     /// WebExtension host (Task 5): the Ren-ported runtime. `None` until
     /// the first `with_host`/`ensure_host` call on the CEF UI thread;
     /// the `Mutex` only serializes construction — all host mutation
@@ -221,11 +219,25 @@ pub(crate) struct CefState {
     pub(crate) ext_popup_shared: Mutex<Option<Arc<Mutex<super::cef::SharedState>>>>,
     /// Synthetic tab id of the live extension popup (0 = none).
     pub(crate) ext_popup_tab_id: AtomicU64,
+    /// Hidden background browsers by extension key (Task 9 lifecycle):
+    /// lets `stop_background` mark the exact shared state closed before
+    /// closing it, and lets a later lazy start reuse/replace it safely.
+    pub(crate) ext_background_shared: Mutex<
+        std::collections::HashMap<
+            tessera_extensions::host::ExtKey,
+            Arc<Mutex<super::cef::SharedState>>,
+        >,
+    >,
     /// Session-tab snapshot for `BrowserOps::tabs()` (Task 7): the
     /// winit-thread engine publishes ordered `TabInfo`s here on every
     /// reconcile/feedback pass; CEF-UI-thread host calls read it.
     /// Empty until the first publish (extension pages then see no
     /// tabs — honest, never faked).
+    /// One-shot CEF-UI-thread maintenance timer for the extension host:
+    /// true while a `HostTickTask` is pending so startup, install,
+    /// enable, uninstall, and the tick's own reschedule share exactly
+    /// one timer chain.
+    pub(crate) ext_tick_armed: AtomicBool,
     pub(crate) ext_tab_snapshot: Mutex<Vec<tessera_extensions::host::TabInfo>>,
     /// Phase 6E: per-host Shields overrides (read-only snapshot
     /// synced from the shell at engine init; empty = defaults).
@@ -275,11 +287,12 @@ impl Default for CefState {
             downloads: DownloadRegistry::default(),
             contexts: ContextRegistry::default(),
             certs: CertRegistry::default(),
-            adblock: AdblockRegistry::default(),
             extensions: Mutex::new(None),
             extension_resources: Mutex::new(None),
             ext_popup_shared: Mutex::new(None),
             ext_popup_tab_id: AtomicU64::new(0),
+            ext_background_shared: Mutex::new(std::collections::HashMap::new()),
+            ext_tick_armed: AtomicBool::new(false),
             ext_tab_snapshot: Mutex::new(Vec::new()),
             shields: Mutex::new(std::collections::HashMap::new()),
             lifecycle: LifecycleCounters::default(),

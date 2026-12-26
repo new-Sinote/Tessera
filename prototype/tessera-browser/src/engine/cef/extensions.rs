@@ -10,14 +10,15 @@
 //! re-enter a handler.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cef::rc::Rc;
 use cef::{
-    browser_host_create_browser, post_task, wrap_resource_handler, wrap_scheme_handler_factory,
-    wrap_task, Browser, BrowserSettings, Callback, CefString, Frame, ImplBrowser, ImplBrowserHost,
-    ImplFrame, ImplRequest, ImplResourceHandler, ImplResponse, ImplSchemeHandlerFactory, ImplTask,
-    Rect, Request, ResourceHandler, ResourceReadCallback, Response, RuntimeStyle,
-    SchemeHandlerFactory, Task, ThreadId, WindowInfo, WrapResourceHandler,
+    browser_host_create_browser, post_delayed_task, post_task, wrap_resource_handler,
+    wrap_scheme_handler_factory, wrap_task, Browser, BrowserSettings, Callback, CefString, Frame,
+    ImplBrowser, ImplBrowserHost, ImplFrame, ImplRequest, ImplResourceHandler, ImplResponse,
+    ImplSchemeHandlerFactory, ImplTask, Rect, Request, ResourceHandler, ResourceReadCallback,
+    Response, RuntimeStyle, SchemeHandlerFactory, Task, ThreadId, WindowInfo, WrapResourceHandler,
     WrapSchemeHandlerFactory, WrapTask,
 };
 use tessera_extensions::core::dnr::{Outcome, RedirectTarget, ResourceType};
@@ -53,12 +54,124 @@ pub(super) fn ensure_host_started(state: &Arc<CefState>, ops: &mut CefOps) {
     }
     let mut guard = crate::engine::cef_state::lock(&handle);
     guard.startup(ops);
+    drop(guard);
+    // Host lifecycle (Task 9): serve storage debounce, alarms, and idle
+    // background shutdown on CEF's UI thread while extensions exist.
+    schedule_host_tick(state, HOST_TICK_MAX_MS as i64);
+}
+
+/// Host maintenance cadence ceiling while any extension is installed.
+/// The host debounces dirty storage by one second and computes alarm and
+/// idle-background deadlines; polling at this ceiling serves them promptly
+/// without hooking every host mutator.
+pub(super) const HOST_TICK_MAX_MS: u64 = 500;
+const HOST_TICK_MIN_MS: u64 = 10;
+
+/// Post the next host maintenance tick on CEF's UI thread. No-op once
+/// shutdown has begun so no timer outlives the engine.
+pub(super) fn schedule_host_tick(state: &Arc<CefState>, delay_ms: i64) {
+    if state
+        .lifecycle
+        .shutting_down
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    // Exactly one pending tick: callers on the shell thread (install,
+    // enable, uninstall) and the UI-thread tick's own reschedule fold
+    // into the armed task instead of growing parallel timer chains.
+    if state
+        .ext_tick_armed
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let mut task = HostTickTask::new(Arc::clone(state));
+    if post_delayed_task(ThreadId::UI, Some(&mut task), delay_ms.max(0)) == 0 {
+        state
+            .ext_tick_armed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Delay until the next host tick: clamp the earliest host deadline into
+/// the polling band so sooner deadlines (storage flush, alarms, idle
+/// background stop) are served promptly without spinning.
+pub(super) fn host_tick_delay_ms(now: Instant, deadline: Option<Instant>) -> i64 {
+    let delay = deadline
+        .map(|d| {
+            d.saturating_duration_since(now)
+                .as_millis()
+                .min(u128::from(HOST_TICK_MAX_MS)) as u64
+        })
+        .unwrap_or(HOST_TICK_MAX_MS);
+    delay.clamp(HOST_TICK_MIN_MS, HOST_TICK_MAX_MS) as i64
+}
+
+wrap_task! {
+    pub(super) struct HostTickTask {
+        state: Arc<CefState>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            run_host_tick(&self.state);
+        }
+    }
+}
+
+fn run_host_tick(state: &Arc<CefState>) {
+    if state
+        .lifecycle
+        .shutting_down
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    state
+        .ext_tick_armed
+        .store(false, std::sync::atomic::Ordering::Release);
+    let handle = ensure_host(state);
+    let next = {
+        let mut host = crate::engine::cef_state::lock(&handle);
+        if host.extensions().is_empty() {
+            // No extensions installed: stop the timer (zero timers for
+            // absent features). Installing again restarts it.
+            None
+        } else {
+            let waker = crate::engine::cef_state::lock(&state.waker)
+                .clone()
+                .unwrap_or_else(|| {
+                    UiWaker::with_sender(
+                        Arc::new(|_| true),
+                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    )
+                });
+            let mut ops = CefOps::new(Arc::clone(state), waker);
+            host.tick(Instant::now(), &mut ops);
+            Some(host.next_deadline())
+        }
+    };
+    let Some(deadline) = next else {
+        return;
+    };
+    schedule_host_tick(state, host_tick_delay_ms(Instant::now(), deadline));
+}
+
+/// Flush every extension's dirty storage before CEF teardown. Safe from
+/// the shell thread: locks the host handle only and performs plain file
+/// writes (no CEF calls). No-op when the host was never constructed.
+pub(super) fn shutdown_host(state: &Arc<CefState>) {
+    let handle = crate::engine::cef_state::lock(&state.extensions).clone();
+    if let Some(handle) = handle {
+        let mut host = crate::engine::cef_state::lock(&handle);
+        host.shutdown();
+    }
 }
 
 /// Get (constructing on first use) the shared host handle.
-/// DNR matches recorded this session (Task 7/8 shell seam). Shares
-/// the built-in block counter's spirit: incremented only on an actual
-/// DNR block decision in `evaluate_dnr`.
+/// DNR matches recorded this session (Task 7/8 shell seam): incremented
+/// only on an actual DNR block decision in `evaluate_dnr`.
 pub(super) static DNR_BLOCKED_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -178,7 +291,7 @@ pub(super) fn frame_injectable(url: &str) -> bool {
 pub(super) fn run_at_matches(bucket: RunBucket, bundle_run_at: &str) -> bool {
     match bucket {
         RunBucket::Start => bundle_run_at == "document_start",
-        RunBucket::End => bundle_run_at == "document_end" || bundle_run_at == "document_idle",
+        RunBucket::End => bundle_run_at == "document_end",
         RunBucket::Idle => bundle_run_at == "document_idle",
     }
 }
@@ -263,11 +376,15 @@ impl BrowserOps for CefOps {
             self.parent_hwnd,
             url.to_owned(),
             ext,
+            0,
         );
         let _ = post_task(ThreadId::UI, Some(&mut task));
     }
 
-    fn stop_background(&mut self, _ext: ExtKey) {}
+    fn stop_background(&mut self, ext: ExtKey) {
+        let mut task = StopBackgroundTask::new(Arc::clone(&self.state), ext);
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
 
     fn open_popup(&mut self, ext: ExtKey, url: &str) {
         let mut task = CreatePopupTask::new(
@@ -290,7 +407,24 @@ impl BrowserOps for CefOps {
         self.waker.engine_wake();
     }
 
-    fn content_scripts_changed(&mut self, _ext: ExtKey) {}
+    fn content_scripts_changed(&mut self, _ext: ExtKey) {
+        // Called while the host mutex is held: repush on the UI thread
+        // after the guard drops so `collect_bundles` can lock the host.
+        let mut task = PushBundlesTask::new(Arc::clone(&self.state));
+        let _ = post_task(ThreadId::UI, Some(&mut task));
+    }
+}
+
+wrap_task! {
+    pub(super) struct PushBundlesTask {
+        state: Arc<CefState>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            super::renderer::push_bundles_to_all_tabs(&self.state);
+        }
+    }
 }
 
 wrap_task! {
@@ -300,6 +434,7 @@ wrap_task! {
         parent_hwnd: isize,
         url: String,
         ext: ExtKey,
+        retries: u32,
     }
 
     impl Task {
@@ -310,7 +445,21 @@ wrap_task! {
                 self.parent_hwnd,
                 &self.url,
                 self.ext,
+                self.retries,
             );
+        }
+    }
+}
+
+wrap_task! {
+    pub(super) struct StopBackgroundTask {
+        state: Arc<CefState>,
+        ext: ExtKey,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            close_background_browser(&self.state, self.ext);
         }
     }
 }
@@ -412,23 +561,98 @@ pub(super) fn notify_background_loaded(state: &Arc<CefState>, waker: &UiWaker, k
 /// Kept in one place so the shell/engine agree on the size.
 pub(super) const EXT_POPUP_RECT: (i32, i32, i32, i32) = (280, 60, 340, 480);
 
+/// Bound on close-then-recreate retries for a hidden background browser
+/// (25 ms apart, ~2 s total) so a fresh lazy start never overlaps the
+/// same synthetic tab id while the previous browser is still closing.
+const BACKGROUND_RETRY_LIMIT: u32 = 80;
+const BACKGROUND_RETRY_MS: i64 = 25;
+
 /// Create a hidden (bounds 1x1, never shown) CEF browser for an
-/// extension background page.
+/// extension background page, or reuse a still-live one after an idle
+/// stop reset the host's lazy-start state. Runs on the CEF UI thread.
 fn create_background_browser(
     state: &Arc<CefState>,
     waker: &UiWaker,
     parent_hwnd: isize,
     url: &str,
     ext: ExtKey,
+    retries: u32,
 ) {
     let tab_id = background_tab_id(ext);
+    let existing = {
+        let slots = crate::engine::cef_state::lock(&state.ext_background_shared);
+        slots.get(&ext).cloned()
+    };
+    if let Some(shared) = existing {
+        let (closed, created, create_posted) = {
+            let guard = lock_state(&shared);
+            (guard.closed, guard.created, guard.create_posted)
+        };
+        let browser = super::BROWSERS.with(|browsers| browsers.borrow().get(&tab_id).cloned());
+        if !closed {
+            if created && browser.is_some() {
+                // A live hidden background browser: navigate it to a
+                // fresh background document for the new lazy-start.
+                if let Some(browser) = browser {
+                    if let Some(frame) = browser.main_frame() {
+                        frame.load_url(Some(&CefString::from(url)));
+                    }
+                }
+                return;
+            }
+            if create_posted && !created {
+                // Creation is already in flight; its initial URL loads.
+                return;
+            }
+        }
+        if browser.is_some() && retries < BACKGROUND_RETRY_LIMIT {
+            // Previous browser still closing (idle stop, disable, or
+            // reload): retry shortly instead of overlapping its tab id.
+            let mut task = CreateBackgroundTask::new(
+                Arc::clone(state),
+                waker.clone(),
+                parent_hwnd,
+                url.to_owned(),
+                ext,
+                retries + 1,
+            );
+            let _ = post_delayed_task(ThreadId::UI, Some(&mut task), BACKGROUND_RETRY_MS);
+            return;
+        }
+    }
     let shared = Arc::new(Mutex::new(SharedState {
         bounds: Some((0, 0, 1, 1)),
         visible: false,
         create_posted: true,
         ..SharedState::default()
     }));
+    {
+        let mut slots = crate::engine::cef_state::lock(&state.ext_background_shared);
+        slots.insert(ext, Arc::clone(&shared));
+    }
     create_hidden_browser(state, waker, parent_hwnd, url, tab_id, &shared);
+}
+
+/// Close one hidden background browser (host idle stop, disable,
+/// reload, uninstall). Marks its shared state closed first so a
+/// still-pending creation or close never pokes the shell's tab list.
+fn close_background_browser(state: &Arc<CefState>, ext: ExtKey) {
+    let shared = {
+        let slots = crate::engine::cef_state::lock(&state.ext_background_shared);
+        slots.get(&ext).cloned()
+    };
+    if let Some(shared) = shared {
+        let mut guard = lock_state(&shared);
+        guard.closed = true;
+        guard.visible = false;
+    }
+    let tab_id = background_tab_id(ext);
+    let browser = super::BROWSERS.with(|browsers| browsers.borrow().get(&tab_id).cloned());
+    if let Some(browser) = browser {
+        if let Some(host) = browser.host() {
+            host.close_browser(1);
+        }
+    }
 }
 
 /// What an extension popup open request should do with the popup
@@ -1066,15 +1290,14 @@ pub(super) fn cef_resource_type_maps_to_dnr_type(raw: i32) -> ResourceType {
 /// (web-accessible resources); this gate is the scheme-level first
 /// line: only well-formed 32-hex extension hosts are routable.
 /// What the resource-request handler should do with one request after
-/// extension DNR evaluation (before the built-in blocker runs).
+/// extension DNR evaluation (Task 9: DNR is the only blocking path).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DnrDecision {
-    /// No extension rule decided: continue to the built-in blocker.
+    /// No extension rule decided: continue the request.
     Pass,
     /// An extension rule blocks this request.
     Block,
-    /// An extension rule explicitly allows this request (built-in
-    /// blocker must not second-guess it).
+    /// An extension rule explicitly allows this request.
     Allow,
     /// Redirect the request to this URL.
     Redirect(String),
@@ -1150,7 +1373,8 @@ pub(super) fn extension_scheme_host_allowed(host: &str) -> bool {
 mod tests {
     use super::{
         build_request_info, cef_resource_type_maps_to_dnr_type, dnr_decision,
-        extension_scheme_host_allowed, DnrDecision, DnrRequestParts,
+        extension_scheme_host_allowed, host_tick_delay_ms, DnrDecision, DnrRequestParts,
+        HOST_TICK_MAX_MS,
     };
     use tessera_extensions::core::dnr::{Outcome, RedirectTarget, ResourceType};
 
@@ -1293,7 +1517,7 @@ mod tests {
         assert!(run_at_matches(RunBucket::Start, "document_start"));
         assert!(!run_at_matches(RunBucket::Start, "document_idle"));
         assert!(run_at_matches(RunBucket::End, "document_end"));
-        assert!(run_at_matches(RunBucket::End, "document_idle"));
+        assert!(!run_at_matches(RunBucket::End, "document_idle"));
         assert!(!run_at_matches(RunBucket::End, "document_start"));
         assert!(run_at_matches(RunBucket::Idle, "document_idle"));
         assert!(!run_at_matches(RunBucket::Idle, "document_end"));
@@ -1367,6 +1591,26 @@ mod tests {
         assert_eq!(
             popup_open_action(true, false, false, false),
             PopupOpenAction::Create
+        );
+    }
+
+    #[test]
+    fn host_tick_delay_clamps_to_polling_band() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert_eq!(host_tick_delay_ms(now, None), HOST_TICK_MAX_MS as i64);
+        assert_eq!(host_tick_delay_ms(now, Some(now)), 10);
+        assert_eq!(
+            host_tick_delay_ms(now, Some(now + Duration::from_millis(120))),
+            120
+        );
+        assert_eq!(
+            host_tick_delay_ms(now, Some(now + Duration::from_secs(5))),
+            HOST_TICK_MAX_MS as i64
+        );
+        assert_eq!(
+            host_tick_delay_ms(now, Some(now - Duration::from_secs(1))),
+            10
         );
     }
 }

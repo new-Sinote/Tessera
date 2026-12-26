@@ -428,12 +428,12 @@ impl BrowserShell {
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child("Privacy"),
                 );
+                let ads_blocker_on = match self.engine.as_ref() {
+                    Some(engine) => engine.ads_blocker_enabled(),
+                    None => self.settings.privacy.block_ads_trackers,
+                };
                 for (id, label, on) in [
-                    (
-                        "privacy-ads",
-                        "Block ads and trackers",
-                        self.settings.privacy.block_ads_trackers,
-                    ),
+                    ("privacy-ads", "Block ads and trackers", ads_blocker_on),
                     (
                         "privacy-cookies",
                         "Block third-party cookies",
@@ -468,8 +468,11 @@ impl BrowserShell {
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
                                         match id {
                                             "privacy-ads" => {
+                                                // Toggle from the displayed state so the
+                                                // switch stays coherent after enable/disable
+                                                // in Settings -> Extensions.
                                                 this.settings.privacy.block_ads_trackers =
-                                                    !this.settings.privacy.block_ads_trackers
+                                                    !ads_blocker_on
                                             }
                                             "privacy-cookies" => {
                                                 this.settings.privacy.block_third_party_cookies =
@@ -486,15 +489,34 @@ impl BrowserShell {
                                         }
                                         this.settings.sanitize();
                                         this.persist_settings();
-                                        if let Some(engine) = &this.engine {
-                                            engine.set_adblock_enabled(
-                                                this.settings.privacy.block_ads_trackers,
-                                            );
+                                        if id == "privacy-ads" {
+                                            let applied = match &mut this.engine {
+                                                Some(engine) => engine.set_ads_blocker_enabled(
+                                                    this.settings.privacy.block_ads_trackers,
+                                                ),
+                                                None => true,
+                                            };
+                                            if !applied {
+                                                this.settings.privacy.block_ads_trackers = false;
+                                                this.persist_settings();
+                                                this.show_toast(
+                                                    "uBlock Origin Lite is not installed"
+                                                        .to_owned(),
+                                                );
+                                            }
                                         }
                                         cx.notify();
                                     }))
                                     .child(if on { "On" } else { "Off" }),
                             ),
+                    );
+                }
+                if let Some(engine) = self.engine.as_ref() {
+                    body = body.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(muted)
+                            .child(engine.ads_blocker_status()),
                     );
                 }
                 body = body
@@ -1676,7 +1698,19 @@ impl BrowserShell {
             self.show_toast("Extension host unavailable".to_owned());
             return;
         };
+        let is_ads_blocker = engine
+            .extension_summaries()
+            .into_iter()
+            .find(|summary| summary.key == key)
+            .is_some_and(|summary| tessera_browser::engine::is_ads_blocker(&summary));
         engine.set_extension_enabled(key, enabled);
+        // Keep the Privacy "Block ads and trackers" preference coherent
+        // with enable/disable of the bundled uBlock Origin Lite.
+        if is_ads_blocker {
+            self.settings.privacy.block_ads_trackers = enabled;
+            self.settings.sanitize();
+            self.persist_settings();
+        }
         self.show_toast(format!(
             "{name} {}",
             if enabled { "enabled" } else { "disabled" }
@@ -1684,12 +1718,29 @@ impl BrowserShell {
     }
 
     fn uninstall_extension(&mut self, key: ExtKey, name: &str) {
+        let was_ads_blocker = self
+            .engine
+            .as_ref()
+            .and_then(|engine| {
+                engine
+                    .extension_summaries()
+                    .into_iter()
+                    .find(|summary| summary.key == key)
+            })
+            .is_some_and(|summary| tessera_browser::engine::is_ads_blocker(&summary));
         let result = match self.engine.as_mut() {
             Some(engine) => engine.uninstall_extension(key),
             None => Err("extension host unavailable".to_owned()),
         };
         match result {
-            Ok(()) => self.show_toast(format!("Removed extension: {name}")),
+            Ok(()) => {
+                if was_ads_blocker {
+                    self.settings.privacy.block_ads_trackers = false;
+                    self.settings.sanitize();
+                    self.persist_settings();
+                }
+                self.show_toast(format!("Removed extension: {name}"));
+            }
             Err(err) => self.show_toast(format!("Could not remove extension: {err}")),
         }
     }
@@ -1830,10 +1881,11 @@ impl BrowserShell {
         body.into_any_element()
     }
 
-    /// F4 Shields panel (Privacy section): per-site layer toggles
-    /// for the ACTIVE page's host. Cosmetic filtering has no
-    /// selector engine yet — its row says so honestly and offers
-    /// no toggle.
+    /// F4 Shields panel (Privacy section): per-site layer toggles for
+    /// the ACTIVE page's host. Ads/trackers and cosmetic filtering are
+    /// owned by the bundled uBlock Origin Lite extension (Task 9), so
+    /// the panel reports the blocker status and leaves those layers to
+    /// the extension popup.
     fn shields_panel(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -1863,13 +1915,32 @@ impl BrowserShell {
             .as_ref()
             .and_then(|key| self.shields_cache.get(key).copied())
             .unwrap_or_default();
-        let mut body = v_flex().gap_1().child(
-            div()
-                .pt_2()
-                .text_size(px(13.0))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child("Shields for this site"),
-        );
+        let blocker_status = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.ads_blocker_status())
+            .unwrap_or_else(|| {
+                "Blocking: extension host unavailable (engine not wired)".to_owned()
+            });
+        let ads_blocker_on = match self.engine.as_ref() {
+            Some(engine) => engine.ads_blocker_enabled(),
+            None => self.settings.privacy.block_ads_trackers,
+        };
+        let mut body = v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.0))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Shields for this site"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(blocker_status),
+            );
         let Some(host_key) = host_key else {
             return body
                 .child(div().text_size(px(12.0)).text_color(muted).child(
@@ -1885,15 +1956,10 @@ impl BrowserShell {
                     "Per-site relaxations for {host_key}. Turning a layer on relaxes global blocking for this site only."
                 )),
         );
-        let layers: [(&str, bool); 6] = [
-            ("Allow ads/trackers", current.allow_ads_trackers),
+        let layers: [(&str, bool); 4] = [
             (
                 "Allow third-party cookies",
                 current.allow_third_party_cookies,
-            ),
-            (
-                "Allow cosmetic filtering (host rules)",
-                current.allow_cosmetic_filters,
             ),
             (
                 "Send full referrer cross-origin",
@@ -1923,11 +1989,6 @@ impl BrowserShell {
                             .text_size(px(12.0))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 match label_click.as_str() {
-                                    "Allow ads/trackers" => this.toggle_shields_layer(
-                                        &host_for_click,
-                                        |ov| ov.allow_ads_trackers = !ov.allow_ads_trackers,
-                                        "ads/trackers",
-                                    ),
                                     "Allow third-party cookies" => this.toggle_shields_layer(
                                         &host_for_click,
                                         |ov| {
@@ -1936,15 +1997,6 @@ impl BrowserShell {
                                         },
                                         "third-party cookies",
                                     ),
-                                    "Allow cosmetic filtering (host rules)" => this
-                                        .toggle_shields_layer(
-                                            &host_for_click,
-                                            |ov| {
-                                                ov.allow_cosmetic_filters =
-                                                    !ov.allow_cosmetic_filters
-                                            },
-                                            "cosmetic filtering",
-                                        ),
                                     "Send full referrer cross-origin" => this.toggle_shields_layer(
                                         &host_for_click,
                                         |ov| ov.allow_full_referrer = !ov.allow_full_referrer,
@@ -1973,7 +2025,7 @@ impl BrowserShell {
             div()
                 .text_size(px(12.0))
                 .text_color(muted)
-                .child("Cosmetic filtering hides host-specific ad elements (EasyList hostname rules). Generic and procedural rules are not applied yet."),
+                .child("Ads/tracker blocking and cosmetic filtering are handled by the uBlock Origin Lite extension (the sidebar shield icon opens its per-site popup)."),
         );
         // Privacy report: real local counts only (no invented numbers).
         let (perm_count, shields_count) = self
@@ -1996,7 +2048,7 @@ impl BrowserShell {
                 .text_color(muted)
                 .child(format!(
                     "Privacy report (local): {perm_count} stored permission decisions · {shields_count} site Shields overrides · ad/tracker blocking {} · third-party cookies {}",
-                    if self.settings.privacy.block_ads_trackers { "on" } else { "off" },
+                    if ads_blocker_on { "on" } else { "off" },
                     if self.settings.privacy.block_third_party_cookies {
                         "blocked"
                     } else {

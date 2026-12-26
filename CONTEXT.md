@@ -36,7 +36,7 @@ Build a calm, fast, private Windows desktop browser in Rust:
   server, Safe Browsing service, bundled Tor/VPN, Widevine, or invented
   performance numbers.
 - Low RAM and fast startup through discarded tabs, lazy browser/context
-  creation, memory-saver lifecycle, and a serialized adblock cache; further
+  creation, memory-saver lifecycle, and an on-demand extension host; further
   optimizations must be measured, not claimed.
 - Honest UI: every visible control must do what it says; deferred or blocked
   capability is labelled rather than presented as working.
@@ -106,17 +106,23 @@ Build a calm, fast, private Windows desktop browser in Rust:
 
 ### Privacy and credentials
 
-- Enforced global controls: ad/tracker blocking, third-party-cookie blocking
-  on save and send, HTTPS-first, fingerprinting reduction, memory saver, and
-  tracking-parameter stripping.
+- Enforced global controls: third-party-cookie blocking on save and send,
+  HTTPS-first, fingerprinting reduction, memory saver, and tracking-parameter
+  stripping. Ad/tracker blocking and cosmetic filtering are provided by the
+  bundled uBlock Origin Lite extension through the local extension host
+  (declarativeNetRequest rules + content scripts); the Privacy "Block ads and
+  trackers" toggle enables/disables that extension and reports its honest
+  status ("Blocking: uBlock Origin Lite" / disabled / not installed).
 - Tracking parameters are stripped in shell submission and pre-request in
   CEF `on_before_browse` for main-frame http(s) navigations. Private tabs,
   non-http(s) URLs, POSTs, and Shields-exempt hosts are not rewritten.
-- Per-site Shields (Slice F4): Settings → Privacy panel toggles five
-  enforced layers per active host (ads/trackers, 3P cookies, referrer
-  trimming, WebRTC relay-only, param stripping) persisted in schema v8
-  and pushed to the engine snapshot. Cosmetic filtering is honestly
-  reported as not implemented (no selector engine, no toggle).
+- Per-site Shields (Slice F4): Settings → Privacy panel toggles four
+  enforced engine layers per active host (3P cookies, referrer trimming,
+  WebRTC relay-only, param stripping) persisted in schema v8 and pushed to
+  the engine snapshot; stored masks with the retired ads/cosmetic bits
+  (bits 0 and 2) are read tolerantly. The panel also shows the blocker status
+  line; per-site ads/cosmetic exemptions live in the uBlock Origin Lite
+  extension popup opened from the sidebar shield icon.
 - CEF request contexts separate cookie/storage by Space. Permission
   decisions persist Space-scoped (`permission_db_host`) and auto-answer;
   "Forget this site" clears scoped cookies/cache/decisions/history
@@ -130,9 +136,12 @@ Build a calm, fast, private Windows desktop browser in Rust:
   matching, HTTP-auth support, saved-sign-ins UI, CSV import/export, and a
   password generator. In-page autofill UI and save-on-submit capture are not
   complete.
-- The adblock engine uses its serialized cache (`engine/cef/network.rs`).
-  Baseline CEF switches keep only verified flags. Experimental memory flags
-  remain gated behind measurements.
+- There is no built-in adblocker: uBlock Origin Lite DNR rules and content
+  scripts are the single blocking path (`engine/cef/extensions.rs`), and the
+  DNR block counter is the observable count. Baseline CEF switches keep only
+  verified flags (`--disable-background-networking`, `--no-pings`,
+  `--disable-sync`; `--disable-extensions` was removed in Task 9).
+  Experimental memory flags remain gated behind measurements.
 
 ### Onboarding and settings
 
@@ -210,15 +219,12 @@ Build a calm, fast, private Windows desktop browser in Rust:
   highlight on footer dots shipped with `drag_over::<DraggedTab>` in
   `shell/sidebar.rs:818,857`; pixel-proven in an isolated live run —
   sampled `#2B2B2B` vs ground on the hovered dot.)
-- Cosmetic filtering (host rules) ships: EasyList hostname hide rules
-  are built by `cosmetic_stylesheet` (`engine/cef/network.rs`, unsafe
-  selectors dropped, sorted/deduped, exceptions honored) and injected
-  as one `<style id="__tessera_cosmetic">` at main-frame load end,
-  gated by the master adblock switch, the welcome exemption, and the
-  per-site `allow_cosmetic_filters` Shields layer. Generic class/id
-  rules and procedural/scriptlet rules are NOT applied yet (no V8
-  bridge in this binding; no scriptlet execution surface) — the
-  Shields copy says the layer is host-rules only.
+- Built-in EasyList request blocking and stylesheet/script cosmetic
+  injection were removed in Task 9. Blocking and cosmetic filtering now run
+  solely through the bundled uBlock Origin Lite extension in the local
+  extension host (DNR rules + injected content scripts); the old
+  `adblock` Cargo dependency and `assets/easylist.txt` are gone. Third-party
+  Chrome/Firefox web stores remain unsupported.
 - Horizontal tab bar and Glance/peek.
 - In-page autofill UI/capture, WebAuthn/passkeys, Widevine,
   multi-window, installer/updater, screen-reader page tree, and AI features.
@@ -335,9 +341,9 @@ notes: `docs/prototype/DEVELOPMENT_REPORT.md` §7.
   `shell/sidebar.rs:818,857`; live pixel-proven). Isolated live checks use
   `TESSERA_PROFILE_DIR` (DB + CEF cache under one temp dir); fresh-profile
   first paint is screenshot-verified.
-- Cosmetic filtering host-rules only shipment (see above): generic
-  and procedural/scriptlet rules remain unapplied; no toggle beyond
-  the per-site relax layer is offered or claimed.
+- Ads/tracker blocking and cosmetic filtering depend on the bundled uBlock
+  Origin Lite extension (see above); per-site ads/cosmetic relaxation is done
+  in the extension popup, not in Tessera's Shields panel.
 - HTML welcome in-app verification: the detected-browsers push,
   exact-id import resolution, confirmed completion, fonts, and the
   visual pass are implemented and unit/DOM-verified, but the

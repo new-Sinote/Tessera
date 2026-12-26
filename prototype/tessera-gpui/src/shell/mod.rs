@@ -7854,26 +7854,26 @@ mod tests {
         let mut shell = BrowserShell::new_for_test(Session::starter());
         shell.toggle_shields_layer(
             "example.com",
-            |ov| ov.allow_ads_trackers = !ov.allow_ads_trackers,
-            "ads/trackers",
+            |ov| ov.allow_third_party_cookies = !ov.allow_third_party_cookies,
+            "third-party cookies",
         );
         assert!(shell
             .shields_cache
             .get("example.com")
-            .is_some_and(|ov| ov.allow_ads_trackers));
+            .is_some_and(|ov| ov.allow_third_party_cookies));
         // Toggling back to default removes the row.
         shell.toggle_shields_layer(
             "example.com",
-            |ov| ov.allow_ads_trackers = !ov.allow_ads_trackers,
-            "ads/trackers",
+            |ov| ov.allow_third_party_cookies = !ov.allow_third_party_cookies,
+            "third-party cookies",
         );
         assert!(!shell.shields_cache.contains_key("example.com"));
         // Private active tab: refused, nothing stored.
         shell.new_private_tab();
         shell.toggle_shields_layer(
             "example.com",
-            |ov| ov.allow_ads_trackers = true,
-            "ads/trackers",
+            |ov| ov.allow_third_party_cookies = true,
+            "third-party cookies",
         );
         assert!(!shell.shields_cache.contains_key("example.com"));
     }

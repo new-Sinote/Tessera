@@ -242,16 +242,22 @@ Newest entries on top. Statuses: `open` · `confirmed` · `fixed` ·
 
 ## Tessera missing / blocked (from CONTEXT.md, carried in)
 
-### Cosmetic filtering — generic + procedural rules not applied
-- **Status:** partial (host rules shipped 2026-12-25, `101381a`)
-- Hostname EasyList `##`/`###` rules inject at load end; generic
-  class/id rules need a JS↔engine bridge (no V8 handler in this CEF
-  binding); procedural/scriptlet (`+js`) rules are never executed.
-  Shields copy states host-rules only.
+### Cosmetic filtering — owned by bundled uBlock Origin Lite
+- **Status:** fixed/rescoped 2026-12-26 (Task 9)
+- Built-in EasyList host-rule injection (`cosmetic_stylesheet`) was removed
+  along with the `adblock` dependency and `assets/easylist.txt`. Cosmetic
+  filtering and request blocking now run through the bundled uBlock Origin
+  Lite extension (DNR rules + content scripts). Per-site ads/cosmetic
+  exemptions are handled in the extension popup; Tessera's Shields panel
+  toggles only the remaining engine layers (3P cookies, referrer, WebRTC,
+  param stripping).
 
 ### Extensions runtime
-- **Status:** blocked — pinned CEF exposes no extension loading API.
-  UI honestly reports no runtime.
+- **Status:** fixed 2026-12-26 (Tasks 5–9)
+- Pinned CEF exposes no extension API, so Tessera runs its own local
+  WebExtension host (`tessera-extensions`) bridged through the CEF
+  prompt transport; Settings → Extensions manages installed extensions.
+  Third-party Chrome/Firefox web stores remain unsupported.
 
 ### WebAuthn / passkeys, Widevine
 - **Status:** blocked by pinned CEF 158 surface / DRM licensing open.

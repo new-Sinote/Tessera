@@ -15,22 +15,32 @@
 //! bundle still gate every API call.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cef::rc::Rc;
 use cef::{
-    wrap_load_handler, wrap_render_process_handler, Browser, CefString, Frame, ImplFrame,
-    ImplListValue, ImplLoadHandler, ImplProcessMessage, ImplRenderProcessHandler, ImplV8Context,
-    LoadHandler, ProcessId, ProcessMessage, RenderProcessHandler, V8Context, WrapLoadHandler,
-    WrapRenderProcessHandler,
+    wrap_load_handler, wrap_render_process_handler, Browser, CefString, Frame, ImplBrowser,
+    ImplFrame, ImplListValue, ImplLoadHandler, ImplProcessMessage, ImplRenderProcessHandler,
+    ImplV8Context, LoadHandler, ProcessId, ProcessMessage, RenderProcessHandler, V8Context,
+    WrapLoadHandler, WrapRenderProcessHandler,
 };
 
 use super::extensions::{frame_injectable, run_at_matches, RunBucket};
 use super::userfree_to_string;
 
+const BUCKET_START: u8 = 1;
+const BUCKET_END: u8 = 2;
+const BUCKET_IDLE: u8 = 4;
+
 thread_local! {
     /// Bundles pushed from the browser process: `(run_at, bundle_js)`.
     static EXT_BUNDLES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    /// Injection buckets already evaluated for each live frame document.
+    /// Dynamic `scripting.registerContentScripts` (uBlock Origin Lite)
+    /// registers after the first document may exist; late bundles then
+    /// evaluate only buckets that never saw a bundle for that document.
+    static EVALUATED: RefCell<HashMap<String, u8>> = RefCell::new(HashMap::new());
 }
 
 /// Replace the renderer's bundle cache (called on the renderer
@@ -41,9 +51,41 @@ fn set_bundles(bundles: Vec<(String, String)>) {
     });
 }
 
-fn eval_bundles(context: &mut V8Context, url: &str, bucket: RunBucket) {
+fn bucket_bit(bucket: RunBucket) -> u8 {
+    match bucket {
+        RunBucket::Start => BUCKET_START,
+        RunBucket::End => BUCKET_END,
+        RunBucket::Idle => BUCKET_IDLE,
+    }
+}
+
+fn frame_key(frame: &Frame) -> String {
+    userfree_to_string(&frame.identifier())
+}
+
+fn mark_evaluated(key: &str, bucket: RunBucket) {
+    let bit = bucket_bit(bucket);
+    EVALUATED.with(|cell| {
+        *cell.borrow_mut().entry(key.to_owned()).or_insert(0) |= bit;
+    });
+}
+
+fn already_evaluated(key: &str, bucket: RunBucket) -> bool {
+    let bit = bucket_bit(bucket);
+    EVALUATED.with(|cell| cell.borrow().get(key).is_some_and(|mask| mask & bit != 0))
+}
+
+fn reset_evaluated(key: &str) {
+    EVALUATED.with(|cell| {
+        cell.borrow_mut().remove(key);
+    });
+}
+
+/// Evaluate bundles matching `bucket` in `context`. Returns `true` when
+/// at least one bundle ran.
+fn eval_bundles(context: &mut V8Context, url: &str, bucket: RunBucket) -> bool {
     if !frame_injectable(url) {
-        return;
+        return false;
     }
     let bundles: Vec<String> = EXT_BUNDLES.with(|cell| {
         cell.borrow()
@@ -53,10 +95,10 @@ fn eval_bundles(context: &mut V8Context, url: &str, bucket: RunBucket) {
             .collect()
     });
     if bundles.is_empty() {
-        return;
+        return false;
     }
     if context.enter() == 0 {
-        return;
+        return false;
     }
     for bundle in &bundles {
         let code = CefString::from(bundle.as_str());
@@ -72,6 +114,28 @@ fn eval_bundles(context: &mut V8Context, url: &str, bucket: RunBucket) {
         );
     }
     context.exit();
+    true
+}
+
+/// Evaluate any newly delivered bundles into an already-created frame
+/// document, skipping buckets that already evaluated this document.
+fn evaluate_pending_for_frame(frame: &mut Frame) {
+    let url = userfree_to_string(&frame.url());
+    if !frame_injectable(&url) {
+        return;
+    }
+    let key = frame_key(frame);
+    let Some(mut context) = frame.v8_context() else {
+        return;
+    };
+    for bucket in [RunBucket::Start, RunBucket::End, RunBucket::Idle] {
+        if already_evaluated(&key, bucket) {
+            continue;
+        }
+        if eval_bundles(&mut context, &url, bucket) {
+            mark_evaluated(&key, bucket);
+        }
+    }
 }
 
 wrap_load_handler! {
@@ -92,9 +156,14 @@ wrap_load_handler! {
             if !frame_injectable(&url) {
                 return;
             }
+            let key = frame_key(frame);
             if let Some(mut context) = frame.v8_context() {
-                eval_bundles(&mut context, &url, RunBucket::End);
-                eval_bundles(&mut context, &url, RunBucket::Idle);
+                if eval_bundles(&mut context, &url, RunBucket::End) {
+                    mark_evaluated(&key, RunBucket::End);
+                }
+                if eval_bundles(&mut context, &url, RunBucket::Idle) {
+                    mark_evaluated(&key, RunBucket::Idle);
+                }
             }
         }
     }
@@ -118,14 +187,18 @@ wrap_render_process_handler! {
             let (Some(frame), Some(context)) = (frame, context) else {
                 return;
             };
+            let key = frame_key(frame);
+            reset_evaluated(&key);
             let url = userfree_to_string(&frame.url());
-            eval_bundles(context, &url, RunBucket::Start);
+            if eval_bundles(context, &url, RunBucket::Start) {
+                mark_evaluated(&key, RunBucket::Start);
+            }
         }
 
         fn on_process_message_received(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
@@ -142,6 +215,9 @@ wrap_render_process_handler! {
             let parsed: Vec<(String, String)> =
                 serde_json::from_str(&json).unwrap_or_default();
             set_bundles(parsed);
+            if let Some(frame) = frame {
+                evaluate_pending_for_frame(frame);
+            }
             1
         }
     }
@@ -191,4 +267,42 @@ pub(super) fn collect_bundles(
         }
     }
     out
+}
+
+/// Re-push the current bundle cache to every live tab browser. Called
+/// after `content_scripts_changed` (dynamic `scripting.registerContentScripts`
+/// such as uBlock Origin Lite registers after the first tab may already
+/// exist) and when an extension is enabled/disabled/uninstalled.
+pub(super) fn push_bundles_to_all_tabs(state: &Arc<crate::engine::cef_state::CefState>) {
+    let bundles = collect_bundles(state);
+    let targets: Vec<Browser> = super::BROWSERS.with(|browsers| {
+        browsers
+            .borrow()
+            .iter()
+            .filter(|(tab_id, _)| super::extensions::extension_view_for_tab(**tab_id).is_none())
+            .map(|(_, browser)| browser.clone())
+            .collect()
+    });
+    for browser in targets {
+        if let Some(mut frame) = browser.main_frame() {
+            push_bundles_to_frame(&mut frame, &bundles);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bucket_bit;
+    use crate::engine::cef::extensions::RunBucket;
+
+    #[test]
+    fn bucket_bits_are_distinct() {
+        let bits = [
+            bucket_bit(RunBucket::Start),
+            bucket_bit(RunBucket::End),
+            bucket_bit(RunBucket::Idle),
+        ];
+        assert_eq!(bits, [1, 2, 4]);
+        assert_eq!(bits[0] | bits[1] | bits[2], 7);
+    }
 }

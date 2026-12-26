@@ -646,8 +646,8 @@ impl BrowserShell {
     /// Pushes the four engine privacy switches to CEF after a
     /// preset/origin/catalog change (mirrors Privacy toggle wiring).
     pub(super) fn sync_engine_privacy_switches(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.set_adblock_enabled(self.settings.privacy.block_ads_trackers);
+        if let Some(engine) = &mut self.engine {
+            engine.set_ads_blocker_enabled(self.settings.privacy.block_ads_trackers);
             engine.set_block_third_party_cookies(self.settings.privacy.block_third_party_cookies);
             engine.set_https_first(self.settings.privacy.https_first);
             engine.set_block_fingerprinting(self.settings.privacy.block_fingerprinting);

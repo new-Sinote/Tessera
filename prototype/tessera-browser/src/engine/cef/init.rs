@@ -113,9 +113,6 @@ pub(super) fn ensure_initialized(
             .map_err(|error| format!("cannot create CEF cache directory: {error}"))?;
         let cache_path = cache_dir.to_string_lossy().into_owned();
         write_crash_reporter_config();
-        // Parse/load the adblock engine once (serialized cache in the
-        // CEF cache dir; EasyList parse is ~100ms, paid at startup).
-        let _ = state.adblock.ensure_loaded(&cache_dir);
 
         let settings = Settings {
             // Sandbox builds (bootstrap.exe + client DLL) run with the

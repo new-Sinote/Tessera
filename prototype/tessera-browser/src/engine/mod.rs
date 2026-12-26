@@ -31,6 +31,94 @@ pub fn cef_release_age_days(now_ms: i64) -> i64 {
     ((now_ms - CEF_RELEASE_UNIX_MS).max(0)) / 86_400_000
 }
 
+/// Manifest id of the bundled ads/tracker blocker (uBlock Origin Lite).
+pub const ADS_BLOCKER_EXTENSION_ID: &str = "uBOLiteRedux@raymondhill.net";
+
+/// State of the bundled ads/tracker blocker, derived from installed
+/// extension summaries (Task 9: uBlock Origin Lite is the only blocker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdsBlockerState {
+    Missing,
+    Disabled,
+    Enabled,
+}
+
+/// True when `summary` is the bundled ads/tracker blocker extension.
+pub fn is_ads_blocker(summary: &tessera_extensions::host::ExtSummary) -> bool {
+    summary.id == ADS_BLOCKER_EXTENSION_ID
+        || summary.name.eq_ignore_ascii_case("uBlock Origin Lite")
+}
+
+/// Derive the blocker state from the host's installed-extension list.
+pub fn ads_blocker_state(summaries: &[tessera_extensions::host::ExtSummary]) -> AdsBlockerState {
+    match summaries.iter().find(|summary| is_ads_blocker(summary)) {
+        None => AdsBlockerState::Missing,
+        Some(summary) if summary.enabled => AdsBlockerState::Enabled,
+        Some(_) => AdsBlockerState::Disabled,
+    }
+}
+
+/// Honest one-line blocker status for Shields/Settings copy.
+pub fn ads_blocker_status(summaries: &[tessera_extensions::host::ExtSummary]) -> String {
+    match ads_blocker_state(summaries) {
+        AdsBlockerState::Enabled => "Blocking: uBlock Origin Lite".to_owned(),
+        AdsBlockerState::Disabled => "Blocking: uBlock Origin Lite (disabled)".to_owned(),
+        AdsBlockerState::Missing => "Blocking: off (uBlock Origin Lite not installed)".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod ads_blocker_status_tests {
+    use super::{
+        ads_blocker_state, ads_blocker_status, is_ads_blocker, AdsBlockerState,
+        ADS_BLOCKER_EXTENSION_ID,
+    };
+    use tessera_extensions::host::{ExtKey, ExtSummary};
+
+    fn summary(id: &str, name: &str, enabled: bool) -> ExtSummary {
+        ExtSummary {
+            key: ExtKey(1),
+            id: id.to_owned(),
+            name: name.to_owned(),
+            version: "1.67.0".to_owned(),
+            description: String::new(),
+            enabled,
+            icon: None,
+            has_options: false,
+            warnings: Vec::new(),
+            rule_count: usize::from(enabled),
+        }
+    }
+
+    #[test]
+    fn engine_status_reports_ubo_lite_as_blocker() {
+        let ubo = summary(ADS_BLOCKER_EXTENSION_ID, "uBlock Origin Lite", true);
+        assert!(is_ads_blocker(&ubo));
+        assert_eq!(
+            ads_blocker_state(std::slice::from_ref(&ubo)),
+            AdsBlockerState::Enabled
+        );
+        assert_eq!(
+            ads_blocker_status(std::slice::from_ref(&ubo)),
+            "Blocking: uBlock Origin Lite"
+        );
+        let disabled = ExtSummary {
+            enabled: false,
+            rule_count: 0,
+            ..ubo.clone()
+        };
+        assert_eq!(
+            ads_blocker_state(std::slice::from_ref(&disabled)),
+            AdsBlockerState::Disabled
+        );
+        assert!(ads_blocker_status(&[disabled]).contains("disabled"));
+        let other = summary("other@example", "Other", true);
+        assert!(!is_ads_blocker(&other));
+        assert_eq!(ads_blocker_state(&[other]), AdsBlockerState::Missing);
+        assert!(ads_blocker_status(&[]).contains("not installed"));
+    }
+}
+
 #[cfg(test)]
 mod release_age_tests {
     use super::{cef_release_age_days, CEF_RELEASE_UNIX_MS};
@@ -721,8 +809,22 @@ impl Engine {
         self.inner.dev_tools_open_active()
     }
 
-    pub fn adblock_enabled(&self) -> bool {
-        cef::adblock_enabled()
+    /// Whether the bundled ads/tracker blocker extension (uBlock
+    /// Origin Lite) is installed and enabled (Task 9: the built-in
+    /// request blocker was removed; the extension is the only blocker).
+    pub fn ads_blocker_enabled(&self) -> bool {
+        self.inner.ads_blocker_enabled()
+    }
+
+    /// Honest blocker status line derived from the extension host.
+    pub fn ads_blocker_status(&self) -> String {
+        self.inner.ads_blocker_status()
+    }
+
+    /// Enable or disable the bundled ads/tracker blocker extension.
+    /// Returns false when no blocker extension is installed.
+    pub fn set_ads_blocker_enabled(&mut self, enabled: bool) -> bool {
+        self.inner.set_ads_blocker_enabled(enabled)
     }
 
     /// R6 privacy switches (synced from PrivacySettings each frame).
@@ -741,16 +843,6 @@ impl Engine {
 
     pub fn set_block_fingerprinting(&self, enabled: bool) {
         cef::set_block_fingerprinting(enabled);
-    }
-
-    pub fn set_adblock_enabled(&self, enabled: bool) {
-        cef::set_adblock_enabled(enabled);
-    }
-
-    /// Requests canceled by adblock this session (honest count for the
-    /// settings page — incremented only on an actual RV_CANCEL).
-    pub fn adblock_blocked_count(&self) -> u64 {
-        cef::adblock_blocked_count()
     }
 
     /// Requests blocked by extension DNR rules this session.

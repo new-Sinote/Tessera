@@ -80,7 +80,7 @@ pub const NETWORK_ENDPOINTS: &[NetworkEndpoint] = &[
     NetworkEndpoint {
         id: "filter_lists",
         title: "Filter-list refresh",
-        target: "(not wired — bundled EasyList snapshot is local)",
+        target: "(not wired — bundled extension rulesets are local)",
         cadence: "Designed: manual refresh of enabled lists only",
         payload: "Designed: list URLs only; no browsing data",
         disableable: true,

@@ -18,9 +18,6 @@ Third-party components
   cef crate); the CEF/Chromium binaries keep their upstream licences
   (BSD-3-Clause for CEF itself; see the distribution licences).
 - Chromium — BSD-3-Clause (see CEF distribution licences).
-- adblock-rust (`adblock` per Cargo.lock) — Mozilla Public License 2.0,
-  linked unmodified. EasyList snapshot bundled under its own terms (see
-  prototype/tessera-browser/assets/).
 - gpui / gpui-kit 0.3.0 / 1.0.0 stack (gpui, gpui-base, gpui-kit,
   gpui_platform_windows, d3d11 renderer crates) — Apache-2.0.
 - rusqlite 0.38 (bundled SQLite) — MIT; SQLite itself is public domain.

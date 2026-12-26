@@ -58,14 +58,11 @@ pub(crate) mod request;
 pub(crate) mod scheme;
 mod tasks;
 
-#[cfg(test)]
-use self::network::adblock_request_type;
 use self::network::CefResourceRequestHandler;
 #[cfg(test)]
 use self::network::FINGERPRINT_REDUCTION_SCRIPT;
 pub use self::network::{
-    adblock_blocked_count, adblock_enabled, block_fingerprinting_enabled,
-    block_third_party_cookies_enabled, https_first_enabled, set_adblock_enabled,
+    block_fingerprinting_enabled, block_third_party_cookies_enabled, https_first_enabled,
     set_block_fingerprinting, set_block_third_party_cookies, set_https_first,
 };
 
@@ -869,6 +866,12 @@ impl CefEngine {
             .lifecycle
             .shutting_down
             .store(true, Ordering::Release);
+        // Extension host lifecycle (Task 9): flush dirty storage
+        // (state.json/local.json: enabled flags, permissions, DNR dynamic
+        // rules, per-site filtering) before browsers close or CEF tears
+        // down. Runs after `shutting_down` is set so no maintenance tick
+        // reschedules, and before any exit fallback below.
+        extensions::shutdown_host(&self.state);
         self.active_tab = None;
         let tabs = std::mem::take(&mut self.tabs);
         // The welcome browser joins the shutdown close list like any tab
@@ -1813,6 +1816,35 @@ impl CefEngine {
         extensions::dnr_blocked_count()
     }
 
+    /// Whether the bundled ads/tracker blocker extension (uBlock
+    /// Origin Lite) is installed and enabled (Task 9).
+    pub fn ads_blocker_enabled(&self) -> bool {
+        matches!(
+            super::ads_blocker_state(&self.extension_summaries()),
+            super::AdsBlockerState::Enabled
+        )
+    }
+
+    /// Honest blocker status line derived from the extension host.
+    pub fn ads_blocker_status(&self) -> String {
+        super::ads_blocker_status(&self.extension_summaries())
+    }
+
+    /// Enable or disable the bundled ads/tracker blocker extension.
+    /// Returns false when no blocker extension is installed.
+    pub fn set_ads_blocker_enabled(&mut self, enabled: bool) -> bool {
+        let summaries = self.extension_summaries();
+        let Some(blocker) = summaries.iter().find(|s| super::is_ads_blocker(s)) else {
+            return false;
+        };
+        let key = blocker.key;
+        let changed = blocker.enabled != enabled;
+        if changed {
+            self.set_extension_enabled(key, enabled);
+        }
+        true
+    }
+
     /// Installed-extension summaries (Task 8 panel seam).
     pub fn extension_summaries(&self) -> Vec<tessera_extensions::host::ExtSummary> {
         extensions::extension_summaries(&self.state)
@@ -1831,13 +1863,18 @@ impl CefEngine {
         path: &std::path::Path,
     ) -> Result<tessera_extensions::host::ExtKey, String> {
         let mut ops = extensions::CefOps::new(Arc::clone(&self.state), self.waker.clone());
-        extensions::install_extension(&self.state, &mut ops, path)
+        let result = extensions::install_extension(&self.state, &mut ops, path);
+        // Start the host maintenance timer when installing into a host
+        // that had no extensions left (its timer stops when empty).
+        extensions::schedule_host_tick(&self.state, extensions::HOST_TICK_MAX_MS as i64);
+        result
     }
 
     /// Enable or disable one installed extension (Task 8 panel seam).
     pub fn set_extension_enabled(&mut self, key: tessera_extensions::host::ExtKey, enabled: bool) {
         let mut ops = extensions::CefOps::new(Arc::clone(&self.state), self.waker.clone());
         extensions::set_extension_enabled(&self.state, &mut ops, key, enabled);
+        extensions::schedule_host_tick(&self.state, extensions::HOST_TICK_MAX_MS as i64);
     }
 
     /// Uninstall one installed extension, stopping it and deleting its
@@ -1847,7 +1884,10 @@ impl CefEngine {
         key: tessera_extensions::host::ExtKey,
     ) -> Result<(), String> {
         let mut ops = extensions::CefOps::new(Arc::clone(&self.state), self.waker.clone());
-        extensions::uninstall_extension(&self.state, &mut ops, key)
+        let result = extensions::uninstall_extension(&self.state, &mut ops, key);
+        // The next tick stops the timer if the host is now empty.
+        extensions::schedule_host_tick(&self.state, extensions::HOST_TICK_MAX_MS as i64);
+        result
     }
 
     /// Open the first enabled extension's action popup (Task 7).
@@ -2315,23 +2355,6 @@ mod tests {
             SaveAs
         );
         assert_eq!(download_policy("https://example.com/x", ".exe"), AutoSave);
-    }
-
-    #[test]
-    fn adblock_request_type_maps_cef_resource_types() {
-        assert_eq!(super::adblock_request_type(0), "document");
-        assert_eq!(super::adblock_request_type(1), "subdocument");
-        assert_eq!(super::adblock_request_type(2), "stylesheet");
-        assert_eq!(super::adblock_request_type(3), "script");
-        assert_eq!(super::adblock_request_type(4), "image");
-        assert_eq!(super::adblock_request_type(5), "font");
-        assert_eq!(super::adblock_request_type(8), "media");
-        assert_eq!(super::adblock_request_type(12), "image");
-        assert_eq!(super::adblock_request_type(13), "xmlhttprequest");
-        assert_eq!(super::adblock_request_type(14), "ping");
-        assert_eq!(super::adblock_request_type(16), "csp_report");
-        assert_eq!(super::adblock_request_type(99), "other");
-        assert_eq!(super::adblock_request_type(-1), "other");
     }
 
     #[test]

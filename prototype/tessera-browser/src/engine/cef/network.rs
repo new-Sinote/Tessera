@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cef::rc::Rc;
 use cef::{
@@ -14,49 +14,8 @@ use crate::engine::{ProtocolConsentEvent, UiWaker};
 use super::request::{request_probe_enabled, url_scheme};
 
 use super::userfree_to_string;
-
-/// R3 adblock: bundled EasyList snapshot (`assets/easylist.txt`,
-/// fetched 2026-12-19 from easylist.to; an `easylist.txt` beside the
-/// exe overrides it for updates). Parsed once at engine init and
-/// cached serialized (`easylist.bin`) in the CEF cache dir. Local
-/// only — no runtime list fetching yet.
-#[derive(Default)]
-pub(crate) struct AdblockRegistry {
-    pub(crate) engine: OnceLock<Option<Arc<adblock::Engine>>>,
-}
-
-impl AdblockRegistry {
-    /// Load the engine once (serialized cache in `cache_dir`); later
-    /// calls return the cached slot unchanged.
-    pub(crate) fn ensure_loaded(
-        &self,
-        cache_dir: &std::path::Path,
-    ) -> &Option<Arc<adblock::Engine>> {
-        self.engine.get_or_init(|| load_adblock_engine(cache_dir))
-    }
-
-    pub(crate) fn loaded_engine(&self) -> Option<&Arc<adblock::Engine>> {
-        self.engine.get().and_then(|engine| engine.as_ref())
-    }
-}
-static ADBLOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub(super) static ADBLOCK_BLOCKED_COUNT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-pub fn adblock_enabled() -> bool {
-    ADBLOCK_ENABLED.load(Ordering::Acquire)
-}
-
-pub fn set_adblock_enabled(enabled: bool) {
-    ADBLOCK_ENABLED.store(enabled, Ordering::Release);
-}
-
-pub fn adblock_blocked_count() -> u64 {
-    ADBLOCK_BLOCKED_COUNT.load(Ordering::Acquire)
-}
-
-/// R6 privacy enforcement switches (settings-synced atomics, same
-/// pattern as adblock). Defaults match `PrivacySettings` defaults.
+/// R6 privacy enforcement switches (settings-synced atomics). Defaults
+/// match `PrivacySettings` defaults.
 static BLOCK_THIRD_PARTY_COOKIES: AtomicBool = AtomicBool::new(true);
 static HTTPS_FIRST: AtomicBool = AtomicBool::new(true);
 static BLOCK_FINGERPRINTING: AtomicBool = AtomicBool::new(true);
@@ -217,108 +176,6 @@ pub(super) const WEBRTC_UDP_RESTRICT_SCRIPT: &str = "try{const OrigRTC=window.RT
 const Wrapped=function(cfg,...rest){cfg=cfg||{};cfg.iceTransportPolicy='relay';return new OrigRTC(cfg,...rest);};\
 Wrapped.prototype=OrigRTC.prototype;Object.setPrototypeOf(Wrapped,OrigRTC);Wrapped.__tessera=1;\
 window.RTCPeerConnection=Wrapped;}}catch(e){}";
-
-/// Cosmetic filtering (F4 layer): EasyList `##`/`###` hide rules are
-/// applied as one injected `<style>` at load end. Selectors come from
-/// the adblock engine's `url_cosmetic_resources` (hostname-specific +
-/// exceptions, generichide-aware). Generic class/id rules need a
-/// JS↔engine bridge this CEF binding does not expose (no V8 handler),
-/// and procedural/scriptlet rules are intentionally NOT executed
-/// (no JS-injection surface); both stay unapplied and the Shields
-/// copy says the layer is host-rules only.
-// SAFETY (style injection): selectors are list data, never page/JS
-// input — anything containing CSS/JS breakout characters (`{ } < >`,
-// quotes, backslash-semicolon tricks) is dropped here before it can
-// reach the stylesheet, and the stylesheet itself is JSON-encoded
-// into the injection script.
-pub(super) const COSMETIC_SELECTOR_MAX_LEN: usize = 512;
-
-/// True when `sel` is safe to emit into a stylesheet: non-empty,
-/// bounded length, and free of characters that could break out of a
-/// `selector{display:none!important}` rule or the surrounding script.
-fn cosmetic_selector_safe(sel: &str) -> bool {
-    !sel.is_empty()
-        && sel.len() <= COSMETIC_SELECTOR_MAX_LEN
-        && !sel.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '{' | '}' | '<' | '>' | '"' | '\'' | '`' | '\\' | ';' | '\n' | '\r'
-                )
-        })
-}
-
-/// Builds the hide stylesheet from engine hide selectors minus the
-/// per-host exceptions. Sorted + deduped for deterministic output
-/// (HashSet iteration order must never leak into injected CSS).
-pub(super) fn cosmetic_stylesheet(
-    hide: &std::collections::HashSet<String>,
-    exceptions: &std::collections::HashSet<String>,
-) -> String {
-    let mut selectors: Vec<&str> = hide
-        .iter()
-        .map(String::as_str)
-        .filter(|sel| !exceptions.contains(*sel) && cosmetic_selector_safe(sel))
-        .collect();
-    selectors.sort_unstable();
-    selectors.dedup();
-    let mut css = String::with_capacity(selectors.len() * 32);
-    for sel in selectors {
-        css.push_str(sel);
-        css.push_str("{display:none!important}");
-    }
-    css
-}
-
-/// Cosmetic injection gate: master adblock switch AND a non-welcome
-/// frame AND no per-site `allow_cosmetic_filters` relaxation. Private
-/// tabs call this with `SiteShieldsOverride::default()` (relaxations
-/// never apply there, matching the WebRTC gate).
-pub(super) fn cosmetic_injection_allowed(
-    adblock_on: bool,
-    is_welcome: bool,
-    ov: &crate::core::shields::SiteShieldsOverride,
-) -> bool {
-    adblock_on && !is_welcome && !ov.allow_cosmetic_filters
-}
-
-/// JSON-string-escape `s` for embedding in an injected script (no
-/// serde dependency needed; escapes ", \, and control chars, and
-/// neutralizes `</script`-style breakouts via `<` escaping).
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            c if c.is_control() => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Wraps a hide stylesheet in the load-end injection script: appends
-/// one `<style id="__tessera_cosmetic">` to `<head>` (idempotent —
-/// re-injection replaces the previous sheet). Starts with `try{`
-/// like every other injected script in this module.
-pub(super) fn cosmetic_css_injection_script(css: &str) -> String {
-    format!(
-        "try{{const s=document.createElement('style');s.id='__tessera_cosmetic';\
-s.textContent={};(document.head||document.documentElement).appendChild(s);}}catch(e){{}}",
-        json_escape(css)
-    )
-}
-
 fn url_host(value: &str) -> Option<String> {
     let rest = value
         .split_once("://")
@@ -339,70 +196,6 @@ fn url_host(value: &str) -> Option<String> {
         None
     } else {
         Some(host)
-    }
-}
-
-/// FNV-1a 64-bit hash — cache-invalidation fingerprint for the list
-/// text (not security-relevant; std's SipHash would also do).
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-pub(super) fn load_adblock_engine(cache_dir: &std::path::Path) -> Option<Arc<adblock::Engine>> {
-    // Resolve the list text first so the serialized cache can be
-    // validated against it: an external easylist.txt (or a new bundled
-    // snapshot in a new build) must not be shadowed forever by a stale
-    // easylist.bin from the persistent CEF cache dir.
-    let text = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("easylist.txt")))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .unwrap_or_else(|| include_str!("../../../assets/easylist.txt").to_owned());
-    let fingerprint = format!("{:016x}", fnv1a64(text.as_bytes()));
-    let bin_path = cache_dir.join("easylist.bin");
-    let meta_path = cache_dir.join("easylist.bin.meta");
-    let cache_valid = std::fs::read_to_string(&meta_path)
-        .map(|stored| stored.trim() == fingerprint)
-        .unwrap_or(false);
-    if cache_valid {
-        if let Ok(bytes) = std::fs::read(&bin_path) {
-            let mut engine = adblock::Engine::new_with_list_text(String::new());
-            if engine.deserialize(&bytes).is_ok() {
-                return Some(Arc::new(engine));
-            }
-            eprintln!("tessera: adblock serialized cache unreadable; reparsing list");
-        }
-    }
-    let engine = adblock::Engine::new_with_list_text(text);
-    if let Err(err) = std::fs::write(&bin_path, engine.serialize()) {
-        eprintln!("tessera: adblock cache write failed: {err}");
-    } else {
-        let _ = std::fs::write(&meta_path, &fingerprint);
-    }
-    Some(Arc::new(engine))
-}
-
-/// Map a CEF `cef_resource_type_t` discriminant to an adblock-rust
-/// request-type string.
-pub(super) fn adblock_request_type(resource_type: i32) -> &'static str {
-    match resource_type {
-        0 => "document",
-        1 => "subdocument",
-        2 => "stylesheet",
-        3 => "script",
-        4 | 12 => "image",
-        5 => "font",
-        7 | 17 => "object",
-        8 => "media",
-        13 => "xmlhttprequest",
-        14 => "ping",
-        16 => "csp_report",
-        _ => "other",
     }
 }
 
@@ -586,7 +379,7 @@ wrap_resource_request_handler! {
             // load one — a subframe or settled foreign frame is cancelled
             // here, before the factory ever sees it. Other welcome
             // requests (document, fonts, favicons) pass straight through
-            // to the scheme factory (no referrer/adblock mangling).
+            // to the scheme factory (no referrer/DNR mangling).
             if url_scheme(&url) == crate::core::welcome_action::WELCOME_SCHEME {
                 if !self.is_welcome {
                     return ReturnValue::CANCEL;
@@ -622,9 +415,9 @@ wrap_resource_request_handler! {
                 shields_override_for(&self.state, &first_party)
             };
             // B4 (audit): referrer trimming is INDEPENDENT of the
-            // adblock gate and of the ads relaxation — it runs for
-            // every request (navigations included) unless this site
-            // explicitly allows the full referrer.
+            // extension DNR blocker — it runs for every request
+            // (navigations included) unless this site explicitly
+            // allows the full referrer.
             if !shields.allow_full_referrer {
                 let referrer = userfree_to_string(&request.referrer_url());
                 if !referrer.is_empty() {
@@ -644,10 +437,11 @@ wrap_resource_request_handler! {
                     }
                 }
             }
-            // Extension DNR (Task 5): evaluated BEFORE the built-in
-            // blocker. Block/Redirect/Upgrade are terminal; Allow
-            // overrides the built-in; Pass falls through to it.
-            // Extension-scheme requests themselves are never DNR'd.
+            // Extension DNR is the single request-blocking path (Task 9:
+            // the built-in request blocker was removed; uBlock Origin
+            // Lite owns blocking). Block/Redirect/Upgrade are terminal; Allow and
+            // Pass continue the request unchanged. Extension-scheme
+            // requests themselves are never DNR'd.
             if url_scheme(&url) != "tessera-extension" {
                 let resource = request.resource_type();
                 let resource_raw: cef::sys::cef_resource_type_t = *resource.as_ref();
@@ -697,50 +491,6 @@ wrap_resource_request_handler! {
                     super::extensions::DnrDecision::Pass => {}
                 }
             }
-            if self.is_navigation || !adblock_enabled() || shields.allow_ads_trackers {
-                return ReturnValue::CONTINUE;
-            }
-            let Some(engine) = self.state.adblock.loaded_engine() else {
-                return ReturnValue::CONTINUE;
-            };
-            let source = {
-                let referrer = userfree_to_string(&request.referrer_url());
-                if referrer.is_empty() {
-                    self.request_initiator.clone()
-                } else {
-                    referrer
-                }
-            };
-            if source.is_empty() {
-                // No initiator/referrer: adblock-rust would treat the
-                // request as third-party, over-matching third-party-only
-                // rules (e.g. favicons). Fail open instead.
-                return ReturnValue::CONTINUE;
-            }
-            let resource = request.resource_type();
-            let resource_raw: cef::sys::cef_resource_type_t = *resource.as_ref();
-            let method = userfree_to_string(&request.method());
-            let Ok(blocking_request) = adblock::request::Request::new(
-                &url,
-                &source,
-                adblock_request_type(resource_raw as i32),
-                if method.is_empty() { "GET" } else { &method },
-            ) else {
-                return ReturnValue::CONTINUE;
-            };
-            if engine.check_network_request(&blocking_request).should_block() {
-                let count =
-                    ADBLOCK_BLOCKED_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
-                if request_probe_enabled() {
-                    eprintln!("REQUEST_PROBE adblock_blocked url={url}");
-                }
-                // Wake at most every 16 blocks (settings counter
-                // refresh); per-request wakes storm the UI thread.
-                if count.is_multiple_of(16) {
-                    self.waker.engine_wake();
-                }
-                return ReturnValue::CANCEL;
-            }
             ReturnValue::CONTINUE
         }
     }
@@ -748,10 +498,7 @@ wrap_resource_request_handler! {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        cosmetic_css_injection_script, cosmetic_injection_allowed, cosmetic_stylesheet,
-        https_upgrade, trimmed_referrer,
-    };
+    use super::{https_upgrade, trimmed_referrer};
 
     #[test]
     fn https_upgrade_skips_loopback_hosts() {
@@ -825,107 +572,5 @@ mod tests {
         );
         // Unparsable inputs drop.
         assert_eq!(trimmed_referrer("not a url", "https://b.example/"), None);
-    }
-
-    #[test]
-    fn cosmetic_stylesheet_dedupes_sorts_and_respects_exceptions() {
-        use std::collections::HashSet;
-        let mut hide: HashSet<String> = HashSet::new();
-        hide.insert(".b-ad".to_owned());
-        hide.insert("#a-ad".to_owned());
-        let mut exc: HashSet<String> = HashSet::new();
-        exc.insert(".keep".to_owned());
-        let css = cosmetic_stylesheet(&hide, &exc);
-        assert_eq!(
-            css,
-            "#a-ad{display:none!important}.b-ad{display:none!important}"
-        );
-        // Exception removes a hide selector entirely.
-        exc.insert("#a-ad".to_owned());
-        assert_eq!(
-            cosmetic_stylesheet(&hide, &exc),
-            ".b-ad{display:none!important}"
-        );
-        // Empty in, empty out.
-        assert_eq!(cosmetic_stylesheet(&HashSet::new(), &HashSet::new()), "");
-    }
-
-    #[test]
-    fn cosmetic_stylesheet_skips_unsafe_selectors() {
-        use std::collections::HashSet;
-        let mut hide: HashSet<String> = HashSet::new();
-        // Breakout attempts must never reach the stylesheet/injection JS.
-        hide.insert(".x{}body{display:block".to_owned());
-        hide.insert(".ok".to_owned());
-        let css = cosmetic_stylesheet(&hide, &HashSet::new());
-        assert_eq!(css, ".ok{display:none!important}", "css: {css}");
-        assert!(!css.contains("body{display:block"));
-    }
-
-    #[test]
-    fn cosmetic_injection_gate_covers_master_shields_and_welcome() {
-        use crate::core::shields::SiteShieldsOverride;
-        // Signature: (adblock_on, is_welcome, override).
-        // Master off blocks everything.
-        assert!(!cosmetic_injection_allowed(
-            false,
-            false,
-            &SiteShieldsOverride::default()
-        ));
-        // Welcome browser never injects (first-party setup UI).
-        assert!(!cosmetic_injection_allowed(
-            true,
-            true,
-            &SiteShieldsOverride::default()
-        ));
-        // Per-site allow_cosmetic_filters relaxes this origin only.
-        let ov = SiteShieldsOverride {
-            allow_cosmetic_filters: true,
-            ..SiteShieldsOverride::default()
-        };
-        assert!(!cosmetic_injection_allowed(true, false, &ov));
-        // Defaults inject.
-        assert!(cosmetic_injection_allowed(
-            true,
-            false,
-            &SiteShieldsOverride::default()
-        ));
-    }
-
-    #[test]
-    fn cosmetic_script_escapes_json_and_starts_with_try() {
-        let script = cosmetic_css_injection_script(".a\\b\"c{display:none!important}");
-        assert!(script.starts_with("try{"), "script: {script}");
-        assert!(script.contains("textContent"), "script: {script}");
-        // No raw unescaped quote breakout from the payload.
-        assert!(!script.contains(".a\\b\"c{"));
-    }
-
-    #[test]
-    fn cosmetic_resources_from_bundled_easylist_hide_host_rules_and_generics() {
-        // Integration pin against the real bundled list. adblock-rust
-        // splits cosmetic rules: hostname-specific hides surface via
-        // url_cosmetic_resources, while generic class/id rules are
-        // queried separately via hidden_class_id_selectors (the ones
-        // the in-page observer will drive). Both paths must work over
-        // the shipped list text, and generichide must be false here.
-        let engine = adblock::Engine::new_with_list_text(
-            include_str!("../../../assets/easylist.txt").to_owned(),
-        );
-        let res = engine.url_cosmetic_resources("https://example.com/");
-        let css = cosmetic_stylesheet(&res.hide_selectors, &res.exceptions);
-        assert!(!css.is_empty(), "hostname hides missing: {css}");
-        assert!(css.contains("[data-ad"), "attr hides missing: {css}");
-        assert!(!res.generichide);
-        let generic = engine.hidden_class_id_selectors(["AD_160"], ["AD_160"], &res.exceptions);
-        assert!(
-            generic.iter().any(|sel| sel.contains("AD_160")),
-            "generic AD_160 missing: {generic:?}"
-        );
-        let css2 = cosmetic_stylesheet(
-            &generic.into_iter().collect(),
-            &std::collections::HashSet::new(),
-        );
-        assert!(css2.contains("AD_160"), "generic css missing: {css2}");
     }
 }

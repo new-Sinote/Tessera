@@ -2407,7 +2407,7 @@ mod tests {
         let mut store = ProfileStore::open_in_memory()?;
         assert_eq!(store.shields_override_for("example.com")?, None);
         let ov = SiteShieldsOverride {
-            allow_ads_trackers: true,
+            allow_third_party_cookies: true,
             disable_param_stripping: true,
             ..SiteShieldsOverride::default()
         };

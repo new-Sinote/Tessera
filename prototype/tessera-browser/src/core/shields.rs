@@ -1,26 +1,23 @@
 //! Phase 6B: per-site Shields overrides (pure data + store keys).
 //!
-//! An override relaxes one or more privacy layers for one origin
-//! (ads/trackers, third-party cookies, cosmetic filters, referrer,
-//! WebRTC, param stripping) without dropping global blocking; the
-//! UX offers one-click single-layer toggles. Param stripping is
-//! enforced engine-side in `on_before_browse` (6E); the remaining
-//! layers land with their enforcement slices. This module is
-//! data + persistence keys only. Private-tab rule: callers must
-//! never persist overrides for private tabs (shell-side rule,
-//! storage doc; the store itself is host-keyed only).
+//! An override relaxes one or more engine-enforced privacy layers for
+//! one origin (third-party cookies, referrer, WebRTC, param stripping)
+//! without dropping global blocking; the UX offers one-click
+//! single-layer toggles. Ads/trackers and cosmetic filtering are owned
+//! by the bundled uBlock Origin Lite extension (Task 9), so their
+//! per-site state lives in the extension popup, not in this struct.
+//! Param stripping is enforced engine-side in `on_before_browse` (6E).
+//! This module is data + persistence keys only. Private-tab rule:
+//! callers must never persist overrides for private tabs (shell-side
+//! rule, storage doc; the store itself is host-keyed only).
 
 use serde::{Deserialize, Serialize};
 
 /// Per-site Shields relaxation (all false = global defaults).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteShieldsOverride {
-    /// Allow ads/trackers despite the global blocker.
-    pub allow_ads_trackers: bool,
     /// Allow third-party cookies (save + send) for this origin.
     pub allow_third_party_cookies: bool,
-    /// Skip cosmetic filtering for this origin.
-    pub allow_cosmetic_filters: bool,
     /// Send the full cross-origin Referer (no trimming).
     pub allow_full_referrer: bool,
     /// Allow WebRTC without IP-leak protection for this origin.
@@ -32,9 +29,7 @@ pub struct SiteShieldsOverride {
 impl SiteShieldsOverride {
     /// True when every layer is at its global default (no row needed).
     pub fn is_default(&self) -> bool {
-        !self.allow_ads_trackers
-            && !self.allow_third_party_cookies
-            && !self.allow_cosmetic_filters
+        !self.allow_third_party_cookies
             && !self.allow_full_referrer
             && !self.allow_webrtc
             && !self.disable_param_stripping
@@ -68,16 +63,15 @@ pub fn shields_host_key(origin_or_url: &str) -> Option<String> {
 }
 
 /// Bitmask packing for the `shields_overrides.mask` column.
+///
+/// Bits 0 (ads/trackers) and 2 (cosmetic filters) are retired since
+/// Task 9 (the uBlock Origin Lite extension owns those layers) and are
+/// kept reserved so existing rows keep their live bits: 1 = third-party
+/// cookies, 3 = full referrer, 4 = WebRTC, 5 = param stripping.
 pub fn override_to_mask(ov: &SiteShieldsOverride) -> i64 {
     let mut mask: i64 = 0;
-    if ov.allow_ads_trackers {
-        mask |= 1 << 0;
-    }
     if ov.allow_third_party_cookies {
         mask |= 1 << 1;
-    }
-    if ov.allow_cosmetic_filters {
-        mask |= 1 << 2;
     }
     if ov.allow_full_referrer {
         mask |= 1 << 3;
@@ -91,12 +85,11 @@ pub fn override_to_mask(ov: &SiteShieldsOverride) -> i64 {
     mask
 }
 
-/// Unpacks a stored mask (unknown high bits ignored).
+/// Unpacks a stored mask (retired bits 0/2 and unknown high bits are
+/// ignored, so pre-Task-9 rows migrate tolerantly without a write).
 pub fn override_from_mask(mask: i64) -> SiteShieldsOverride {
     SiteShieldsOverride {
-        allow_ads_trackers: mask & (1 << 0) != 0,
         allow_third_party_cookies: mask & (1 << 1) != 0,
-        allow_cosmetic_filters: mask & (1 << 2) != 0,
         allow_full_referrer: mask & (1 << 3) != 0,
         allow_webrtc: mask & (1 << 4) != 0,
         disable_param_stripping: mask & (1 << 5) != 0,
@@ -113,19 +106,26 @@ mod tests {
         assert_eq!(override_to_mask(&SiteShieldsOverride::default()), 0);
         assert_eq!(override_from_mask(0), SiteShieldsOverride::default());
         let full = SiteShieldsOverride {
-            allow_ads_trackers: true,
             allow_third_party_cookies: true,
-            allow_cosmetic_filters: true,
             allow_full_referrer: true,
             allow_webrtc: true,
             disable_param_stripping: true,
         };
         assert!(!full.is_default());
-        assert_eq!(override_to_mask(&full), 0b11_1111);
+        // Stored layout keeps bits 1, 3, 4, 5 (bits 0 and 2 are retired
+        // ads/cosmetic relaxations and stay reserved).
+        assert_eq!(override_to_mask(&full), 0b11_1010);
+        assert_eq!(override_from_mask(0b11_1010), full);
+        // Legacy masks carrying the retired ads (bit 0) / cosmetic (bit 2)
+        // bits still read tolerantly: retired bits are ignored.
         assert_eq!(override_from_mask(0b11_1111), full);
+        assert_eq!(
+            override_from_mask(0b0000_0101),
+            SiteShieldsOverride::default()
+        );
         // Unknown high bits are ignored, known bits survive.
         assert_eq!(
-            override_from_mask(0b11_1111 | (1 << 40)),
+            override_from_mask(0b11_1010 | (1 << 40)),
             full,
             "high bits ignored"
         );
@@ -133,6 +133,7 @@ mod tests {
             disable_param_stripping: true,
             ..SiteShieldsOverride::default()
         };
+        assert_eq!(override_to_mask(&one), 1 << 5);
         assert_eq!(override_from_mask(override_to_mask(&one)), one);
     }
 

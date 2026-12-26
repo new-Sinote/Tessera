@@ -116,6 +116,31 @@ impl MatchPattern {
     pub fn matches_str(&self, s: &str) -> bool {
         Url::parse(s).is_ok_and(|u| self.matches(&u))
     }
+    /// Whether every URL matched by `other` is also matched by `self`
+    /// (match-pattern subsumption). Used for host-permission containment:
+    /// a manifest `host_permissions` entry such as `<all_urls>` already
+    /// grants every narrower origin pattern an extension requests.
+    pub fn covers(&self, other: &MatchPattern) -> bool {
+        let scheme_ok = match &*self.scheme {
+            "" => matches!(
+                &*other.scheme,
+                "" | "*" | "http" | "https" | "ws" | "wss" | "file" | "ftp" | "data" | "urn"
+            ),
+            "*" => matches!(&*other.scheme, "*" | "http" | "https" | "ws" | "wss"),
+            s => s == &*other.scheme,
+        };
+        let host_ok = if &*self.host == "*" {
+            true
+        } else if &*other.host == "*" {
+            false
+        } else if self.sub {
+            domain(&other.host, &self.host)
+        } else {
+            !other.sub && other.host == self.host
+        };
+        let path_ok = matches!(&*self.path, "*" | "/*") || self.path == other.path;
+        scheme_ok && host_ok && path_ok
+    }
 }
 /// Match a whole string with star and single-character wildcards.
 pub fn glob_matches(glob: &str, s: &str) -> bool {

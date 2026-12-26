@@ -1,4 +1,24 @@
 use super::*;
+/// Whether a granted host pattern `granted` covers `wanted`.
+///
+/// Permissions may contain plain API names (`tabs`, `storage`) that are
+/// not match patterns; those only ever match by exact string equality
+/// (handled by [`covered_by`]), so an unparsable pair is not covered.
+fn pattern_covers(granted: &str, wanted: &str) -> bool {
+    match (MatchPattern::parse(granted), MatchPattern::parse(wanted)) {
+        (Ok(g), Ok(w)) => g.covers(&w),
+        _ => false,
+    }
+}
+
+/// Whether any granted entry is `wanted` verbatim or is a host pattern
+/// that covers it (for example `<all_urls>` covers `*://*.example.com/*`).
+fn covered_by<'a>(granted: impl IntoIterator<Item = &'a String>, wanted: &str) -> bool {
+    granted
+        .into_iter()
+        .any(|g| g == wanted || pattern_covers(g, wanted))
+}
+
 fn keys(v: &Value) -> Result<Vec<String>, String> {
     if let Some(s) = v.as_str() {
         Ok(vec![s.into()])
@@ -362,7 +382,7 @@ impl Ext {
         want.extend(strings(&p["origins"])?);
         let required = |s: &String| {
             self.inst.manifest.permissions.contains(s)
-                || self.inst.manifest.host_permissions.contains(s)
+                || covered_by(&self.inst.manifest.host_permissions, s)
         };
         match m {
             "getAll" => {
@@ -378,7 +398,7 @@ impl Ext {
             "contains" => {
                 return Ok(json!(
                     want.iter()
-                        .all(|s| required(s) || self.state.granted.contains(s))
+                        .all(|s| required(s) || covered_by(&self.state.granted, s))
                 ));
             }
             "request" => {
@@ -386,19 +406,28 @@ impl Ext {
                 if want.iter().any(|s| {
                     !required(s)
                         && !self.manifest.optional_permissions.contains(s)
-                        && !hosts.contains(s)
+                        && !covered_by(&hosts, s)
                 }) {
                     return Ok(json!(false));
                 }
-                self.state
-                    .granted
-                    .extend(want.into_iter().filter(|s| !required(s)))
+                // Already-granted (or manifest-covered) permissions need no
+                // new grant; only genuinely new optional entries are stored.
+                let grant: Vec<String> = want
+                    .into_iter()
+                    .filter(|s| !required(s) && !covered_by(&self.state.granted, s))
+                    .collect();
+                if grant.is_empty() {
+                    return Ok(json!(true));
+                }
+                self.state.granted.extend(grant);
             }
             "remove" => {
                 if want.iter().any(required) {
                     return Ok(json!(false));
                 }
-                self.state.granted.retain(|s| !want.contains(s))
+                self.state
+                    .granted
+                    .retain(|s| !want.iter().any(|w| w == s || pattern_covers(w, s)));
             }
             _ => return Ok(Null),
         }

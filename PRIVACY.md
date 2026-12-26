@@ -11,10 +11,10 @@ Network activity.
 
 | Traffic | State | Notes |
 |---|---|---|
-| Web pages you visit (CEF/Chromium) | `verified` | Normal browser traffic. Third-party cookies blocked, HTTP upgraded to HTTPS, ads/trackers filtered by a bundled EasyList snapshot (settings toggles, all enforced). |
+| Web pages you visit (CEF/Chromium) | `verified` | Normal browser traffic. Third-party cookies blocked, HTTP upgraded to HTTPS, ads/trackers and cosmetic filtering handled by the bundled uBlock Origin Lite extension (DNR rules + content scripts; settings toggle enforced). |
 | Address-bar search | `verified` | DuckDuckGo template; only on submit; sends your query text. |
 | Weekly version-only update check | `not implemented` | Designed (backlog D3), not wired. Sends nothing today. |
-| Filter-list refreshes | `not implemented` | Bundled EasyList snapshot is local (`assets/easylist.txt`, parsed at startup, cached in the CEF cache dir). No refresh fetch exists yet. |
+| Filter-list refreshes | `not implemented` | Bundled uBlock Origin Lite rulesets are local (`assets/extensions/ublock-origin-lite/`). No extension/rule-list refresh fetch exists yet. |
 | Safe Browsing | `verified` (none) | Owner decision G5: **none**. Tessera sends no URL-reputation lookups and ships no Safe Browsing list. |
 | Crash reports | `verified` (local-only) | Owner decision S8: **local-only, no upload server**. `crash_reporter.cfg` has no ServerURL; dumps stay under `%LOCALAPPDATA%\Tessera\User Data`. Nothing uploads. |
 | Telemetry / analytics | `verified` (none) | Tessera ships no telemetry. No analytics SDK, no version ping, no identifier. |

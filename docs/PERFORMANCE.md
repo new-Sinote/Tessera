@@ -6,8 +6,9 @@ claims. Benchmarks themselves are owner-gated (backlog R6/R7).
 
 ## What exists (`partial` — instrumentation present, numbers unproven)
 
-- Startup: adblock EasyList parse (~100 ms, paid once, then served
-  from the serialized `easylist.bin` cache in the CEF cache dir).
+- Startup: no built-in filter-list parse; the extension host initializes
+  lazily and the bundled uBlock Origin Lite extension owns DNR rulesets
+  and content scripts. No startup number is claimed until measured.
 - Tab lifecycle: discard/archive policy (R4a) frees renderer memory
   for idle tabs; audible/pinned/split tabs are exempt.
 - Storage: WAL + `wal_checkpoint(PASSIVE)` + `PRAGMA optimize` at

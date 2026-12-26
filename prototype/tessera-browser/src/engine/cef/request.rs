@@ -318,10 +318,10 @@ wrap_request_handler! {
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
             // S6: always install — on_protocol_execution must be
-            // reachable even with adblock/cookies off (deny-first is
-            // the only thing standing between a page and a silent OS
-            // launch). The other callbacks no-op when their feature
-            // is off (adblock check / cookie filter both guard).
+            // reachable even with the DNR blocker/cookies off (deny-first
+            // is the only thing standing between a page and a silent OS
+            // launch). The other callbacks no-op when their feature is
+            // off (DNR returns Pass / cookie filter guards).
             let (is_private, is_welcome) = {
                 let state = lock_state(&self.shared);
                 (state.private, state.welcome)

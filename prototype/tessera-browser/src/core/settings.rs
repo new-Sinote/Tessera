@@ -423,7 +423,7 @@ pub const FEATURES_V2: &[FeatureDef] = &[
         id: "block_ads_trackers",
         title: "Block ads and trackers",
         category: "Privacy",
-        summary: "Local EasyList request filtering; no external blocking service.",
+        summary: "Delegates to the bundled uBlock Origin Lite extension (DNR rules + content scripts); no external blocking service.",
         class: FeatureClass::Optional,
         cost: CostBadge::LocalOnly,
         implemented: true,
