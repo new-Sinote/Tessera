@@ -19,9 +19,6 @@ Tessera has a Zen-style layout (Spaces, Essentials, split view and a command bar
 This is version 0.1. It works as a browser, but I wouldn't make it your daily driver yet.
 
 <p align="center">
-  <img src="docs/prototype/screenshots/release/01-web.png" alt="A web page open in Tessera with the sidebar" width="800">
-</p>
-<p align="center">
   <img src="docs/prototype/screenshots/release/02-settings.png" alt="Tessera settings page" width="800">
 </p>
 
