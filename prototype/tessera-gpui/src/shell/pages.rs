@@ -198,14 +198,20 @@ impl BrowserShell {
             )
             .child(presets)
             .child(
-                h_flex().flex_1().min_h_0().w_full().gap_4().child(nav).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(self.settings_section_body(cx)),
-                ),
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .gap_4()
+                    .child(nav)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(self.settings_section_body(cx)),
+                    ),
             )
     }
 

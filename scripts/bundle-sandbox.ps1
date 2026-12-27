@@ -67,10 +67,12 @@ if (!(Test-Path (Join-Path $prismSrc 'prism-native-host.exe'))) {
 Copy-Item (Join-Path $root "target\$profile\$DllName") $OutDir -Force
 $pdbName = [System.IO.Path]::ChangeExtension($DllName, '.pdb')
 Copy-Item (Join-Path $root "target\$profile\$pdbName") $OutDir -Force -ErrorAction SilentlyContinue
-Copy-Item (Join-Path $cefdist 'bootstrap.exe') (Join-Path $OutDir $ExeName) -Force
-# Tessera icon on the bundle EXE: CEF's bootstrap ships its own icon,
-# so patch the COPY (never the CEF original) with rcedit when present.
-# The client DLL already carries the icon via assets/app.rc.
+# Direct bootstrap patch: copy CEF's bootstrap.exe to a staging file,
+# replace its icon resources with Tessera's, then install it as the
+# bundle EXE. The CEF distribution original is never modified.
+$bootstrapSrc = Join-Path $cefdist 'bootstrap.exe'
+$bootstrapStaged = Join-Path $OutDir 'bootstrap-tessera.exe'
+Copy-Item $bootstrapSrc $bootstrapStaged -Force
 $appIco = Join-Path $repoRoot 'assets\app.ico'
 $rcedit = $env:TESSERA_RCEDIT
 if (-not $rcedit -or !(Test-Path $rcedit)) {
@@ -83,12 +85,14 @@ if (-not $rcedit -or !(Test-Path $rcedit)) {
   }
 }
 if ($rcedit -and (Test-Path $rcedit) -and (Test-Path $appIco)) {
-  & $rcedit (Join-Path $OutDir $ExeName) --set-icon $appIco
+  & $rcedit $bootstrapStaged --set-icon $appIco
   if ($LASTEXITCODE -ne 0) { throw "rcedit icon patch failed ($LASTEXITCODE)" }
-  Write-Output 'bundle exe icon: Tessera (rcedit patch on copy)'
+  Write-Output 'bootstrap exe icon: Tessera (direct rcedit patch before rename)'
 } else {
   Write-Output 'WARNING: rcedit not found; bundle exe keeps the CEF icon (set TESSERA_RCEDIT or install rcedit-x64)'
 }
+Copy-Item $bootstrapStaged (Join-Path $OutDir $ExeName) -Force
+Remove-Item $bootstrapStaged -Force
 $manifestSrc = Get-ChildItem (Join-Path $env:USERPROFILE '.cargo\registry\src') -Recurse -Depth 6 -Filter 'cef-app.exe.manifest' -ErrorAction SilentlyContinue |
   Select-Object -First 1 -ExpandProperty FullName
 if ($manifestSrc) {
