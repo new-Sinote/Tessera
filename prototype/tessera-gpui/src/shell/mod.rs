@@ -915,6 +915,63 @@ impl Default for FocusTransfer {
     }
 }
 
+/// Sets the window/taskbar icon (big + small) from the host EXE's
+/// icon groups (1 and 32512, both embedded by `assets/app.rc` /
+/// the bundle rcedit patch). GPUI's own class-icon load reads
+/// resource 1 from the host EXE; in the sandbox bundle that host
+/// is CEF bootstrap, so without this the taskbar falls back to
+/// the generic icon. Best-effort: any failure leaves the default
+/// icon and never blocks startup.
+#[allow(unsafe_code)] // Approved Win32 icon set; SAFETY comment below.
+fn set_window_icon(window: &Window) {
+    let Ok(hwnd) = extract_win32_hwnd(window) else {
+        return;
+    };
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: `hwnd` is this process's live top-level GPUI window.
+    // LoadImage with LR_SHARED borrows the shared icon (must not be
+    // destroyed by the caller); WM_SETICON only stores the handle.
+    // Null/failed results are checked before use. Icons are loaded
+    // at the system icon metrics so Windows picks true-size images.
+    unsafe {
+        use windows_sys::core::PCWSTR;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, LoadImageW, SendMessageW, IMAGE_ICON, LR_SHARED, SM_CXICON,
+            SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+        };
+        let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return;
+        }
+        // The host EXE carries the icon at both standard IDs: GPUI's
+        // class-icon loader reads resource 1, while the bundle patch
+        // preserves CEF's group 32512. Try 1 first, then 32512.
+        // (Integer-as-pointer is the Win32 resource-id convention.)
+        #[allow(clippy::manual_dangling_ptr)]
+        let resources: [PCWSTR; 2] = [1usize as *const u16, 32512usize as *const u16];
+        let big_w = GetSystemMetrics(SM_CXICON);
+        let big_h = GetSystemMetrics(SM_CYICON);
+        let small_w = GetSystemMetrics(SM_CXSMICON);
+        let small_h = GetSystemMetrics(SM_CYSMICON);
+        for (w, h, kind) in [(big_w, big_h, 1isize), (small_w, small_h, 0isize)] {
+            for resource_name in resources {
+                let icon = LoadImageW(module, resource_name, IMAGE_ICON, w, h, LR_SHARED);
+                if !icon.is_null() {
+                    let _ = SendMessageW(
+                        hwnd as *mut core::ffi::c_void,
+                        WM_SETICON,
+                        kind as usize,
+                        icon as isize,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Extracts the Win32 HWND from a GPUI window. Any other platform or
 /// an unavailable handle is an error raised before CEF initializes.
 fn extract_win32_hwnd(window: &Window) -> Result<isize, String> {
@@ -1154,6 +1211,7 @@ impl BrowserShell {
     /// App constructor: creates the omnibox input entity, binds shell
     /// keybindings, and subscribes to input events.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        set_window_icon(window);
         let (profile, session, storage_notice) = open_profile();
         // Step 5 first-run detection: capture existence BEFORE load
         // (LoadOutcome cannot distinguish missing-file defaults from

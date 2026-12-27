@@ -74,8 +74,15 @@ Section "Tessera" SecMain
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\Tessera"
-  CreateShortcut "$SMPROGRAMS\Tessera\Tessera.lnk" "$INSTDIR\tessera_gpui.exe" "" "${ICON_FILE}" 0
-  CreateShortcut "$DESKTOP\Tessera.lnk" "$INSTDIR\tessera_gpui.exe" "" "${ICON_FILE}" 0
+  ; Icon source is the installed EXE (compile-time ${ICON_FILE} would
+  ; store a broken relative path that Explorer cannot resolve). The
+  ; bundle EXE carries the Tessera icon resources (group 32512).
+  CreateShortcut "$SMPROGRAMS\Tessera\Tessera.lnk" "$INSTDIR\tessera_gpui.exe" "" "$INSTDIR\tessera_gpui.exe" 0
+  CreateShortcut "$DESKTOP\Tessera.lnk" "$INSTDIR\tessera_gpui.exe" "" "$INSTDIR\tessera_gpui.exe" 0
+
+  ; Invalidate Explorer icon/thumbnail caches so the new icon shows
+  ; immediately (SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0).
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
 Section "Uninstall"

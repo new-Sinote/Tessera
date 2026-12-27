@@ -34,7 +34,7 @@ gpui = "0.3.0"
 tessera-browser = { path = "../tessera-browser", default-features = false }
 raw-window-handle = "0.6"
 async-channel = "2"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 # Favicon PNG decode only (already in the lockfile via gpui 0.3.0;
 # pinned so no new crate enters the graph).
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
