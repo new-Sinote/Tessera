@@ -5,71 +5,83 @@
 <h1 align="center">Tessera</h1>
 
 <p align="center">
-  <strong>Calm. Fast. Yours.</strong><br>
-  A private desktop browser for Windows, built in Rust — sidebar-first Zen-style chrome (Spaces, Essentials, splits, command bar) over the CEF 158 engine. Zero telemetry.
+  A private, sidebar-first browser for Windows, written in Rust.
 </p>
 
 <p align="center">
   <a href="https://github.com/new-Sinote/Tessera/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0-1ed760?style=flat-square" alt="Release v0.1.0"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/platform-Windows%2011-0078D6?style=flat-square" alt="Platform: Windows 11"></a>
-  <a href="#building-from-source"><img src="https://img.shields.io/badge/Rust-1.95%2B-orange?style=flat-square" alt="Rust 1.95+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License: Apache 2.0"></a>
-  <a href="PRIVACY.md"><img src="https://img.shields.io/badge/telemetry-none-1ed760?style=flat-square" alt="Telemetry: none"></a>
+</p>
+
+Tessera has a Zen-style layout (Spaces, Essentials, split view and a command bar) drawn with GPUI, with web pages rendered by CEF 158. It has no telemetry, accounts or cloud service.
+
+This is version 0.1. It works as a browser, but I wouldn't make it your daily driver yet.
+
+<p align="center">
+  <img src="docs/prototype/screenshots/release/01-web.png" alt="A web page open in Tessera with the sidebar" width="800">
+</p>
+<p align="center">
+  <img src="docs/prototype/screenshots/release/02-settings.png" alt="Tessera settings page" width="800">
 </p>
 
 ## Download
 
-**[⬇ Tessera 0.1.0 — Windows installer (NSIS, per-user)](https://github.com/new-Sinote/Tessera/releases/download/v0.1.0/Tessera-0.1.0-setup.exe)**
+[Tessera 0.1.0 installer for Windows](https://github.com/new-Sinote/Tessera/releases/download/v0.1.0/Tessera-0.1.0-setup.exe)
 
-- Per-user install to `%LOCALAPPDATA%\Programs\Tessera` — no admin rights. Start-menu + desktop shortcuts, uninstaller in Settings → Apps. Your profile (`%APPDATA%\Tessera`) is kept on uninstall.
-- **Unsigned build:** no code-signing certificate yet, so Windows SmartScreen will warn. SHA-256: `C91ED112FDD4CD8D72EAE4882589D21032C3E7D2F0FE586BF6AF1859F4C42683`
+The installer doesn't need admin rights. It installs to `%LOCALAPPDATA%\Programs\Tessera`, and uninstalling keeps your profile in `%APPDATA%\Tessera`.
 
-<p align="center">
-  <img src="docs/prototype/screenshots/release/01-web.png" alt="Tessera — sidebar-first chrome rendering a web page" width="800">
-</p>
-<p align="center">
-  <img src="docs/prototype/screenshots/release/02-settings.png" alt="Tessera — Settings" width="800">
-</p>
+The build isn't code-signed, so Windows SmartScreen will warn you. You can check the download against this SHA-256:
 
-## Features
+```text
+C91ED112FDD4CD8D72EAE4882589D21032C3E7D2F0FE586BF6AF1859F4C42683
+```
 
-| Area | What you get |
-| --- | --- |
-| **Chrome** | Borderless GPUI window, Acrylic glass backdrop, sidebar Spaces with live tab counts, Essentials, Library (bookmarks/history/downloads), split view (up to 4 panes, persists), command bar with feature discovery |
-| **Tabs** | Pin/close/switch, per-tab history, private tabs (write nothing), memory saver (idle discard + auto-archive with exemptions), session restore with crash recovery |
-| **Privacy** | Bundled uBlock Origin Lite (DNR + cosmetic filtering, shield popup) as the blocker, third-party cookie blocking, HTTPS-first, tracking-parameter stripping, fingerprinting reduction, per-site Shields overrides, permission prompts |
-| **Extensions** | Local WebExtension host — install/enable/disable/remove local packages from Settings → Extensions. Chrome/Firefox web stores are **not** supported |
-| **Spaces** | Named workspaces with isolated CEF contexts (cookies/storage separation); rename/reorder without losing state; legacy profiles keep existing logins |
-| **Downloads** | Progress, pause/resume/cancel, risky-type confirmation, Mark-of-the-Web preserved. Opt-in Prism sidecar (off by default) accelerates eligible public HTTPS downloads |
-| **Credentials** | DPAPI-sealed local vault gated by Windows Hello, exact-origin matching, CSV import (Chrome/Edge/Firefox/Bitwarden/1Password) |
-| **Onboarding** | First-run browser-origin picker + presets (detection is existence-only — no profile reads, no network), re-runnable from Settings → Features |
+## What it does
 
-## Privacy, honestly
+**Tabs and layout**
+- Spaces keep cookies and storage separate. You can rename or reorder them without losing anything.
+- Split view holds up to four panes and is restored next time.
+- Tabs can be pinned or private (private tabs write nothing to disk). Idle tabs are discarded or archived to save memory, with exemptions.
+- Sessions are restored, including after a crash.
+- The sidebar has Essentials and a Library for bookmarks, history and downloads.
 
-- **Zero telemetry, no accounts, no cloud.** The shell makes no background network requests and has no crash upload.
-- **Every visible toggle does something** — ad blocking, cookies, HTTPS-first, fingerprinting, parameter stripping, and memory saver are enforced in the engine, not cosmetic switches.
-- **No fake numbers.** Counters shown in the UI are real (blocks this session, archive counts). No invented speeds or savings.
-- **Never claimed:** bundled Tor onion routing, Safe Browsing (none), Widevine DRM, WebAuthn/passkeys, or measured RAM/speed wins. See [PRIVACY.md](PRIVACY.md) and the live network inventory at `tessera://engine`.
+**Privacy**
+- Ads and trackers are blocked by a bundled copy of uBlock Origin Lite.
+- Third-party cookie blocking, HTTPS-first, tracking-parameter stripping and reduced fingerprinting.
+- Shields settings can be overridden per site, and sites have to ask for permissions.
 
-## Known limits (0.1)
+**Everything else**
+- Downloads can be paused, resumed and cancelled. Risky file types need confirmation. An optional helper, Prism (off by default), speeds up some public HTTPS downloads.
+- Passwords are stored in a local vault, encrypted with DPAPI and unlocked with Windows Hello. You can import CSVs from Chrome, Edge, Firefox, Bitwarden and 1Password.
+- Local WebExtension packages can be installed from Settings. The Chrome and Firefox web stores aren't supported.
+- First-run setup asks which browser you're coming from and offers presets. It only checks which browsers exist, and doesn't read their profiles.
 
-- Early release — working browser, not yet a daily-driver replacement.
-- No form autofill UI (vault covers HTTP auth + stored logins), no WebAuthn, no Widevine (H.264/AAC live decode unverified — treat as unsupported).
-- DevTools is env-gated (`TESSERA_DEVTOOLS=1`); no screen-reader page tree; IME composition and 150% scaling unverified.
-- Sandbox ON in the bundled layout; plain builds run unsandboxed as an escape hatch — prefer the installer/bundle.
-- Verified on one Windows 11 machine at 100% scaling.
+## What it doesn't do
+
+- No form autofill. The vault covers HTTP auth and stored logins only.
+- No passkeys (WebAuthn) and no Widevine DRM. Assume live H.264/AAC won't play; it hasn't been tested.
+- No Safe Browsing and no Tor.
+- DevTools is only available if you set `TESSERA_DEVTOOLS=1`.
+- Screen readers can't read page content.
+- IME input and 150% display scaling haven't been checked.
+
+I've only tested it on one Windows 11 machine at 100% scaling. I also haven't measured it against other browsers, so I don't claim it's faster or lighter.
+
+The browser shell makes no background network requests and never uploads crash reports. [PRIVACY.md](PRIVACY.md) has the details, and `tessera://engine` lists network activity inside the browser.
 
 ## Requirements
 
-| | |
-| --- | --- |
-| **OS** | Windows 11 (x64, tested). Windows 10 untested. |
-| **Runtime** | Direct3D 11 display stack (GPUI) + bundled CEF runtime beside the exe. Network only for web pages. |
-| **Build** | Rust 1.95+, Cargo, MSVC toolchain (load `vcvars64.bat`). Offline builds work once dependencies are cached. |
+- Windows 11 x64 (Windows 10 is untested)
+- Direct3D 11
+
+The CEF runtime ships with the app.
 
 ## Building from source
 
-Sandboxed bundle (recommended) — from a Developer PowerShell with proxy variables cleared:
+You need Rust 1.95 or newer and the MSVC toolchain (run `vcvars64.bat` or use a Developer PowerShell). Offline builds work once dependencies are cached.
+
+The sandboxed bundle is the recommended build. Clear any proxy variables first.
 
 ```powershell
 cd prototype\tessera-gpui
@@ -78,7 +90,7 @@ powershell -File ..\..\scripts\bundle-sandbox.ps1 -Release
 .\target\bundled-release\tessera_gpui.exe
 ```
 
-Plain (unsandboxed escape hatch):
+There's also an unsandboxed build, meant only as a fallback:
 
 ```powershell
 cd prototype\tessera-gpui
@@ -86,14 +98,16 @@ cargo build --offline --release
 .\target\release\tessera-gpui-spike.exe
 ```
 
-Installer (NSIS 3.x required — `winget install NSIS.NSIS` or set `TESSERA_MAKENSIS`):
+To build the installer, you need NSIS 3 (`winget install NSIS.NSIS`, or point `TESSERA_MAKENSIS` at it):
 
 ```powershell
-powershell -File scripts\build-installer.ps1   # -> dist\Tessera-0.1.0-setup.exe
-python scripts\build_icon.py                    # only when assets\logo.png changes
+powershell -File scripts\build-installer.ps1   # output: dist\Tessera-0.1.0-setup.exe
+python scripts\build_icon.py                    # only after changing assets\logo.png
 ```
 
-Verification gate (both crates):
+### Tests
+
+Run these in both crates:
 
 ```powershell
 cargo fmt --check
@@ -101,37 +115,35 @@ cargo clippy --offline --all-targets -- -D warnings
 cargo test --offline
 ```
 
-Last full gate (2026-12-27): **22 extension-runtime + 320 browser + 149 GPUI tests pass**. Isolate live test launches with `$env:LOCALAPPDATA=<temp dir>` so the real profile is never disturbed.
+As of 2026-12-27, all tests pass: 22 extension runtime, 320 browser and 149 GPUI. When launching a test build, set `$env:LOCALAPPDATA` to a temp folder so your real profile isn't touched.
 
-## Repository structure
+## How it's put together
 
 ```text
-Tessera/
-├── assets/                    # logo + app.ico (built by scripts/build_icon.py), bundled uBlock Origin Lite, Prism provenance
-├── docs/                      # knowledge base, research, engine decision record, release screenshots
-├── packaging/                 # tessera.nsi (NSIS installer)
-├── prototype/
-│   ├── tessera-gpui/          # GPUI shell — production UI
-│   └── tessera-browser/       # core/engine library (tabs, Spaces, storage, CEF backend, vault)
-├── scripts/                   # bundle-sandbox.ps1, build-installer.ps1, build_icon.py
-├── .github/workflows/         # CI: fmt / clippy / test / bundle / license / audit / SBOM
-├── PRIVACY.md · SECURITY.md · LICENSE · NOTICE
-└── README.md
+assets/                  logo, icon, uBlock Origin Lite, Prism provenance
+docs/                    research, decision records, screenshots
+packaging/               NSIS installer script
+prototype/
+  tessera-gpui/          the UI
+  tessera-browser/       core library: tabs, Spaces, storage, CEF backend, vault
+scripts/                 bundling, installer and icon scripts
+.github/workflows/       CI: fmt, clippy, tests, bundle, license, audit, SBOM
 ```
 
-## How it works
+GPUI draws the window and internal pages. Each web tab is a CEF native child window placed over the content area, which split view divides up. Privacy rules are applied in CEF's request, resource and permission handlers.
 
-Two Cargo packages: the GPUI shell paints chrome and internal pages; CEF renders each web tab in its own native child window over the content rect (split view subdivides it). Navigation ownership keeps omnibox submissions and Back/Forward in sync without duplicate history; per-frame reconcile keeps tab→Space isolation keys matched so moving tabs never reloads them. Privacy is enforced at the request/resource/permission handlers — see [docs/prototype/ENGINE_COMPARISON.md](docs/prototype/ENGINE_COMPARISON.md) for why CEF (Servo/WebView2 were removed; `--engine=servo|webview2` fails explicitly).
+Earlier versions tried Servo and WebView2. Both were removed, and [the engine comparison](docs/prototype/ENGINE_COMPARISON.md) explains why.
 
-## Documentation
+More reading: [security policy](SECURITY.md) and the [knowledge base](docs/knowledge-base/README.md).
 
-- [PRIVACY.md](PRIVACY.md) — verified privacy claims and network inventory
-- [SECURITY.md](SECURITY.md) — reporting policy
-- [Knowledge-base index](docs/knowledge-base/README.md) — sourced research, ADRs, mistakes log
-- [Engine decision record](docs/prototype/ENGINE_COMPARISON.md) — CEF pivot and limits
+## License
 
-## Licensing
+Tessera's code and docs are under [Apache 2.0](LICENSE) (see also [NOTICE](NOTICE)). The name "Tessera" is provisional until a trademark review.
 
-Tessera's own code and documentation are licensed under the **Apache License 2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)). The name "Tessera" is provisional pending trademark review.
+Bundled third-party software keeps its own license:
 
-Third-party material keeps its own terms: CEF/Chromium (BSD-3-Clause for CEF itself), uBlock Origin Lite (GPL-3.0, bundled unmodified as a separate payload — see `assets/extensions/README.md`), Geist fonts (SIL OFL 1.1), Lucide icons (ISC), Prism sidecar (MIT for Prism's code; bundled components keep their own licences — see `assets/prism/README.md`).
+- CEF: BSD-3-Clause (Chromium has its own notices)
+- uBlock Origin Lite: GPL-3.0, unmodified and shipped separately ([details](assets/extensions/README.md))
+- Geist fonts: SIL OFL 1.1
+- Lucide icons: ISC
+- Prism: MIT for its own code; its components vary ([details](assets/prism/README.md))
