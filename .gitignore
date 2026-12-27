@@ -25,3 +25,15 @@ docs/prototype/bin/locales/
 docs/prototype/bin/*.manifest
 docs/prototype/bin/crash_reporter.cfg
 docs/prototype/bin/*.pdb
+
+# Built installer (ships via GitHub Releases, not git)
+dist/
+
+# Local agent harness — kept on disk for this workspace, not shipped in the repo
+.opencode/
+.agents/
+/AGENTS.md
+/CONTEXT.md
+/PLAYBOOK.md
+/RULEBOOK.md
+/skills-lock.json
